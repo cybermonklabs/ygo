@@ -77,6 +77,27 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// countsInLength reports whether item, while it is live, adds its length to
+// its parent's: a countable item of the parent's sequence. A map entry
+// (ParentSub non-nil, the empty key included) shares the parent's linked list
+// but, as in Yjs, is no part of its sequence, so it is never a length unit.
+// integrate, delete and a rollback's restore and unlink all read this, so the
+// counter's increments and decrements cannot disagree.
+func (item *Item) countsInLength() bool {
+	return item.ParentSub == nil && item.Content.IsCountable()
+}
+
+// nextSequenceItem returns item, or the first item right of it, that belongs
+// to its parent's sequence (ParentSub nil), or nil. Yjs keeps map entries out
+// of the sequence list, so a text cursor, neighbour or origin read off the
+// shared list must step over them.
+func nextSequenceItem(item *Item) *Item {
+	for item != nil && item.ParentSub != nil {
+		item = item.Right
+	}
+	return item
+}
+
 // strPtr returns a pointer to a copy of s — used when setting a map key so the
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
@@ -89,7 +110,7 @@ func strPtr(s string) *string { return &s }
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset uint64) {
-	if item.Parent != nil && !item.Deleted && item.Content.IsCountable() &&
+	if item.Parent != nil && !item.Deleted && item.countsInLength() &&
 		item.Content.Len()-offset > uint64(int(^uint(0)>>1)-item.Parent.length) {
 		panic("crdt: content length exceeds native positions")
 	}
@@ -292,15 +313,21 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// is not known here) we conservatively clear all markers.
 	// The hint is one-shot for whichever item integrates next: a non-countable
 	// insert (ContentMove) must not leave it for a later, unrelated insert.
+	// A map entry has no position, so it changes neither length nor markers.
 	hint := item.Parent.insertHint
 	item.Parent.insertHint = 0
-	if !item.Deleted && item.Content.IsCountable() {
+	if !item.Deleted && item.countsInLength() {
 		length := nativeContentLen(item.Content)
 		item.Parent.length += length
 		if item.Right != nil {
 			if hint > 0 {
-				if l := item.Left; l != nil && (l.Deleted || !l.Content.IsCountable()) {
-					item.Parent.dropUncountedMarkersAt(hint)
+				// A marker at hint on an item renderedStep gives no position may
+				// sit on either side of this item when its left neighbour has no
+				// position either (dropUncountedMarkersAt).
+				if l := item.Left; l != nil {
+					if countable, _, _ := item.Parent.renderedStep(l); !countable {
+						item.Parent.dropUncountedMarkersAt(hint)
+					}
 				}
 				item.Parent.updateMarkerChanges(hint, length)
 			} else {
@@ -346,10 +373,14 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// item) runs before the "delete if not the current attribute value"
 	// check in Item.integrate.
 	if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
-		shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
-		txn.addSubdocAdded(cd.Doc)
-		if shouldLoad {
-			txn.addSubdocLoaded(cd.Doc)
+		if j := txn.applyJournal(); j != nil && j.speculation != nil {
+			j.speculation.checkSubdocAttach(cd.Doc)
+		} else {
+			shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
+			txn.addSubdocAdded(cd.Doc)
+			if shouldLoad {
+				txn.addSubdocLoaded(cd.Doc)
+			}
 		}
 	}
 
@@ -542,7 +573,7 @@ func (item *Item) delete(txn *Transaction) {
 			noteFormatting(txn, current.Parent)
 			current.Parent.fmtGen++
 		}
-		if current.Parent != nil && current.Content.IsCountable() {
+		if current.Parent != nil && current.countsInLength() {
 			current.Parent.length -= nativeContentLen(current.Content)
 			if !txn.Local {
 				current.Parent.clearMarkers()
@@ -571,7 +602,7 @@ func (item *Item) delete(txn *Transaction) {
 
 		// #63 — subdocument removal. Cancel an add-in-same-txn; else mark removed.
 		// GC does not remove subdocs (matches Yjs ContentDoc: gc is a no-op).
-		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil {
+		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil && !txn.isSpeculative() {
 			cd.Doc.detachSubdoc(current)
 			if _, added := txn.subdocsAdded[cd.Doc]; added {
 				delete(txn.subdocsAdded, cd.Doc)
@@ -659,8 +690,15 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	// no record of it (rollBackTo). So the take-back the budget refusal now
 	// starts is the ordinary one, and it gives the item back whole
 	// (TestUnit_ApplyBudget_ARefusedSplitInADrainParksTheItemBackWhole).
-	if j := txn.applyJournal(); j != nil && j.drained(item) {
-		j.keepParked(item)
+	var unsplit Content
+	j := txn.applyJournal()
+	if j != nil {
+		if j.drained(item) {
+			j.keepParked(item)
+		}
+		if j.speculation != nil && item.ID.Clock < j.start.sv.Clock(item.ID.Client) {
+			unsplit = copySplitContent(item.Content)
+		}
 	}
 	// A split adds a struct to the encoded state a report keeps: the right
 	// half's header and the length prefix of each half's content, the content
@@ -686,9 +724,15 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	}
 	item.Right = right
 	txn.doc.store.insertItem(right)
+	if unsplit != nil {
+		j.speculation.splits = append(j.speculation.splits, splitUndo{item, right, unsplit})
+	}
 	measured.note(item, right)
 	// A key's entry is its rightmost unit, so Set's origin stays the run's end.
 	if item.ParentSub != nil && item.Parent != nil && item.Parent.itemMap[*item.ParentSub] == item {
+		if unsplit != nil {
+			j.tookMapKey(item.Parent, *item.ParentSub)
+		}
 		item.Parent.itemMap[*item.ParentSub] = right
 	}
 	// A split does not move any rendered position — the two halves occupy exactly
