@@ -47,6 +47,65 @@ func newUnloadSignal(s *Server) (waitUnloaded func(t *testing.T, name string, d 
 	}
 }
 
+// SweepIdleRooms runs one pass at the instant it is given. With an hour's
+// timeout, an empty room is kept by a pass at the zero instant, before its idle
+// time ends, and evicted by a pass at 9999-01-01, after it ends; a room a peer
+// holds is kept by both. No instant comes from a clock.
+func TestIdleSweep_SweepIdleRoomsSweepsAtTheInstantItIsGiven(t *testing.T) {
+	s := NewServerWithPersistence(&idleRecordAdapter{})
+	// The background ticker runs every 30 s, but no room can be idle for an
+	// hour by the wall clock during this test, so no tick can evict a room.
+	s.RoomIdleTimeout = time.Hour
+	s.MaxResidentRooms = 0
+
+	var mu sync.Mutex
+	var unloaded []string
+	s.OnUnloadDocument = func(_ context.Context, name string) {
+		mu.Lock()
+		unloaded = append(unloaded, name)
+		mu.Unlock()
+	}
+	lastPeer := newLastPeerSignal(s)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	idle := dialWS(t, ts, "idle")
+	drainWS(t, idle, crdt.New(crdt.WithClientID(1)))
+	_ = idle.Close()
+	<-lastPeer // room stamped idle
+	_, present, idleSince := roomState(s, "idle")
+	require.True(t, present, "idle room must stay resident after its last peer leaves")
+	require.False(t, idleSince.IsZero(), "idle room must carry an idle stamp")
+
+	held := dialWS(t, ts, "held")
+	drainWS(t, held, crdt.New(crdt.WithClientID(2)))
+
+	before := time.Time{}
+	after := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	s.SweepIdleRooms(before)
+	_, present, _ = roomState(s, "idle")
+	assert.True(t, present, "idle room must stay resident before the timeout")
+	_, present, _ = roomState(s, "held")
+	assert.True(t, present, "room with a live peer must stay resident")
+	mu.Lock()
+	assert.Empty(t, unloaded)
+	mu.Unlock()
+
+	s.SweepIdleRooms(after)
+	_, present, _ = roomState(s, "idle")
+	assert.False(t, present, "idle room must be gone from s.rooms after the timeout")
+	mu.Lock()
+	assert.Equal(t, []string{"idle"}, unloaded)
+	mu.Unlock()
+	_, present, idleSince = roomState(s, "held")
+	assert.True(t, present, "room with a live peer must stay resident")
+	assert.True(t, idleSince.IsZero(), "room with a live peer must not carry an idle stamp")
+
+	_ = held.Close()
+	require.NoError(t, s.Shutdown(context.Background()))
+}
+
 // The background sweeper must evict a room whose idle time exceeds
 // RoomIdleTimeout: OnUnloadDocument fires, the room is gone from s.rooms, and
 // the durable flush ran before eviction.
