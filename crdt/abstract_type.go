@@ -1,5 +1,7 @@
 package crdt
 
+import "slices"
+
 // SharedType is the public interface satisfied by every exported CRDT type
 // (YArray, YMap, YText, YXmlFragment, …). It exists so external callers can
 // name the element type of NewUndoManager's scope slice
@@ -53,7 +55,7 @@ type abstractType struct {
 	doc     *Doc
 	start   *Item
 	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
-	length  int              // logical length (non-deleted, countable items only)
+	length  int              // logical length: live items that countsInLength, so never a map entry
 	item    *Item            // the Item containing this type when nested
 	owner   sharedType       // back-pointer to the concrete wrapper
 	name    string           // root type name; used during V1 update encoding
@@ -312,7 +314,7 @@ func (t *abstractType) observeDeep(fn func(*Transaction)) func() {
 		}
 		for i, s := range t.deepObservers {
 			if s.id == id {
-				t.deepObservers = append(t.deepObservers[:i], t.deepObservers[i+1:]...)
+				t.deepObservers = slices.Delete(t.deepObservers, i, i+1)
 				return
 			}
 		}
