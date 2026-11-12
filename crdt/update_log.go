@@ -22,6 +22,7 @@ type LoggedUpdate struct {
 	Update []byte
 	Parked []byte
 	Origin any
+	Note   any // the value returned by the commit note, or nil
 }
 
 // UpdateLog holds a document's committed transactions' updates in the order
@@ -175,6 +176,26 @@ func (d *Doc) wantsUpdateBytes() bool {
 	return len(d.onUpdate) > 0 || len(d.updateLogs) > 0
 }
 
+// hasNewlyParked answers the commit note without encoding the parked updates.
+func hasNewlyParked(s *StructStore) bool {
+	if s.parked == nil {
+		return false
+	}
+	if s.parked.newDeletes {
+		return true
+	}
+	for _, item := range s.parked.items {
+		if stillParked(s, item) {
+			return true
+		}
+	}
+	return false
+}
+
+func stillParked(s *StructStore, item *Item) bool {
+	return item != nil && item.ID.Clock+item.Content.Len() > s.NextClock(item.ID.Client)
+}
+
 // parkedUpdate is a V1 update of what txn parked and still holds parked at
 // its commit, or nil when it parked nothing: the structs and deletions
 // encodeV1Locked leaves out, so that a log's base plus its updates holds what
@@ -194,11 +215,7 @@ func parkedUpdate(d *Doc) []byte {
 	}
 	perClient := make(map[ClientID][]*Item)
 	for _, it := range s.parked.items {
-		// A slot of the queue a later merge of this transaction emptied.
-		if it == nil {
-			continue
-		}
-		if it.ID.Clock+it.Content.Len() > s.NextClock(it.ID.Client) {
+		if stillParked(s, it) {
 			perClient[it.ID.Client] = append(perClient[it.ID.Client], it)
 		}
 	}
@@ -221,13 +238,13 @@ func parkedUpdate(d *Doc) []byte {
 // updates in commit order. A log still waiting for its base here (only when
 // encoding the base panicked) takes no update: its base, recorded by the next
 // commit, already holds this one.
-func (d *Doc) appendUpdateLogs(logged bool, update, parked []byte, origin any) {
+func (d *Doc) appendUpdateLogs(logged bool, update LoggedUpdate) {
 	open := d.updateLogs[:0]
 	for _, l := range d.updateLogs {
 		l.mu.Lock()
 		if !l.closed {
 			if logged && !l.wantBase {
-				l.updates = append(l.updates, LoggedUpdate{Update: update, Parked: parked, Origin: origin})
+				l.updates = append(l.updates, update)
 			}
 			open = append(open, l)
 		}

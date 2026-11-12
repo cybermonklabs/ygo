@@ -29,7 +29,8 @@ import (
 func TestInteg_PeerWriteTimeout_DropsASlowReaderAtTheConfiguredDeadline(t *testing.T) {
 	t.Parallel()
 	// The margin covers scheduling: the peer is torn down once the write
-	// has failed and the read loop has seen the closed connection.
+	// has failed and the read loop has passed the deadline the failure sets,
+	// whose wait is cut short here (shortReadWait).
 	const margin = 3 * time.Second
 
 	for _, c := range []struct {
@@ -48,6 +49,7 @@ func TestInteg_PeerWriteTimeout_DropsASlowReaderAtTheConfiguredDeadline(t *testi
 
 			srv := ygws.NewServer()
 			srv.PeerWriteTimeout = c.timeout
+			ygws.SetFailedWriteReadWait(srv, shortReadWait)
 			lastPeer := make(chan struct{}, 1)
 			srv.OnLastPeer = func(_ context.Context, _ string) {
 				select {
