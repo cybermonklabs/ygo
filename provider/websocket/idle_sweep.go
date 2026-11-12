@@ -67,6 +67,21 @@ type idleCandidate struct {
 	idleSince time.Time
 }
 
+// SweepIdleRooms runs one pass of the idle-room sweeper at now, as one tick of
+// the background sweeper does. It evicts empty rooms idle for RoomIdleTimeout
+// or longer and, when MaxResidentRooms > 0, the least-recently-idle rooms over
+// that bound. It uses the same eviction path: flush before eviction, then
+// OnUnloadDocument.
+//
+// The pass reads no clock: now determines which rooms have expired.
+// It does nothing when RoomIdleTimeout is 0. A test can keep its production
+// timeout and run a pass at an instant past the idle deadline.
+//
+// It is safe to call alongside the background sweeper because eviction
+// re-checks each room under its lock. Do not call it during or after Shutdown,
+// which joins the background sweeper.
+func (s *Server) SweepIdleRooms(now time.Time) { s.sweepIdleRooms(now) }
+
 // sweepIdleRooms performs one sweep pass. It snapshots the idle-resident rooms
 // under s.rmu (O(1) per room; no I/O and no flush under the lock), then decides
 // which to evict: any room idle longer than RoomIdleTimeout, plus — when
@@ -129,15 +144,17 @@ func (s *Server) sweepIdleRooms(now time.Time) {
 	}
 }
 
-// evictIdleRoom evicts a single idle-resident room using the identical teardown
-// primitives as handleDisconnect / CloseRoom: a flush-before-evict durability
-// barrier (flushReq/ack, no lock held across it), a pointer-identity guarded
+// evictIdleRoom evicts a single idle-resident room using the same teardown
+// primitives as handleDisconnect / CloseRoom: a flush request before the
+// eviction (flushReq/ack, no lock held across it), a pointer-identity guarded
 // delete from s.rooms under s.rmu+rm.mu, closing persistStop, waiting persistDone,
 // stopping awareness auto-expiry, tearing down relay observers, and firing
 // OnUnloadDocument. It is purpose-built for the sweeper rather than shared with
 // those two paths (whose eviction is interleaved with peer removal, semaphore
 // release, OnLastPeer, and awareness-removal broadcasts) so their reviewed code
-// is left untouched; the teardown sequence itself is byte-for-byte the same.
+// is left untouched; it follows the same steps, except that it waits for
+// persistDone only when it removed the room itself, and that it stops at a
+// false flush ack, which CloseRoom only logs.
 //
 // CRITICAL: expectIdle is the idleSince observed in the snapshot. Eviction
 // commits only if, under rm.mu, the room is STILL empty AND idleSince is
@@ -153,9 +170,12 @@ func (s *Server) sweepIdleRooms(now time.Time) {
 // blocks eviction even though peers is still 0 and idleSince is still zero
 // (#193 review).
 //
-// On flush failure the room + worker are kept alive (matching handleDisconnect):
-// the retained batch is retried on the next sweep / teardown, and a reconnect
-// meanwhile finds the warm in-memory doc rather than reloading a stale store.
+// On a false flush ack this path neither removes the room nor stops the
+// worker, so a batch the coalescing path retained is attempted again later,
+// and a reconnect meanwhile, while the room stays in s.rooms, finds the warm
+// in-memory doc rather than reloading a stale store. With no ack, because the
+// worker had already exited, flushOK stays true and the eviction below can go
+// on, subject to its re-check.
 func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool {
 	// A rejected join must not flush a room that still has peers or callers.
 	rm.mu.Lock()
@@ -164,14 +184,17 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	if !eligible {
 		return false
 	}
-	// FLUSH-BEFORE-EVICT (#175 follow-up). Make the pending coalesced batch
-	// durable while rm is still in s.rooms and the worker is still alive. No lock
-	// is held across the send/ack; the ack is buffered (cap 1) so the worker
-	// never blocks. Guard against a worker that already exited (raced by
-	// CloseRoom/handleDisconnect/shutdown) via the persistDone branch.
+	// FLUSH-BEFORE-EVICT (#175 follow-up). Ask the worker to flush the pending
+	// batch before this path removes rm from s.rooms, if the worker has not
+	// exited; a racing CloseRoom may already have removed rm, and the worker
+	// can take this request after that removal, before it selects its closed
+	// persistStop. No lock is held across the send/ack; the ack is buffered
+	// (cap 1) so the worker never blocks. Guard against a worker that already
+	// exited via the persistDone branch.
 	flushOK := true
 	if rm.flushReq != nil {
 		ack := make(chan bool, 1)
+		rm.awaitOverflow()
 		select {
 		case rm.flushReq <- ack:
 			flushOK = <-ack
@@ -180,7 +203,7 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 		}
 	}
 	if !flushOK {
-		// Abort: keep room + worker alive so the retained batch is retried later.
+		// Abort: neither remove the room nor stop the worker; a batch the coalescing path retained is attempted again later.
 		return false
 	}
 
@@ -198,7 +221,7 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 		if rm.persistStop != nil {
 			select {
 			case <-rm.persistStop:
-				// already closed by a racing CloseRoom
+				// already closed by a racing teardown
 			default:
 				close(rm.persistStop)
 			}

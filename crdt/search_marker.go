@@ -1,5 +1,7 @@
 package crdt
 
+import "slices"
+
 // maxSearchMarker is the maximum number of search markers cached per
 // abstractType, matching the value used by the Yjs reference implementation
 // (ArraySearchMarker). A small fixed cap keeps the nearest-marker scan O(1)
@@ -8,10 +10,7 @@ package crdt
 const maxSearchMarker = 80
 
 // searchMarker pins a rendered position (index) to the item that starts at
-// that position, plus a timestamp used by later tasks for LRU-style
-// eviction/refresh policy. Task 1 only defines the struct and a read-only
-// lookup; nothing yet writes to t.markers (that lands in later tasks that
-// replace posCache).
+// that position, plus a timestamp used for eviction and refresh.
 type searchMarker struct {
 	item      *Item
 	index     int
@@ -92,31 +91,10 @@ func (t *abstractType) findMarkerRO(index int) (*Item, int) {
 	if index <= 0 {
 		return nil, 0
 	}
-	if t.disableMarkers || len(t.markers) == 0 {
+	m := t.nearestSearchMarker(index)
+	if m == nil {
 		return t.walkColdFrom(t.start, 0, index)
 	}
-
-	// Find the nearest existing marker by |marker.index - index|.
-	best := -1
-	bestDist := 0
-	for i, m := range t.markers {
-		if m.item == nil {
-			continue
-		}
-		dist := m.index - index
-		if dist < 0 {
-			dist = -dist
-		}
-		if best == -1 || dist < bestDist {
-			best = i
-			bestDist = dist
-		}
-	}
-	if best == -1 {
-		return t.walkColdFrom(t.start, 0, index)
-	}
-
-	m := t.markers[best]
 	// The marker's item must itself be a valid (countable, non-deleted)
 	// anchor — that is the only kind of item the oracle ever returns, so a
 	// well-formed marker always points at one. If it doesn't (a stale
@@ -149,14 +127,32 @@ func (t *abstractType) findMarkerRO(index int) (*Item, int) {
 	return t.walkColdFrom(m.item.Right, end, index)
 }
 
+// nearestSearchMarker finds the closest cached index in a bounded scan.
+func (t *abstractType) nearestSearchMarker(index int) *searchMarker {
+	if t.disableMarkers {
+		return nil
+	}
+	var best *searchMarker
+	bestDist := 0
+	for i := range t.markers {
+		m := &t.markers[i]
+		if m.item == nil {
+			continue
+		}
+		dist := absInt(m.index - index)
+		if best == nil || dist < bestDist {
+			best, bestDist = m, dist
+		}
+	}
+	return best
+}
+
 // findMarkerMut is the mutating write-path counterpart of findMarkerRO. It
 // returns the same oracle-correct (item, renderedStart) answer, but as a side
 // effect it maintains t.markers: it refreshes the nearest marker in place when
 // the walk to the target was short, otherwise records a new marker (evicting
-// the oldest by timestamp once maxSearchMarker markers exist). It is the ONLY
-// place that writes to t.markers/t.markerTimestamp during normal operation, so
-// it must be called only under the document write lock. findMarkerRO must stay
-// read-only.
+// the oldest by timestamp once maxSearchMarker markers exist). It must run
+// under the document write lock. findMarkerRO must stay read-only.
 //
 // Ports Yjs AbstractType.findMarker (src/types/AbstractType.js): locate the
 // nearest existing marker, walk right/left to the item containing index, then
@@ -180,22 +176,7 @@ func (t *abstractType) findMarkerMut(index int) (*Item, int) {
 // (findMarkerMut derives that from findMarkerRO) and must run under the write
 // lock. Precondition: index > 0, !t.disableMarkers, t.start != nil.
 func (t *abstractType) markPositionAt(index int) {
-	// Nearest existing marker by |m.index - index| (linear scan, ≤ maxSearchMarker).
-	var marker *searchMarker
-	bestDist := 0
-	for i := range t.markers {
-		if t.markers[i].item == nil {
-			continue
-		}
-		d := t.markers[i].index - index
-		if d < 0 {
-			d = -d
-		}
-		if marker == nil || d < bestDist {
-			marker = &t.markers[i]
-			bestDist = d
-		}
-	}
+	marker := t.nearestSearchMarker(index)
 
 	p := t.start
 	pindex := 0
@@ -241,7 +222,10 @@ func (t *abstractType) markPositionAt(index int) {
 			pindex -= n
 		}
 	}
+	t.rememberSearchMarker(marker, p, pindex)
+}
 
+func (t *abstractType) rememberSearchMarker(marker *searchMarker, p *Item, pindex int) {
 	// Refresh the nearest marker in place when the walk was short (Yjs uses
 	// float division here: with a document shorter than maxSearchMarker the
 	// threshold is < 1, so an existing marker is reused only when the walk
@@ -305,7 +289,7 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
 		m := &t.markers[i]
 		if m.item == nil || m.item.Deleted {
-			t.markers = append(t.markers[:i], t.markers[i+1:]...)
+			t.markers = slices.Delete(t.markers, i, i+1)
 			continue
 		}
 		if index <= m.index {
@@ -325,7 +309,7 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 func (t *abstractType) dropUncountedMarkersAt(index int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
 		if m := t.markers[i]; m.index == index && m.item != nil && !m.item.Content.IsCountable() {
-			t.markers = append(t.markers[:i], t.markers[i+1:]...)
+			t.markers = slices.Delete(t.markers, i, i+1)
 		}
 	}
 }

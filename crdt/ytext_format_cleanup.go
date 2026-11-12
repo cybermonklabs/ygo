@@ -109,10 +109,10 @@ func (d *Doc) afterRemoteObservers(remote *Transaction) {
 // remote change left redundant after the change's observers, in a follow-up
 // local transaction; a type observer may give a text its first marker, or
 // panic, so with type observers to fire the decision waits for them. A
-// document built WithFormatCleanup(false) runs none. Caller must hold d.mu,
-// after buildPhase2.
+// document built WithFormatCleanup(false) runs none, and neither does an
+// apply made WithoutFormatCleanup. Caller must hold d.mu, after buildPhase2.
 func (d *Doc) prepareRemoteCleanup(txn *Transaction) bool {
-	if txn.Local || d.noFormatCleanup {
+	if txn.Local || d.noFormatCleanup || txn.apply.noFormatCleanup {
 		return false
 	}
 	if txn.typeObserved && changedText(txn) {
