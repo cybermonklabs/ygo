@@ -1,5 +1,7 @@
 package crdt
 
+import "slices"
+
 // contentForValue wraps a YMap value into Content. A *Doc becomes a ContentDoc
 // (subdocument embedding, Yjs parity: ymap.set(k, new Y.Doc())); everything else
 // becomes ContentAny.
@@ -207,7 +209,7 @@ func (m *YMap) Set(txn *Transaction, key string, value any) {
 		// integrate here (#222) — its staging container would panic at its own
 		// attach. The one legitimate claim is this map's own flushPrelim
 		// re-entering Set to integrate its staged children.
-		claimForAttach(t, st.baseType(), "Set")
+		claimForAttach(txn, t, st.baseType(), "Set")
 	}
 
 	// Establish a causal link from the previous value for this key so that
@@ -266,6 +268,12 @@ func (m *YMap) Get(key string) (any, bool) {
 		doc.mu.RLock()
 		defer doc.mu.RUnlock()
 	}
+	return m.getLocked(key)
+}
+
+// getLocked is the lock-free body of Get; callers must already hold the doc
+// lock.
+func (m *YMap) getLocked(key string) (any, bool) {
 	if m.detached() {
 		v, ok := m.prelim[key]
 		if !ok {
@@ -411,7 +419,7 @@ func (m *YMap) Observe(fn func(YMapEvent)) func() {
 		}
 		for i, s := range m.observers {
 			if s.id == id {
-				m.observers = append(m.observers[:i], m.observers[i+1:]...)
+				m.observers = slices.Delete(m.observers, i, i+1)
 				return
 			}
 		}

@@ -133,6 +133,21 @@ func (ds *DeleteSet) IsDeleted(id ID) bool {
 	return false
 }
 
+// extends reports whether ds adds any clock not already covered by prior.
+// prior's ranges are sorted and compacted, as the pending delete set's are.
+func (ds DeleteSet) extends(prior DeleteSet) bool {
+	for client, ranges := range ds.clients {
+		held := prior.clients[client]
+		for _, r := range ranges {
+			i := sort.Search(len(held), func(i int) bool { return held[i].Clock+held[i].Len > r.Clock })
+			if i == len(held) || held[i].Clock > r.Clock || held[i].Clock+held[i].Len < r.Clock+r.Len {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Merge incorporates all ranges from other into ds, appending other's new
 // clients after ds's (Yjs mergeDeleteSets order).
 func (ds *DeleteSet) Merge(other DeleteSet) {
@@ -219,19 +234,56 @@ func retryPendingDs(txn *Transaction) {
 		return
 	}
 	slices.SortFunc(ready.order, func(a, b ClientID) int { return cmp.Compare(b, a) })
+	// A parked delete lands when it deletes an item, which adds to the span
+	// of the transaction's delete set (ApplyOutcome.Drained).
+	report := reportsDrain(txn)
+	var before uint64
+	if report {
+		before = deletedSpan(txn.deleteSet)
+	}
 	store.parkDeletes(ready.applyToPartial(txn))
+	if report && deletedSpan(txn.deleteSet) != before {
+		noteDrained(txn)
+	}
 }
 
 // applyDecodedDeleteSet parks the ranges it cannot apply only when the decode
-// succeeded, since Yjs readAndApplyDeleteSet drops them when it throws partway.
+// succeeded, since Yjs readAndApplyDeleteSet drops them when it throws partway,
+// and refuses the apply when its budget does not let a range park where it
+// would (mayParkDeletes).
 func applyDecodedDeleteSet(txn *Transaction, ds DeleteSet, err error) error {
 	unresolvable := ds.applyToPartial(txn)
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
 	if len(unresolvable.clients) > 0 {
+		if err := mayParkDeletes(txn, unresolvable); err != nil {
+			return err
+		}
+		var fresh DeleteSet
+		if txn.doc.discardRefusedDrain {
+			fresh = unparkedPart(unresolvable, txn.doc.store.pendingDs)
+		}
+		txn.noteParkedDeletes(unresolvable, fresh)
 		parkDeletes(txn, unresolvable)
-		txn.noteParkedDeletes(unresolvable)
+	}
+	return nil
+}
+
+// mayParkDeletes is ErrParkedDeleteRefused when the apply's budget answers
+// false for a client parks would park a range under
+// (ApplyBudget.MayParkDeletes), asked once for each client in the order the
+// set lists them, and nil otherwise, which includes every apply with no such
+// callback.
+func mayParkDeletes(txn *Transaction, parks DeleteSet) error {
+	t := txn.doc.tally()
+	if t == nil || t.budget.MayParkDeletes == nil {
+		return nil
+	}
+	for _, client := range parks.orderedClients() {
+		if !callMayParkDeletes(t.budget.MayParkDeletes, client) {
+			return ErrParkedDeleteRefused
+		}
 	}
 	return nil
 }
@@ -319,7 +371,8 @@ func (ds *DeleteSet) applyToPartial(txn *Transaction) DeleteSet {
 				// cold walk). Without this, still-live markers after the tombstone
 				// would keep an index that is now too high and mis-resolve the next
 				// local positioned insert (#160).
-				if item.Parent != nil && item.Content.IsCountable() {
+				// Keyed XML items do not change child positions.
+				if item.Parent != nil && item.Content.IsCountable() && !item.isXMLAttribute() {
 					item.Parent.clearMarkers()
 				}
 				applied = end - r.Clock
@@ -348,9 +401,10 @@ func (ds *DeleteSet) allAbsent(store *StructStore) bool {
 }
 
 // checkParkedDeletes refuses, before anything changes, an update whose delete
-// set would grow the parked ranges past WithMaxPendingItems.
+// set would grow the parked ranges past their cap (WithMaxPendingDeleteRanges,
+// else WithMaxPendingItems).
 func checkParkedDeletes(doc *Doc, b *pendingBudget) error {
-	limit := doc.maxPendingItemsLimit()
+	limit := doc.maxPendingDeleteRangesLimit()
 	pending := doc.store.pendingDs
 	before := doc.store.pendingDsRanges
 	if !b.readsDeleteSet() {
