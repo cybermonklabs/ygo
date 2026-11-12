@@ -2,7 +2,10 @@ package websocket
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,17 +44,25 @@ type peer struct {
 	// needsResync is set (under wmu) when a broadcast is dropped because writeCh
 	// was full under SlowPeerResync. runWriter clears it and sends a full-state
 	// resync once the queue drains, so the peer converges without a reconnect.
-	needsResync       bool
-	queueClosed       bool          // set under wmu when the frame cap or byte budget closes the peer; later frames are dropped unlogged
-	closeCode         int           // #104: WS close code queued via enqueueClose (0 = none)
-	closeReason       string        // #104: WS close reason accompanying closeCode
-	limiter           *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
-	readOnly          bool          // sync updates and awareness do not change the room; awareness gets an empty response
-	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
-	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
+	needsResync         bool
+	queueClosed         bool          // set under wmu when the frame cap or byte budget closes the peer, or a write to it fails while the read loop takes its input (stopWriting); later frames are dropped unlogged
+	closeCode           int           // #104: WS close code queued via enqueueClose or sent for a cancel cause (0 = none); see closingLocked
+	closeReason         string        // #104: WS close reason accompanying closeCode
+	limiter             *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
+	readOnly            bool          // sync updates and awareness do not change the room; awareness gets an empty response
+	hocuspocusFraming   bool          // #104: docName-prefixed framing for this connection
+	inputClosed         atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on. A failed write does not set it (see writeToConn)
+	closeSent           atomic.Bool   // a close frame was written to the peer; see lingerClose
+	failedWriteDeadline atomic.Int64  // the read deadline a failed write set, in Unix nanoseconds (0 = none); the read loop keeps it (see setReadLoopDeadline)
 	// ctx is the request context ServeHTTP served this connection on, which
 	// Server.OnTokenAuthContext receives.
 	ctx context.Context
+	// joinDone is closed when the Server.OnPeerJoin call for this peer
+	// returns; nil when no join hook runs.
+	joinDone chan struct{}
+	// answers is what the peer is owed under Server.AnswerOnceStored, in the
+	// order its frames arrived.
+	answers peerAnswers
 
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
@@ -139,31 +150,31 @@ func (p *peer) handleMessage(data []byte) {
 		p.sendAwareness(p.room.awareness.EncodeUpdate(nil))
 
 	case msgSyncReply:
-		// Hocuspocus tag 4 (#55). Same payload shape as msgSync but the
-		// sender explicitly does NOT want a reply — used by the original
-		// requester to apply a SyncStep2 without bouncing another step-1
-		// back, which would cause an infinite ping-pong on noisy links.
-		// Apply locally and broadcast updates, but never reply with our
-		// own step-1.
+		// Hocuspocus tag 4 (#55). The same payload shapes as msgSync, but a
+		// frame that triggers no step-1 back ("same as Sync, but won't
+		// trigger another SyncStep1", Hocuspocus's types.ts), so a link
+		// cannot ping-pong step-1s. A SyncStep2 or update is applied and
+		// broadcast, and we never reply with our own step-1.
 		payload := dec.RemainingBytes()
 		subType, update, err := ygsync.ReadSyncMessage(payload)
 		if err != nil {
 			p.discardMalformedSync(err)
 			return
 		}
-		if subType != ygsync.MsgSyncStep1 {
-			p.applySyncUpdate(subType, update, payload)
+		if subType == ygsync.MsgSyncStep1 {
+			// Hocuspocus's own server sends its step-1 this way, and answers
+			// one it receives with a step-2 to the sender alone, relaying
+			// nothing. This server built that step-2 outside
+			// Server.OnStateAnswer's bound and threw it away, and relayed the
+			// step-1 to every other peer, each of which answered with a step-2
+			// against the state vector it carried; the sender got nothing. It
+			// is dropped, which keeps the bound, a read-only peer's as before
+			// (#59).
+			p.server.log().Debug("discarded sync(reply) message: a SyncStep1",
+				"room", p.roomName)
 			return
 		}
-		if p.readOnly {
-			return // #59: read-only peers' SyncReply frames are dropped.
-		}
-		if _, err := ygsync.ApplySyncMessage(p.room.doc, payload, p); err != nil {
-			p.server.log().Debug("discarded unappliable sync(reply) message",
-				"room", p.roomName, "err", err)
-			return
-		}
-		p.broadcastSync(payload)
+		p.applySyncUpdate(subType, update, payload)
 
 	case msgStateless:
 		// Hocuspocus tag 5 (#55). Arbitrary out-of-band signal addressed
@@ -243,9 +254,14 @@ func (p *peer) handleMessage(data []byte) {
 // content) that a peer sent under Sync (tag 0) or SyncReply (tag 4): it applies
 // the update to the room, through Server.OnPeerUpdate when one is set, and
 // broadcasts payload to the room's other peers once the room has applied it,
-// unless the room already held all of it. A read-only peer's update is neither
-// applied nor broadcast (#59). An update the hook refused is not broadcast, and
-// the peer is then closed (see PeerUpdateHook).
+// unless the room already held all of it. With Server.RelayIntegratedOnly it
+// broadcasts what the apply integrated instead (crdt.ApplyOutcome.Integrated),
+// when it integrated anything, and to the sender as well when the drain of
+// the room's pending queue landed something (crdt.ApplyOutcome.Drained): the
+// sender lacks what waited in the queue, which was relayed to nobody. A
+// read-only peer's update is neither applied nor broadcast (#59). An update
+// the hook refused is not broadcast, and the peer is then closed (see
+// PeerUpdateHook).
 //
 // On a connection using Hocuspocus framing it answers every such frame with
 // exactly one SyncStatus (tag 8), in the order the frames arrived, so a client
@@ -260,47 +276,120 @@ func (p *peer) handleMessage(data []byte) {
 // does not. Whatever part of such an update did integrate is still broadcast,
 // on either framing. (2) A read-only peer's SyncStep2 whose update does not
 // decode is answered 0, where @hocuspocus/server closes with 4403, which would
-// stop @hocuspocus/provider from reconnecting. A sync message whose own framing
-// does not decode never reaches here: see discardMalformedSync.
+// stop @hocuspocus/provider from reconnecting; so is one whose update is
+// longer than Server.ReadOnlySyncStep2MaxBytes, which is not decoded. With
+// Server.AnswerParkedNotApplied, an applied update the room left part of
+// parked is answered 0 too (crdt.ApplyOutcome.Parked). A sync message whose
+// own framing does not decode never reaches here: see discardMalformedSync.
+//
+// Under Server.AnswerOnceStored an answer of 1 waits until the room's
+// persistence has reported the store of every commit the room had made by
+// then - the frame's own when its apply made one, and the newest store still
+// running when it made none - and goes out as 0 once a commit of the room
+// instance was not stored (roomStores); the relay does not wait. The answers
+// still go out in the order the frames arrived, a read-only peer's included
+// (a peer an in-band Auth made read-only can still be owed answers), and the
+// close of a peer whose update the hook refused goes out after them
+// (resolveAnswer).
 func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	if p.readOnly {
 		if p.hocuspocusFraming {
-			p.sendSyncStatus(subType == ygsync.MsgSyncStep2 && p.roomHolds(update))
+			held := subType == ygsync.MsgSyncStep2 && !p.server.readOnlyStep2TooLong(update) && p.roomHolds(update)
+			if p.server.answersOnceStored() {
+				p.answerOnceStored(p.reserveAnswer(), held, nil)
+			} else {
+				p.sendSyncStatus(held)
+			}
 		}
 		return
 	}
-	applied, held, closeWith := p.applyPeerUpdate(update)
-	if !applied {
-		p.sendSyncStatus(false)
+	var answer *peerAnswer
+	if p.server.answersOnceStored() {
+		answer = p.reserveAnswer()
+	}
+	// Storage lag slows a fast peer here, before the apply and not inside its
+	// commit, where the committer may hold what the worker waits on.
+	p.room.awaitPersistence()
+	applied, out, closeWith := p.applyPeerUpdate(update)
+	if applied {
+		switch {
+		case p.server.RelayIntegratedOnly:
+			if out.Integrated != nil {
+				p.broadcastUpdate(out.Integrated, !out.Drained)
+			}
+		case !out.Held:
+			p.broadcastSync(payload)
+		}
+	}
+	ok := applied && (!p.server.AnswerParkedNotApplied || !out.Parked)
+	if answer == nil {
+		p.sendSyncStatus(ok)
 		if closeWith != nil {
 			p.enqueueClose(closeWith.Code, closeWith.Reason)
 		}
 		return
 	}
-	if !held {
-		p.broadcastSync(payload)
+	if closeWith != nil {
+		// Nothing more from the connection lands, though the close itself
+		// waits for the answers before it.
+		p.inputClosed.Store(true)
 	}
-	p.sendSyncStatus(true)
+	p.answerOnceStored(answer, ok, closeWith)
 }
 
-// applyToRoom applies update to the room's document and reports whether the
-// room already held all of it. When the apply fails after part of the update
+// readOnlyStep2TooLong is whether a read-only peer's SyncStep2 update is
+// longer than ReadOnlySyncStep2MaxBytes, and so answered 0 without a decode.
+func (s *Server) readOnlyStep2TooLong(update []byte) bool {
+	return s.ReadOnlySyncStep2MaxBytes > 0 && len(update) > s.ReadOnlySyncStep2MaxBytes
+}
+
+// applyToRoom applies update to the room's document and reports what the
+// apply did with it: whether the room already held all of it, and, under
+// Server.RelayIntegratedOnly or Server.AnswerParkedNotApplied, what the
+// commit integrated and whether part of the update parked
+// (crdt.ApplyUpdateV1Outcome). When the apply fails after part of the update
 // integrated or parked, it broadcasts that part, and only that part, to the
-// room's other peers, so they hold what the room holds.
-func (p *peer) applyToRoom(update []byte) (bool, error) {
-	landed, held, err := crdt.ApplyUpdateV1Held(p.room.doc, update, p)
-	if err != nil && landed != nil {
-		p.broadcastSync(ygsync.EncodeUpdate(landed))
+// room's other peers, so they hold what the room holds; under
+// RelayIntegratedOnly only what integrated, as the room's other peers are
+// sent nothing that parked, and to the sender as well when the apply's drain
+// landed something, as for an apply that stood. An update whose drain alone
+// was refused stood whole (updateStood), and its caller relays it as an
+// applied one.
+func (p *peer) applyToRoom(update []byte) (crdt.ApplyOutcome, error) {
+	var (
+		out crdt.ApplyOutcome
+		err error
+	)
+	if p.server.RelayIntegratedOnly || p.server.AnswerParkedNotApplied {
+		out, err = crdt.ApplyUpdateV1Outcome(p.room.doc, update, p)
+	} else {
+		out.Landed, out.Held, err = crdt.ApplyUpdateV1Held(p.room.doc, update, p)
 	}
-	return held, err
+	if !updateStood(err) {
+		relay, excludeSelf := out.Landed, true
+		if p.server.RelayIntegratedOnly {
+			relay, excludeSelf = out.Integrated, !out.Drained
+		}
+		if relay != nil {
+			p.broadcastUpdate(relay, excludeSelf)
+		}
+	}
+	return out, err
 }
 
 // roomHolds reports whether the room's document already holds everything the
-// V1 update carries. An update that does not decode is not held.
+// V1 update carries. An update that does not decode is not held, nor one that
+// carries more values than Server.ReadOnlySyncStep2MaxValues, whose decode
+// stops there.
 func (p *peer) roomHolds(update []byte) bool {
-	held, err := crdt.DocContainsUpdateV1(p.room.doc, update)
+	values := -1
+	if p.server.ReadOnlySyncStep2MaxValues > 0 {
+		values = p.server.ReadOnlySyncStep2MaxValues
+	}
+	held, err := crdt.DocContainsUpdateV1Limit(p.room.doc, update, values)
 	if err != nil {
-		p.server.log().Debug("read-only sync message does not decode",
+		// One past the limit fails with crdt.ErrValueLimit.
+		p.server.log().Debug("read-only sync message not decoded",
 			"room", p.roomName, "err", err)
 		return false
 	}
@@ -459,25 +548,143 @@ func (p *peer) enqueueClose(code int, reason string) {
 		select {
 		case p.writeCh <- nil:
 		default:
-			// Queue full: best-effort direct close (ordering already at risk).
+			// Queue full: the close frame goes out now, ahead of the queued
+			// frames, which are never written after it (see writeToConn),
+			// and the closing handshake still runs.
 			p.sendCloseFrame()
 		}
 	}()
 }
 
-// sendCloseFrame writes the queued WS close control frame then closes the
-// connection. Called only from the writer goroutine (via runWriter) or the
-// enqueueClose full-queue fallback.
+// closeHandshakeTimeout is how long a peer that has been sent a close frame
+// has to answer with its own before the server ends the connection anyway.
+// Writing the close frame returns once it is in the socket's send buffer, so a
+// peer that is slow to read, such as a browser applying a large state, first
+// reads everything queued ahead of it in the buffers at both ends. Until the
+// read loop ends, the peer keeps its place in its room, so one that never
+// answers must not keep it long: five seconds holds such a peer for half of
+// what one write may take by default (defaultPeerWriteTimeout). A peer still
+// reading what came before the frame when they pass still receives it, since
+// the connection then ends without a reset (lingerClose). A peer whose write
+// failed is read for as long (failedWriteReadWait).
+const closeHandshakeTimeout = 5 * time.Second
+
+// sendCloseFrame writes the queued WS close control frame and leaves the
+// connection to the closing handshake (RFC 6455, section 1.4): the read loop,
+// which drops input from enqueueClose on, reads until the peer's close frame
+// arrives or closeHandshakeTimeout passes, and its teardown then ends the
+// connection (lingerClose). Closing right after the frame lost it whenever the
+// peer had sent frames the server had not read: a socket closed with input
+// unread, or that input reaches after the close, is reset, and the reset
+// discards what the peer had not yet received, the close frame among it. A
+// close frame already sent for a cancel cause (closeForCause) begins the same
+// handshake. With no close frame to send, or one that cannot be written, the
+// connection is closed at once. Called only from the writer goroutine (via
+// runWriter) or the enqueueClose full-queue fallback.
 func (p *peer) sendCloseFrame() {
 	p.wmu.Lock()
 	code, reason := p.closeCode, p.closeReason
 	p.wmu.Unlock()
-	if code != 0 {
-		_ = p.conn.WriteControl(gws.CloseMessage,
-			gws.FormatCloseMessage(code, reason),
-			time.Now().Add(p.server.peerWriteTimeout()))
+	if code == 0 {
+		_ = p.conn.Close()
+		return
 	}
-	_ = p.conn.Close()
+	err := p.conn.WriteControl(gws.CloseMessage,
+		gws.FormatCloseMessage(code, reason),
+		time.Now().Add(p.server.peerWriteTimeout()))
+	if err == nil || errors.Is(err, gws.ErrCloseSent) {
+		p.closeSent.Store(true)
+		err = p.conn.SetReadDeadline(time.Now().Add(closeHandshakeTimeout))
+	}
+	if err != nil {
+		_ = p.conn.Close()
+	}
+}
+
+// closeForCause sends the peer the close frame for a cancel cause (see
+// Server.ServeHTTP) and waits out the closing handshake, as sendCloseFrame
+// leaves its close to it: until the read loop ends on the peer's close frame,
+// closeHandshakeTimeout passes, or the server shuts down. It reports whether
+// the read loop's teardown ends the connection, as it does once the frame is
+// written and the wait ends on the read loop or on the timer, which ends the
+// read loop; the caller closes the connection otherwise. It runs on the
+// connection's own context-watcher goroutine, so the wait holds up no caller.
+// The frame goes out at once, ahead of the queued frames, which are never
+// written after it (see writeToConn), and nothing is queued for the peer from
+// here on (see closingLocked). The read loop drops the peer's input from here
+// on too, since WriteControl can wait on a writer stuck on a peer that has
+// stopped reading. A frame that cannot be written within the server's
+// close-frame deadline (Server.CloseFrameTimeout) ends the wait at once. The
+// wait is a timer, not sendCloseFrame's read deadline, because this runs
+// beside the read loop, which clears its read deadline on a peer's first
+// frame.
+func (p *peer) closeForCause(code int, reason string) bool {
+	p.inputClosed.Store(true)
+	p.wmu.Lock()
+	if p.closeCode == 0 {
+		p.closeCode, p.closeReason = code, reason
+	}
+	p.wmu.Unlock()
+	err := p.conn.WriteControl(gws.CloseMessage,
+		gws.FormatCloseMessage(code, reason),
+		time.Now().Add(p.server.closeFrameTimeout()))
+	if err != nil && !errors.Is(err, gws.ErrCloseSent) {
+		return false
+	}
+	p.closeSent.Store(true)
+	timer := time.NewTimer(closeHandshakeTimeout)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return true
+	case <-p.server.shutdownCh:
+		return false
+	case <-timer.C:
+		return p.conn.SetReadDeadline(time.Now()) == nil
+	}
+}
+
+// lingerClose ends the connection of a peer that was sent a close frame and
+// did not answer it within the closing handshake, without resetting it. The
+// frame can still wait in the socket's buffers behind what was written before
+// it, and a socket closed while the peer still sends is reset, which discards
+// all of that, the frame among it: the peer, still reading, then reads a reset
+// and no close code. So the write side is shut first, which sends what the
+// buffers hold and then the end of the stream, and what the peer still sends
+// is read and dropped until it closes its side, the write timeout
+// (PeerWriteTimeout) passes or the server shuts down. The peer has left its
+// room by then (handleDisconnect), so it holds only its socket meanwhile. A
+// connection that cannot be half-closed is closed at once.
+func (p *peer) lingerClose() {
+	nc := p.conn.NetConn()
+	half, ok := nc.(interface{ CloseWrite() error })
+	if !ok || half.CloseWrite() != nil {
+		_ = nc.Close()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-p.server.shutdownCh:
+			_ = nc.Close()
+		case <-done:
+		}
+	}()
+	if nc.SetReadDeadline(time.Now().Add(p.server.peerWriteTimeout())) == nil {
+		_, _ = io.Copy(io.Discard, nc)
+	}
+	close(done)
+	_ = nc.Close()
+}
+
+// closingLocked reports, with wmu held, whether a close frame is queued for the
+// peer or has been sent to it. No data frame is queued for a closing peer: each
+// enqueue site asks this first, so nothing is queued to be dropped later. RFC
+// 6455 (section 5.5.1) lets an endpoint send no data frame after its Close
+// frame, and frames queued during the closing handshake would fill the queue
+// and close the connection as a slow peer's before the peer had answered.
+func (p *peer) closingLocked() bool {
+	return p.closeCode != 0
 }
 
 // applyAwareness applies an awareness frame from this peer, recording which
@@ -581,6 +788,14 @@ func (p *peer) handleDisconnect() {
 		// channel and exit cleanly.
 		<-p.writerDone
 
+		// The join hook runs on its own goroutine and may still be running,
+		// for instance inside a CloseRoom that waits for this read loop. The
+		// peer stays in the room until the hook returns, so OnPeerLeave below
+		// never precedes it.
+		if p.joinDone != nil {
+			<-p.joinDone
+		}
+
 		rm := p.room
 
 		// Acquire both locks (server map first, then room) to atomically remove
@@ -594,6 +809,17 @@ func (p *peer) handleDisconnect() {
 		empty := len(rm.peers) == 0
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
+
+		if hook := p.server.OnPeerLeave; hook != nil {
+			p.server.safeHook("OnPeerLeave", func() { hook(p.ctx, p.roomName) })
+		}
+
+		// The peer is the origin of every apply it made, which a document that
+		// discards refused drains records beside what each apply parked; the
+		// peer applies nothing more, so the record lets it go
+		// (crdt.Doc.ForgetParkedOrigin), and with it its connection and
+		// buffers, rather than keeping it for as long as what it parked stays.
+		rm.doc.ForgetParkedOrigin(p)
 
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.
@@ -611,52 +837,57 @@ func (p *peer) handleDisconnect() {
 		// the hook on the same room name. (#93 self-review B1.)
 		roomEvicted := false
 
-		// FLUSH-BEFORE-EVICT (#175 follow-up). When the room is now empty, make
-		// the pending coalesced batch durable BEFORE evicting the room from
-		// s.rooms — while the worker is still alive and the room is still
-		// discoverable. A quick reconnect then either finds this warm room or
-		// reads an up-to-date store, never a stale one. We must NOT close
-		// persistStop for this flush: closing it triggers the worker's own
-		// exit-flush, but a reconnect can beat that; the flushReq path is what
-		// guarantees durability-while-discoverable. Guard against a worker that
-		// already exited (e.g. CloseRoom raced us) via the persistDone branch.
+		// FLUSH-BEFORE-EVICT (#175 follow-up). When the room is now empty, ask
+		// the worker to flush the pending batch BEFORE this path removes the
+		// room from s.rooms, so a reconnect that loads the store after that
+		// removal finds what the flush stored. Another teardown may already
+		// have removed the room, and the worker can still take this request
+		// after that. See room.flushReq and awaitOverflow for what a flush
+		// covers; updates the room's feeder still holds can land later. We
+		// must NOT close persistStop for this flush: closing it triggers the
+		// worker's own exit-flush, but a reconnect can beat that. Guard against
+		// a worker that already exited via the persistDone branch.
 		//
-		// The ack is a real durability barrier: flushOK is true only if the batch
-		// was actually persisted. On failure we ABORT eviction below — keeping the
-		// room + worker alive so the retained batch is retried on the next teardown
-		// / Shutdown, and a reconnect meanwhile finds the warm in-memory doc rather
+		// flushOK starts true and an ack sets it: true only if the flush's own
+		// stores succeeded, or it had nothing to write. With no ack it stays
+		// true. On a false ack we ABORT eviction below: this path neither
+		// removes the room nor stops the worker, so a batch the coalescing
+		// path retained is attempted again later, and a reconnect meanwhile,
+		// while the room stays in s.rooms, finds the warm in-memory doc rather
 		// than reloading a stale store (which would silently lose the edit).
 		// CRITICAL: no lock (rmu / rm.mu) may be held across the send/ack; the ack
 		// is buffered (cap 1) so the worker never blocks reporting the result.
 		flushOK := true
 		if empty && rm.flushReq != nil {
 			ack := make(chan bool, 1)
+			rm.awaitOverflow()
 			select {
 			case rm.flushReq <- ack:
 				flushOK = <-ack
 			case <-rm.persistDone:
-				// Worker already gone (raced by CloseRoom/shutdown); its exit-flush
-				// handled durability best-effort. Leave flushOK true so eviction can
-				// still finish tearing down this defunct room.
+				// Worker already gone; its exit-flush handled durability
+				// best-effort. Leave flushOK true so this path goes on as after
+				// a true ack, to the checks below.
 			}
 		}
 
-		// Re-check emptiness under the locks and evict only if still empty AND the
-		// flush persisted: a peer may have reconnected during the (possibly slow)
-		// flush above, or the flush may have failed. evict gates both the
-		// persistStop close and the persistDone wait so they stay consistent —
-		// when we abort (flush failed) the worker stays alive and we must NOT wait
-		// on persistDone (it would block forever).
+		// Re-check emptiness under the locks and evict only if still empty AND
+		// flushOK is true (a true ack, or no flush at all): a peer may have
+		// reconnected during the (possibly slow) flush above, or the flush may
+		// have failed. evict gates both the persistStop close and the
+		// persistDone wait so they stay consistent — when we abort (flush
+		// failed) this path does not stop the worker, so a wait on persistDone
+		// could block forever.
 		//
 		// IDLE RESIDENCY (#183). When Server.RoomIdleTimeout > 0, a still-empty
-		// room whose flush succeeded is NOT evicted: instead we stamp
-		// rm.idleSince and leave it resident (persistStop stays open, worker
-		// stays alive) so a rejoin reuses the warm in-memory doc with no
-		// reload. This only changes what happens on the safe (flushOK) path;
-		// a flush failure still leaves the room alive exactly as before
-		// (evict stays false), matching pre-#183 behaviour, and does NOT stamp
-		// idleSince — an unflushed room isn't safely idle. RoomIdleTimeout==0
-		// evicts when stillEmpty && flushOK and no caller is inside the room.
+		// room with flushOK true is NOT evicted: instead we stamp
+		// rm.idleSince and do not remove it or close persistStop, so a rejoin
+		// reuses the warm in-memory doc with no reload.
+		// This only changes what happens on the flushOK path; a flush failure
+		// still leaves the room resident exactly as before (evict stays false),
+		// matching pre-#183 behaviour, and does NOT stamp idleSince — an
+		// unflushed room isn't safely idle. RoomIdleTimeout==0 evicts when
+		// stillEmpty && flushOK and no caller is inside the room.
 		stillEmpty := false
 		evict := false
 		if empty {
@@ -680,7 +911,7 @@ func (p *peer) handleDisconnect() {
 				if rm.persistStop != nil {
 					select {
 					case <-rm.persistStop:
-						// already closed by CloseRoom
+						// already closed by another teardown
 					default:
 						close(rm.persistStop)
 					}
@@ -691,21 +922,21 @@ func (p *peer) handleDisconnect() {
 
 			// Wait for the persistence goroutine to drain and exit before the
 			// room reference becomes garbage. Only wait when we actually evicted
-			// (closed persistStop, or found it already closed by CloseRoom):
-			// otherwise the worker is still running (a peer rejoined, or we aborted
-			// on flush failure) and this would block forever.
+			// (closed persistStop, or found it already closed): otherwise this
+			// path has not stopped the worker and the wait could block forever.
 			if evict && rm.persistDone != nil {
 				<-rm.persistDone
 			}
 		}
 
-		// #60 — Fire lifecycle hooks AFTER locks released and persistence
-		// drain finished. OnLastPeer signals the 1→0 transition; the room
-		// may or may not also be evicted (eviction is currently eager but
-		// could become lazy in a future release). OnUnloadDocument fires
-		// only when we were the path that actually evicted the room from
-		// the server map (roomEvicted) — otherwise CloseRoom raced us and
-		// has already / will already fire it. Both hooks are panic-safe.
+		// #60 — Fire lifecycle hooks AFTER locks released and, when this path
+		// evicted, the persistence drain finished. OnLastPeer signals the 1→0
+		// transition; the room may or may not also be evicted (eviction is
+		// currently eager but could become lazy in a future release).
+		// OnUnloadDocument fires only when we were the path that actually
+		// removed the room from the server map (roomEvicted); a room this path
+		// does not remove gets it from the teardown that does. Both hooks are
+		// panic-safe.
 		if empty {
 			if hook := p.server.OnLastPeer; hook != nil {
 				p.server.safeHook("OnLastPeer", func() {
@@ -868,6 +1099,34 @@ func (p *peer) broadcastSync(syncMsg []byte) {
 	}), true)
 }
 
+// broadcastUpdate sends update, a V1 update, as a sync Update message to the
+// room's peers, the sender too unless excludeSelf (syncUpdateFrame).
+func (p *peer) broadcastUpdate(update []byte, excludeSelf bool) {
+	p.broadcast(syncUpdateFrame(update), excludeSelf)
+}
+
+// syncUpdateFrame is the Sync frame (outer type 0) of an Update message
+// carrying update, built in one buffer of its exact length. A relayed update
+// can be as long as the frame its sender sent, and building it through
+// ygsync.EncodeUpdate and an encoder would copy it twice more, the pooled
+// encoder keeping a buffer of that length after.
+func syncUpdateFrame(update []byte) []byte {
+	n := uint64(len(update))
+	frame := make([]byte, 0, 2+uvarintLen(n)+len(update))
+	frame = append(frame, byte(msgSync), byte(ygsync.MsgUpdate))
+	frame = binary.AppendUvarint(frame, n) // lib0's var uint is LEB128
+	return append(frame, update...)
+}
+
+// uvarintLen is the bytes binary.AppendUvarint writes n in.
+func uvarintLen(n uint64) int {
+	l := 1
+	for ; n >= 0x80; n >>= 7 {
+		l++
+	}
+	return l
+}
+
 // broadcastAwareness sends an awareness update to every current room peer, including its sender.
 func (p *peer) broadcastAwareness(awMsg []byte) {
 	p.broadcast(encoding.EncodeBytes(func(enc *encoding.Encoder) {
@@ -903,9 +1162,10 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 	for _, other := range targets {
 		// Guard against sending to a closed channel: check p.closed under
 		// wmu before attempting the channel send. handleDisconnect sets closed
-		// under wmu before closing writeCh, so this is race-free.
+		// under wmu before closing writeCh, so this is race-free. A closing
+		// peer is skipped too (closingLocked).
 		other.wmu.Lock()
-		if other.closed || other.queueClosed {
+		if other.closed || other.queueClosed || other.closingLocked() {
 			other.wmu.Unlock()
 			continue
 		}
@@ -933,10 +1193,11 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 
 // write enqueues a raw binary message for delivery to this peer via the
 // per-peer writer goroutine. H2: skips the write if the peer has already
-// been marked closed. If the queue is full the peer is disconnected:
-// a dropped handshake reply (sendSync / sendAwareness) leaves the remote
-// peer hung waiting for a response it will never receive. Closing the
-// connection forces a reconnect-and-resync, matching the broadcast contract.
+// been marked closed, or is closing (closingLocked). If the queue is
+// full the peer is disconnected: a dropped handshake reply (sendSync /
+// sendAwareness) leaves the remote peer hung waiting for a response it will
+// never receive. Closing the connection forces a reconnect-and-resync,
+// matching the broadcast contract.
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
@@ -947,7 +1208,7 @@ func (p *peer) write(data []byte) {
 // writeLocked is write with wmu held, leaving handshake frames outside the
 // byte budget.
 func (p *peer) writeLocked(data []byte, handshake bool) {
-	if p.closed || p.queueClosed {
+	if p.closed || p.queueClosed || p.closingLocked() {
 		return
 	}
 	if full := p.enqueueLocked(data, "direct send", handshake); full {
@@ -961,8 +1222,13 @@ func (p *peer) writeLocked(data []byte, handshake bool) {
 	}
 }
 
-// closeConn closes the connection and makes the read loop drop unhandled
-// input, since a reconnecting client sends its updates again.
+// closeConn closes the connection and makes the read loop drop the input it
+// has not handled. It ends a peer the server is done with while the peer is
+// still there to reconnect, such as one whose queue overflowed, one cancelled
+// or shut down, or one that asked to close, and a client that reconnects
+// sends its updates again. A write that fails while the read loop still takes
+// the peer's input does not call it: the peer may be gone for good with its
+// last frames unread (see writeToConn).
 func (p *peer) closeConn() {
 	p.inputClosed.Store(true)
 	_ = p.conn.Close()
@@ -1021,8 +1287,20 @@ func (p *peer) runWriter() {
 // disconnect path and teardown — to run concurrently with a write. Returns false
 // when the writer goroutine should exit.
 //
-// A failed write closes the connection with closeConn, because gorilla's read
-// side outlives a write timeout and would keep the peer in its room.
+// A failed write stops the writer (stopWriting): what is queued is dropped and
+// nothing more is queued for the peer, but the connection stays open, and the
+// read loop goes on handling what the peer sent until the peer's close frame,
+// the end of the stream, or a deadline failedWriteReadWait away, whichever
+// comes first; its teardown then ends the connection and the peer leaves its
+// room. A browser closing a page sends its close frame behind its last edit and
+// drops the connection without waiting for the server's, so a write to it
+// fails while that edit still waits to be read, and closing the connection
+// here would lose the edit. The deadline is what ends a peer that stays
+// connected, since gorilla's read side outlives a write timeout and would
+// keep the peer in its room. A write that fails once the read loop drops the
+// peer's input (inputClosed) closes the connection with closeConn, since
+// nothing it could read is wanted. A write refused because a close frame went
+// out first does neither: that close's handshake ends the connection.
 func (p *peer) writeToConn(data []byte) bool {
 	p.wmu.Lock()
 	closed := p.closed
@@ -1042,17 +1320,77 @@ func (p *peer) writeToConn(data []byte) bool {
 		return false
 	}
 	if err := p.conn.WriteMessage(gws.BinaryMessage, data); err != nil {
-		// A write that fails after the server closed the connection is expected.
-		lg := p.server.log()
-		logf := lg.Warn
-		if p.inputClosed.Load() {
-			logf = lg.Debug
+		if errors.Is(err, gws.ErrCloseSent) {
+			// The close frame went out ahead of this frame, from enqueueClose's
+			// full-queue fallback or for a cancel cause (closeForCause), and
+			// gorilla writes nothing after it. Closing the connection here
+			// would lose that frame to a reset (see sendCloseFrame). What is
+			// still queued is dropped now rather than held until the handshake
+			// ends; a closing peer is queued nothing more (closingLocked), and
+			// handleDisconnect closes writeCh, which ends this loop.
+			p.server.log().Debug("close frame sent ahead of queued frames; dropping them", "room", p.roomName)
+			for range p.writeCh {
+			}
+			return false
 		}
-		logf("write to peer failed; closing", "room", p.roomName, "err", err)
-		p.closeConn()
+		if p.inputClosed.Load() {
+			// A write that fails after the server closed the connection, or
+			// began to close it, is expected.
+			p.server.log().Debug("write to peer failed; closing", "room", p.roomName, "err", err)
+			p.closeConn()
+			return false
+		}
+		p.stopWriting(err)
 		return false
 	}
 	return true
+}
+
+// stopWriting ends the writer's work for a peer whose write failed with err
+// while the read loop still takes its input, and gives the read loop
+// failedWriteReadWait at most to finish. Nothing more is queued for the peer
+// (queueClosed), and what is queued is dropped until handleDisconnect closes
+// writeCh, as after a close frame (see writeToConn). The read deadline is
+// stored before it is set, so the read loop keeps it (setReadLoopDeadline),
+// and is set on the net.Conn, whose methods any goroutine may call, since
+// gorilla leaves its own SetReadDeadline to the read loop. The warning is
+// logged once the deadline is in place. A deadline that cannot be set closes
+// the connection.
+func (p *peer) stopWriting(err error) {
+	p.wmu.Lock()
+	p.queueClosed = true
+	p.wmu.Unlock()
+	wait := p.server.failedWriteReadWait()
+	deadline := time.Now().Add(wait)
+	p.failedWriteDeadline.Store(deadline.UnixNano())
+	if derr := p.conn.NetConn().SetReadDeadline(deadline); derr != nil {
+		p.server.log().Warn("write to peer failed; closing", "room", p.roomName, "err", err)
+		p.closeConn()
+	} else {
+		p.server.log().Warn("write to peer failed; stop writing, read on until the close",
+			"room", p.roomName, "err", err, "readWait", wait)
+	}
+	for range p.writeCh {
+	}
+}
+
+// setReadLoopDeadline sets the read loop's own read deadline, t, and then sets
+// back the deadline a failed write set (stopWriting), if one did, so that
+// neither the read loop's first-read deadline nor its clearing of that deadline
+// on the peer's first frame lifts the bound on a peer the server no longer
+// writes to. It runs only on the read loop. However it interleaves with
+// stopWriting, the failed write's deadline is the last one set: stopWriting
+// stores the deadline before it sets it, and this loads it after it sets t, so
+// either the load sees it and sets it again after t, or the load came before
+// the store, and so t was set before stopWriting sets the deadline.
+func (p *peer) setReadLoopDeadline(t time.Time) error {
+	if err := p.conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	if d := p.failedWriteDeadline.Load(); d != 0 {
+		return p.conn.SetReadDeadline(time.Unix(0, d))
+	}
+	return nil
 }
 
 // maybeResync sends a one-shot full-state resync (SyncStep2 + current awareness)
