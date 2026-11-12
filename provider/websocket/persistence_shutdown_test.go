@@ -140,9 +140,11 @@ func (a *strandedGateAdapter) text(t *testing.T, key string) string {
 	return d.GetText(key).ToString()
 }
 
-// awaitStrandedWriter blocks until at least one committing goroutine has
-// registered in the stranded-write path. Tests use it to order a commit ahead
-// of the worker's exit so they assert against Shutdown's join rather than
+// awaitStrandedWriter blocks until at least one goroutine has registered in
+// the stranded-write path. That counter also counts a room's feeder, but these
+// tests commit far less than the room's buffer, so no feeder runs and the
+// goroutine it sees is the committer. Tests use it to order a commit ahead of
+// the worker's exit so they assert against Shutdown's join rather than
 // against the residual window the join cannot cover.
 func awaitStrandedWriter(t *testing.T, s *ygws.Server) {
 	t.Helper()
@@ -664,10 +666,11 @@ func TestPersistenceShutdown_ReturnsPromptlyWithoutProducers(t *testing.T) {
 // It asserts a property that IS sound under this race, rather than "something
 // was stored": every commit whose Transact had RETURNED before Shutdown
 // returned must be in the adapter. That follows from the design — by the time
-// the observer returns, the update has either been buffered while the
-// retirement latch was open (so the worker's final drain, which precedes
-// persistDone, which precedes Shutdown's own waits, takes it) or been written
-// synchronously by the committer. Commits still in flight when Shutdown
+// the observer returns, the update has been buffered while the retirement
+// latch was open (so the worker takes it before persistDone, which precedes
+// Shutdown's own waits), written through persistStranded before the commit
+// returns, or queued for the room's feeder, which Shutdown also waits for
+// (Server.stranded). Commits still in flight when Shutdown
 // returns are excluded on purpose: that is the acknowledged residual, and a
 // test must not assert away a limit the code really has.
 //
