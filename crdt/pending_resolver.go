@@ -283,12 +283,30 @@ func parkWithinUpdatePending(txn *Transaction, pending []*Item) error {
 			// it found it.
 			j.keepQueueFor(s.pending, pl)
 		}
+		// A queued struct the merge drops leaves the queue for good.
+		for i, q := range pl.held {
+			if !pl.keepHeld[i].kept() {
+				txn.noteGone(q.Item)
+			}
+		}
 		// A GC struct the merge grew gains deleted-range clocks, which the
 		// document holds as a range record, not as bytes of content. A widened
 		// range is no heap, so the grown span is not charged; the arriving GC
 		// struct is bounded like any other, by Decoded and Structs. What the
 		// merge changes of the encoded state is a report's (measureQueueMerge).
 		merged := measureQueueMerge(txn, pl)
+		// A merge can park more clocks by extending a held GC struct without
+		// appending any arrival. The commit note and log must see the extension,
+		// but the parked-origin record must not treat that struct as an arrival.
+		if (txn.doc.commitNote != nil || len(txn.doc.updateLogs) > 0) && !txn.isSpeculative() {
+			for i, held := range pl.held {
+				keep := pl.keepHeld[i]
+				if keep.kept() && keep.end > held.ID.Clock+held.Content.Len() {
+					p := txn.parkRecord()
+					p.grown = append(p.grown, held.Item)
+				}
+			}
+		}
 		pending = s.pending.apply(pl, pending, s.parked != nil && len(s.parked.items) > 0)
 		merged.note(pl, s.pending)
 	}
@@ -322,6 +340,7 @@ func parkWithinUpdatePending(txn *Transaction, pending []*Item) error {
 			s.pending = &pendingUpdate{missing: make(StateVector), tailClient: item.ID.Client, tailValid: true}
 		}
 		s.pending.items = append(s.pending.items, item)
+		s.pending.bytes += structBytes(item)
 		s.pending.noteTail(item)
 		// parkedMissing copies the map the journal of a bounded document's
 		// apply keeps, so an update the document refuses leaves the clocks its
