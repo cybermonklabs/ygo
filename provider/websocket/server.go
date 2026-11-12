@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -49,8 +50,10 @@ func (s *Server) safeHook(name string, fn func()) {
 
 // defaultPeerWriteTimeout is the deadline on one WebSocket write when
 // Server.PeerWriteTimeout is not set. A peer that stops reading is detected
-// and disconnected within this window, so a slow reader cannot block the
-// broadcast loop for every other peer.
+// within this window and nothing more is written to it, so a slow reader
+// cannot block the broadcast loop for every other peer. A peer that stays
+// connected can keep its place in its room until the later read deadline a
+// failed write sets (failedWriteReadWait).
 const defaultPeerWriteTimeout = 10 * time.Second
 
 // defaultCloseFrameTimeout is the deadline on the close frame sent for a
@@ -62,18 +65,14 @@ const defaultCloseFrameTimeout = time.Second
 // frame payload is at most 125 bytes, two of them the code.
 const maxCloseReasonBytes = 123
 
-// closeFrameFor returns the close frame a cancel cause asks for, or nil when
-// the cause names no sendable close code.
-func closeFrameFor(cause error) []byte {
+// causeClose returns the close code and reason a cancel cause asks for; ok is
+// false when the cause names no sendable close code.
+func causeClose(cause error) (code int, reason string, ok bool) {
 	var cc interface{ CloseCode() (int, string) }
 	if !errors.As(cause, &cc) {
-		return nil
+		return 0, "", false
 	}
-	code, reason, ok := sendableClose(cc.CloseCode())
-	if !ok {
-		return nil
-	}
-	return gws.FormatCloseMessage(code, reason)
+	return sendableClose(cc.CloseCode())
 }
 
 // sendableClose returns the code and reason a close frame carries for code
@@ -200,6 +199,21 @@ func (s *Server) closeFrameTimeout() time.Duration {
 	return defaultCloseFrameTimeout
 }
 
+// failedWriteReadWait is how long the read loop goes on reading a peer after
+// a write to it failed (see writeToConn). A peer that has gone left what it
+// sent, its close frame among it, to be read at once, so the wait bounds only
+// a peer that stays connected, which keeps its place in its room until then.
+// It is closeHandshakeTimeout, the time a peer sent a close frame has to
+// answer it, so a peer the server stops writing to is waited for no longer
+// than one the server closes. A test may set readWaitAfterFailedWrite to
+// replace it.
+func (s *Server) failedWriteReadWait() time.Duration {
+	if s.readWaitAfterFailedWrite > 0 {
+		return s.readWaitAfterFailedWrite
+	}
+	return closeHandshakeTimeout
+}
+
 // SlowPeerPolicy selects how the server reacts when a peer's broadcast write
 // queue overflows.
 type SlowPeerPolicy int
@@ -283,6 +297,25 @@ type PersistenceAdapterContext interface {
 	StoreUpdateContext(ctx context.Context, room string, update []byte) error
 }
 
+// PersistenceAdapterLoadContext is an optional extension to PersistenceAdapter.
+// When the adapter implements it, the server loads a room with LoadDocContext
+// instead of LoadDoc, and passes the context of the call that created the
+// room: the request context of a peer's connection (ServeHTTP), or the ctx
+// given to Apply or Inject. The adapter sees that caller's values, deadline
+// and cancellation, so it can, for example, bound a wait in the load by the
+// caller's deadline. Adapters that implement only PersistenceAdapter are
+// loaded with LoadDoc, as before.
+//
+// One load serves every caller that waits for the room. An error the adapter
+// returns, ctx.Err() included, fails the load for all of them, and the next
+// call for the room loads it again.
+type PersistenceAdapterLoadContext interface {
+	// LoadDocContext is LoadDoc with the context of the call that created
+	// the room. ctx is never nil: a nil context loads with
+	// context.Background().
+	LoadDocContext(ctx context.Context, room string) ([]byte, error)
+}
+
 // CompactableAdapter is an optional extension to PersistenceAdapter. When the
 // adapter implements it, the server calls Compact to signal a good time to
 // collapse stored updates for a room into a compact form (e.g. merge the update
@@ -301,18 +334,26 @@ type PersistenceAdapterContext interface {
 // (how much history to keep) is the adapter's concern.
 //
 // That serialisation is per room INSTANCE, not per room NAME — read this if
-// your Compact mutates shared state keyed by name. Two sources of overlap:
+// your Compact mutates shared state keyed by name. Three sources of overlap:
 //
 //   - Teardown followed by re-creation. A room's worker can still be in its
 //     exit-path Compact while a client reconnects and a brand-new room of the
 //     same name starts writing. This window predates #229 (see
 //     handleDisconnect's flush-then-evict sequence in peer.go).
+//   - A room's feeder after teardown. Teardown waits for the room's worker
+//     but not for its feeder, and its flush barrier waits only for the
+//     updates handed to persistence before the flush began. What the feeder
+//     still holds when it finds the worker retired it writes itself, through
+//     persistStranded, once the worker has exited, possibly after teardown
+//     returned and while a successor room of the same name writes.
 //   - A retained *crdt.Doc. Nothing calls doc.Destroy on teardown, so a caller
 //     holding the doc — from GetDoc, or from an OnLoadDocument hook — keeps its
-//     persistence observer alive, and every later commit is written directly by
-//     the committing goroutine (#229; before #229 those commits were silently
-//     dropped instead). Those writes are serialised among themselves, but not
-//     against a successor room of the same name, and they are unbounded in time.
+//     persistence observer alive, and every later commit is written through
+//     persistStranded: by the committing goroutine itself or, while the
+//     room's feeder still runs, after the feeder hands it on (#229; before
+//     #229 those commits were silently dropped instead). Those writes are
+//     serialised among themselves, but not against a successor room of the
+//     same name, and they are unbounded in time.
 //
 // If your adapter's Compact is not safe against a concurrent StoreUpdate for
 // the same room name, serialise inside the adapter. Every store this repo ships
@@ -546,10 +587,13 @@ func (m *MemoryPersistence) LoadDoc(room string) ([]byte, error) {
 // concurrent writes across trials during a concurrent Shutdown, because the
 // shutdown drain then reused a ctx a separate goroutine cancels concurrently.
 // #229 has since fixed the worker side of that — every final flush now uses a
-// background ctx, and a store aborted by cancellation is retained and
-// re-stored rather than dropped, so a ctx-aware adapter no longer loses the
-// tail. The reason to stay off that path is now the plain one: cancellation
-// is a lever for adapters with something to abort, and this one has nothing.
+// background ctx, and a failed store is retained rather than dropped and
+// attempted again, on the exit path at the latest: on the strict path when
+// the worker finds its ctx cancelled as it checks after the store returned,
+// on the coalescing path whenever a flush before the exit path fails. So a
+// ctx-aware adapter no longer loses the tail to that cancellation. The reason
+// to stay off that path is now the plain one: cancellation is a lever for
+// adapters with something to abort, and this one has nothing.
 func (m *MemoryPersistence) StoreUpdate(room string, update []byte) error {
 	if m.adapter == nil {
 		return errMemoryPersistenceNotConstructed
@@ -671,6 +715,10 @@ type room struct {
 	doc       *crdt.Doc
 	awareness *awareness.Awareness
 	peers     map[*peer]struct{}
+	// stores is, under Server.AnswerOnceStored, this room instance's record
+	// of the stores of its commits, which the peers' answers wait for
+	// (armStore, noteStored).
+	stores roomStores
 
 	// ready is closed exactly once, by the goroutine that created the room, when
 	// the off-lock load (LoadDoc + decode + OnLoadDocument) has finished — whether
@@ -703,16 +751,32 @@ type room struct {
 	// ordering is the whole point, and it is what makes the handoff in
 	// loadRoom's doc.OnUpdate observer race-free (#229):
 	//
-	//	if a producer's send into persistCh completed while persistRetire was
-	//	still open, the worker's final drain — which strictly follows
-	//	close(persistRetire) — is guaranteed to see the buffered element;
-	//	otherwise the producer sees persistRetire closed and takes over the
-	//	write itself via persistStranded.
+	//	With no feeder running, a producer whose send into persistCh completed
+	//	while persistRetire was still open leaves the update to the worker:
+	//	its loop takes it before the worker retires, or it is still buffered
+	//	when the final drain, which strictly follows close(persistRetire),
+	//	reads persistCh. A producer that finds persistRetire closed calls
+	//	persistStranded: before it would send, to write the update itself;
+	//	after its send, to write what the drain left in persistCh, a send that
+	//	completed after the latch closed included, unless another
+	//	persistStranded call took it first. A producer that finds the latch
+	//	open and the buffer full neither sends nor stores: it queues the
+	//	update and starts the room's feeder. While a feeder runs, a producer
+	//	queues the update without reading the latch. The feeder hands the
+	//	queue on under the same latch: a send of its that completed while
+	//	persistRetire was open is taken by the worker, by its loop or its final
+	//	drain, and a later one by that drain if the drain still sees it; once
+	//	it finds persistRetire closed it calls persistStranded, which writes
+	//	what is left in persistCh and then what the feeder still holds.
 	//
-	// Before #229 the worker exited on shutdownCh with no such latch, so every
-	// transaction committed after the one-shot drain landed in the 256-slot
-	// buffer with no reader and was lost without a trace — the exact opposite
-	// of the guarantee the package documents.
+	// Before #229 there was no such latch: the observer chose between a send
+	// into persistCh and persistStop, and the worker also exited on
+	// shutdownCh. After an exit on shutdownCh, with persistStop still open, up
+	// to 256 later commits landed in the buffer with no reader and the next one
+	// blocked its committer until persistStop closed; after an exit on
+	// persistStop, the observer's select either enqueued a commit into that
+	// unread buffer or dropped it. Either way the update was lost without a
+	// trace — the exact opposite of the guarantee the package documents.
 	persistRetire chan struct{}
 
 	// persistFallbackMu serialises the post-retirement direct writes performed
@@ -722,12 +786,118 @@ type room struct {
 	// room, so the fallback must provide that serialisation itself.
 	persistFallbackMu sync.Mutex
 
-	// flushReq requests an on-demand durable flush of the pending batch without
-	// stopping the worker. The worker drains persistCh, flushes with a
-	// background ctx, and reports the result on the sent ack channel: true only
-	// if the batch was fully persisted, false if any store failed (the batch is
-	// then retained for a later retry). The ack is a real durability barrier —
-	// teardown gates eviction on a true result. Callers MUST use a buffered ack
+	// persistMu guards the fields below it. persistOverflow holds the updates
+	// the doc.OnUpdate observer queued instead of sending them to persistCh
+	// (persistUpdate): while a feeder runs, every update, whatever the
+	// worker's state; with none running, an update the buffer had no room
+	// for, which starts one. An update the observer finds the worker retired
+	// for, with no feeder running, it stores itself (persistStranded) instead
+	// of queueing it. The queue keeps the order persistUpdate ran in, which
+	// need not be commit order: observers fire after the document's lock is
+	// released, so the commits of two goroutines can reach it in either
+	// order, and crdt.buildPhase2 runs a commit's type, deep and
+	// after-transaction observers, and the OnUpdate observers registered
+	// before persistence's (in an OnLoadDocument hook, say), before
+	// persistence's observer, so a commit one of them makes on the same
+	// goroutine reaches persistUpdate before the commit that triggered it. A
+	// feeder goroutine (feedPersistence) hands the queue on; persistFeeding is
+	// set while it runs. persistQueued counts the updates ever appended to
+	// persistOverflow, and persistHanded those the feeder has handed on, by a
+	// send to persistCh or, once it found the worker retired, through
+	// persistStranded. persistWaiters holds the waits on that count, lowest
+	// mark first; the feeder releases each as persistHanded reaches its mark
+	// (handedOnLocked).
+	//
+	// A wait records persistQueued when it begins and covers only that many,
+	// so a commit made while it waits queues behind it instead of extending
+	// it. A peer's read loop waits so before it applies each update a
+	// read-write peer sends (awaitPersistence), so storage lag still slows a
+	// fast peer. The wait covers everything the read loop committed before it
+	// began, so until the worker retires, what one read loop has in the queue
+	// is at most what it committed since its last wait: the commits of the one
+	// update it applied after that wait, which can be more than one - a remote
+	// update that changes formatted text can be followed, in the same apply,
+	// by the local transaction of the document's format cleanup
+	// (crdt.WithFormatCleanup, Doc.SetFormatCleanup), and consumer code the
+	// apply runs (Server.OnPeerUpdate, a document observer) can commit too -
+	// and whatever consumer code it ran for the peer's other messages since
+	// then committed (an OnStateless hook, say). A flush barrier waits so
+	// before it asks the worker to flush (awaitOverflow), so when the flush
+	// reaches the worker every update whose persistUpdate ran before the
+	// barrier began is in persistCh or already taken by the worker; the flush
+	// takes what persistCh holds then, which can include updates handed over
+	// after the barrier. The barrier also returns once the worker has exited,
+	// with updates queued before it possibly still held by the feeder, and
+	// the sender then makes no flush. Observers fire after the document's
+	// lock is released, so a transaction committed before the barrier whose
+	// persistUpdate had not run yet is not among them: it is handled like an
+	// update handed over after the barrier.
+	//
+	// A commit - the persistence observer, on the committing goroutine - never
+	// waits on a running worker. It waits on the worker in one place: when the
+	// observer, having found no feeder running, finds the worker retired
+	// (persistRetire closed), before it would send or after its send,
+	// persistStranded waits for persistDone, the end of the worker's exit,
+	// whose adapter calls (its last stores, a forced version check, Compact)
+	// can wait on what the committer holds; it then waits for
+	// persistFallbackMu, which another persistStranded caller, the feeder
+	// included, holds across its adapter calls (see persistStranded).
+	// What a committer does outside its commit can wait on a running worker:
+	// CloseRoomWithin, called from a Server.Apply callback, waits in
+	// awaitOverflow and on the flush ack.
+	//
+	// The trade: committed updates not yet stored have no bound. While the
+	// worker runs, peers are throttled at their read loop as above; once it
+	// has retired, awaitPersistence no longer waits, and, while a feeder
+	// still runs, what peers commit queues behind it without a wait.
+	// Server.Apply, Server.Inject (the relay's inbound path) and consumer code
+	// holding the *crdt.Doc are not throttled at all: a writer that outpaces
+	// the adapter grows the queue for as long as it writes. What that costs is
+	// the queue's depth, and the time a teardown's flush barrier and Shutdown
+	// take to get through it. Shutdown stops waiting for a feeder when its ctx
+	// expires and can then return ctx.Err() with the rest of the queue not yet
+	// written - expiry neither stops nor cancels the feeder, which can still
+	// finish before Shutdown returns - and a process that exits then
+	// (`Shutdown(ctx); return`) loses what is left. When teardown has retired
+	// the worker, what a feeder still holds as teardown returns is written
+	// afterwards, through persistStranded, possibly after a successor room of
+	// the same name has written; a store that fails there is logged and
+	// dropped. A teardown that leaves the worker running - the room kept
+	// resident (RoomIdleTimeout > 0), a failed flush, a rejoin, a caller
+	// inside the room - leaves the feeder handing its queue to that worker.
+	persistMu       sync.Mutex
+	persistOverflow [][]byte
+	persistFeeding  bool
+	persistQueued   uint64
+	persistHanded   uint64
+	persistWaiters  []persistWaiter
+
+	// flushReq requests an on-demand flush of the pending batch without
+	// stopping the worker. The worker takes what persistCh holds when the
+	// request arrives - which can include updates handed over after the
+	// sender's barrier (awaitOverflow) - and flushes it: on the coalescing path
+	// with a background ctx, together with its pending batch; on the strict
+	// per-update path one store per update, with the worker's ctx. It reports
+	// the result on the sent ack channel: true only if every one of those
+	// stores succeeded, false if any failed, and true for an empty flush,
+	// which writes nothing. On failure the coalescing path retains the batch
+	// for a later retry; the strict path retains a failed store when the
+	// worker finds its ctx cancelled as it checks after the store returned,
+	// for its exit path to attempt again, and drops the rest. On the strict
+	// path the ack covers only the flush's own stores: an update the worker
+	// took before the request arrived had its store attempted then, and a
+	// failed one the worker did not retain was logged and dropped, whatever
+	// the ack says. The last peer's teardown and idle eviction abort eviction
+	// on a false ack. When the worker had already exited they find
+	// persistDone closed, send no request and go on without an ack to their
+	// usual checks, which can still keep the room: handleDisconnect evicts
+	// only a still-empty room with no caller inside and RoomIdleTimeout == 0,
+	// and stamps it idle instead when RoomIdleTimeout > 0; the sweep rechecks
+	// peers, callers and the idle stamp. CloseRoom logs a false ack and goes on
+	// either way.
+	// A sender MUST call awaitOverflow first: the worker takes only what
+	// persistCh holds when the request arrives, so without it the flush misses
+	// the updates still queued for the feeder. Callers MUST use a buffered ack
 	// (cap 1) so the worker's send never blocks. nil when no PersistenceAdapter
 	// is configured.
 	flushReq chan chan bool
@@ -766,10 +936,11 @@ type room struct {
 	// tracks true occupancy, and by those immediate-mutation callers via
 	// clearIdle while they run. Guarded by mu. Rooms stamped idle here
 	// are reclaimed by the background sweeper (idle_sweep.go, started lazily via
-	// ensureIdleSweeper when RoomIdleTimeout > 0): it evicts any room idle longer
-	// than RoomIdleTimeout and, when MaxResidentRooms > 0, the least-recently-idle
-	// rooms in excess of that bound (LRU). This field only records the stamp; the
-	// sweeper acts on it.
+	// ensureIdleSweeper when RoomIdleTimeout > 0 and ManualIdleSweep is false):
+	// it evicts any room idle longer than RoomIdleTimeout and, when
+	// MaxResidentRooms > 0, the least-recently-idle rooms in excess of that
+	// bound (LRU). With ManualIdleSweep true, only SweepIdleRooms reclaims them.
+	// This field only records the stamp; the sweeper acts on it.
 	idleSince time.Time
 
 	// inflight counts callers that have obtained this room via getOrCreateRoom
@@ -889,28 +1060,40 @@ type Server struct {
 	shutdownCh   chan struct{} // closed by Shutdown
 
 	// stranded counts committing goroutines that are anywhere inside
-	// loadRoom's doc.OnUpdate observer — EVERY commit, not only the ones that
-	// end up on the retirement branch and perform the adapter write themselves
-	// (#229). Shutdown waits for it to reach zero so it does not return while
-	// such a write is still on its way to the adapter; without that wait the fix
-	// would only NARROW the loss window, since the standard
-	// `srv.Shutdown(ctx); return` shape would let the process exit mid-write.
+	// loadRoom's doc.OnUpdate observer — EVERY commit that produces an
+	// update (a transaction that changes nothing does not call it), not only
+	// the ones that end up on the retirement branch and perform the adapter
+	// write themselves (#229) — and each room's feeder (feedPersistence) for
+	// as long as it runs: a feeder that finds the worker retired writes what
+	// it still holds itself, through persistStranded. A feeder usually starts
+	// while its worker runs, but can start after the worker has exited: the
+	// committer that starts it read the latch open, and the worker takes no
+	// lock to retire and drain. Shutdown waits, until its ctx expires, for it
+	// to reach zero so it does not return while such a write is still on its
+	// way to the adapter; without that wait the fix would only NARROW the
+	// loss window, since the standard `srv.Shutdown(ctx); return` shape would
+	// let the process exit mid-write.
 	//
 	// Counting every commit is not laziness, it is the requirement: the
-	// increment must happen BEFORE the observer's outer select, because an
-	// increment placed after the retirement branch is chosen leaves a gap in
-	// which Shutdown observes zero and returns while a committer has already
-	// decided to write. The cost is two atomic adds on every committed
-	// transaction, which is deliberate — correctness of the shutdown join over a
-	// few nanoseconds on a path that already encodes an update and takes a
-	// channel.
+	// increment must happen BEFORE persistUpdate takes persistMu and reads the
+	// retirement latch, because an increment placed after the retirement branch
+	// is chosen leaves a gap in which Shutdown observes zero and returns while a
+	// committer has already decided to write. The cost, on every call of the
+	// observer, is an atomic add as it enters and one as it leaves, and,
+	// whenever that leave brings the count to zero - with one committing
+	// goroutine and no feeder, every call - a mutex, a channel allocation and
+	// a close (inFlight.leave); a feeder adds its own pair over its life. That
+	// is deliberate: correctness of the shutdown join over that cost, on a
+	// path that already encodes an update, takes a mutex and sends or queues
+	// the update.
 	//
 	// The consequence of that breadth is worth stating, because it surfaces as a
 	// confusing error: a SUSTAINED producer — code holding a retained *crdt.Doc
 	// and committing in a loop — can keep this above zero indefinitely, so
 	// Shutdown burns its whole deadline and returns context.DeadlineExceeded
-	// with no wedged adapter anywhere. Callers who need Shutdown to return early
-	// must stop their writers, not only their connections.
+	// with no wedged adapter anywhere. A feeder with a long queue keeps it above
+	// zero too, until it has handed that queue on. Callers who need Shutdown to
+	// return early must stop their writers, not only their connections.
 	stranded inFlight
 
 	// serving counts ServeHTTP calls in progress, teardown included; Shutdown
@@ -1002,21 +1185,88 @@ type Server struct {
 	// connection; when the hook refused it, the peer is then closed, with the
 	// code of a *PeerClose the hook's error is or wraps and with 4205 "Reset
 	// Connection" otherwise. An update apply applied is broadcast and answered
-	// SyncStatus(1) whatever the hook returns. A read-only peer's update never
-	// reaches the hook. Nil keeps the behaviour without a hook. See
-	// PeerUpdateHook.
+	// as without a hook whatever the hook returns: SyncStatus(1), unless
+	// AnswerParkedNotApplied answers 0 for it, and relayed as
+	// RelayIntegratedOnly says. A read-only peer's update never reaches the
+	// hook. Nil keeps the behaviour without a hook. See PeerUpdateHook.
 	OnPeerUpdate PeerUpdateHook
+
+	// RelayIntegratedOnly, when true, relays a peer's update to the room's
+	// other peers as what its apply integrated - the commit's own update,
+	// the bytes the room's OnUpdate observers are handed
+	// (crdt.ApplyOutcome.Integrated) - instead of the sync message the peer
+	// sent. So a frame whose structs park in the room's pending queue,
+	// waiting for a struct the room lacks, is relayed without them, or not
+	// at all when nothing of it integrated, and the commit that lands them,
+	// the apply of the frame that fills their gap, relays them with that
+	// frame's own, to that frame's sender as well (crdt.ApplyOutcome.Drained),
+	// since no peer was sent what waited in the queue; a frame the room
+	// already held relays nothing, as without the option; and a frame whose
+	// apply fails partway relays what it integrated, without what it parked.
+	// It applies to the SyncStep2 and Update frames peers send, not to
+	// updates the cluster relay delivers.
+	// It is off by default: the room relays the sync message the peer sent,
+	// parked content included, so the other peers park it as the room does.
+	RelayIntegratedOnly bool
+
+	// AnswerParkedNotApplied, when true, answers SyncStatus(0) for a peer's
+	// update the room applied but left part of parked: a struct of the update,
+	// or a clock it deletes, that waits in the room's pending queue for a
+	// struct the room lacks, or that a drain of the queue the room took back
+	// did not land (crdt.ApplyOutcome.Parked). What did integrate stands and
+	// is relayed. A client that keeps an edit until it is answered applied
+	// sends it again, and once the room holds it the room answers 1. It
+	// changes only the answer, which a connection using Hocuspocus framing is
+	// sent. It is off by default: the room answers 1 for every update it
+	// applied, parked content included, as @hocuspocus/server does.
+	AnswerParkedNotApplied bool
+
+	// AnswerOnceStored, when true on a server with persistence, holds the
+	// SyncStatus a peer is answered for an update until the room's
+	// persistence has stored the commit that update made, and answers 0 when
+	// it was not stored: the adapter call that took it failed, or a
+	// PersistenceAdapterStored adapter says it dropped it. So a client that
+	// keeps an edit until it is answered applied keeps it until it is stored,
+	// and sends it again after a store that failed. An update whose apply
+	// changed nothing - a SyncStep2 or a resend of what the room holds,
+	// perhaps only because another peer's commit put it there - waits for
+	// the newest store of the room still running, whoever's commit it
+	// stores, and takes its verdict; so does a read-only peer's SyncStep2
+	// the room holds. Once a commit of the room instance was not stored,
+	// every answer the instance sends is 0, a later commit that stored
+	// included, as the room holds content no store holds; a room loaded
+	// again starts clean. Only the answer waits: the update is relayed to
+	// the room's other peers as soon as it integrates, as without the
+	// option. Each peer's answers still go out in the order its frames
+	// arrived, and the close of a peer whose update the OnPeerUpdate hook
+	// refused, or that ClosePeer closes, goes out after the answers before
+	// it. The answer to a coalesced write (PersistCoalesceWindow) waits for
+	// the write that stores its batch, and a coalesced batch whose write
+	// failed counts as not stored though a retry may store it later. It is
+	// off by default: a peer is answered as soon as the room applies its
+	// update.
+	AnswerOnceStored bool
+
+	// ReadOnlySyncStep2MaxBytes, when positive, answers SyncStatus(0),
+	// without decoding it, a SyncStep2 a read-only peer sends under Sync or
+	// SyncReply whose update is longer than this many bytes. Deciding the
+	// answer to a read-only peer's SyncStep2 (1 when the room holds all of
+	// it) decodes the whole update into a scratch document, outside any
+	// bound an OnPeerUpdate hook sets, as the hook never sees a read-only
+	// peer's update; this caps what such a decode may take. A client that
+	// keeps rows until a SyncStep2 is answered 1 keeps them, and drops them
+	// by its own reading of the document. 0, the default, decodes every one.
+	ReadOnlySyncStep2MaxBytes int
 
 	// OnStateAnswer, if non-nil, runs immediately before the room answers a
 	// peer's SyncStep1 with the room's whole state, and its release runs
-	// once that answer has been handed to the peer's writer. Answering
-	// decodes the room's state into a merge store before it cuts it into
-	// frames, so the answer costs the server memory in proportion to what
-	// the room holds and not to the frame it arrived in; this is where an
-	// owner weighs that cost, admits the answer, or refuses it and closes
-	// the peer. A refusal sends no answer. Nil keeps the behaviour without
-	// a hook exactly: the room answers every SyncStep1. See
-	// StateAnswerHook.
+	// once that answer has been handed to the peer's writer. The answer
+	// holds every frame of the room's state at once, so it costs the server
+	// memory in proportion to what the room holds and not to the frame it
+	// arrived in; this is where an owner weighs that cost, admits the
+	// answer, or refuses it and closes the peer. A refusal sends no answer.
+	// Nil keeps the behaviour without a hook exactly: the room answers every
+	// SyncStep1. See StateAnswerHook.
 	OnStateAnswer StateAnswerHook
 
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band
@@ -1088,6 +1338,35 @@ type Server struct {
 	// must be idempotent against repeated transitions.
 	OnFirstPeer func(ctx context.Context, room string)
 
+	// OnPeerJoin, if non-nil, fires once for each peer after the server adds
+	// it to the room and releases the room and room-map locks. It does not
+	// fire for a request that never registers a peer. ctx carries the
+	// WebSocket request context's (r.Context()) values and deadline. It is
+	// cancelled when that context is, and also once the peer's connection
+	// ends, so the hook may wait on it.
+	//
+	// The hook runs on a goroutine of its own, started after OnFirstPeer if
+	// that connection triggered it, concurrently with this connection's sync
+	// handshake and read loop: blocking here delays neither, and the hook may
+	// call CloseRoom on its own room. Hooks on different connections can run
+	// concurrently. A connection that ends while the hook runs cancels ctx and
+	// keeps its peer in the room until the hook returns, and ServeHTTP returns
+	// only after the hook does.
+	OnPeerJoin func(ctx context.Context, room string)
+
+	// OnPeerLeave, if non-nil, fires once for each registered peer, including
+	// when server shutdown or room eviction disconnects it. It does not fire
+	// for a request that never registers a peer. ctx is the WebSocket request
+	// context (r.Context()) that OnPeerJoin's ctx derives from. The end of the
+	// connection does not cancel it, but it may already be cancelled.
+	//
+	// The hook runs on the connection's goroutine once that peer's OnPeerJoin
+	// has returned, immediately after the server removes the peer and releases
+	// the room and room-map locks. Blocking here delays the rest of this
+	// connection's teardown, including any last-peer persistence flush and
+	// OnLastPeer.
+	OnPeerLeave func(ctx context.Context, room string)
+
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
 	// peers — i.e. the last peer just disconnected. Useful for cool-down
 	// tasks (releasing caches, closing downstream connections, scheduling
@@ -1121,6 +1400,21 @@ type Server struct {
 	// Lower this for stricter limits in untrusted multi-tenant deployments;
 	// raise it for unusual bulk-sync workloads.
 	MaxMessageBytes int64
+
+	// ReadOnlySyncStep2MaxValues, when positive, bounds the decode that
+	// answers a SyncStep2 a read-only peer sends on a connection using
+	// Hocuspocus framing. The answer is SyncStatus(1) when the room already
+	// holds all of the step's update, and deciding it decodes the whole
+	// update into a scratch document, which no apply budget reaches
+	// (crdt.WithApplyBudget), since nothing is applied. With this set, that
+	// decode stops past this many values, counted as crdt.ApplyBudget.Decoded
+	// counts an apply's, before the value past it is built
+	// (crdt.DocContainsUpdateV1Limit), and the step is answered
+	// SyncStatus(0), as one whose update does not decode is. Set it to the
+	// value limit of the room's applies, so that answering a read-only peer
+	// costs no more than applying a peer's update. 0, the default, bounds
+	// nothing.
+	ReadOnlySyncStep2MaxValues int
 
 	// MessageRateLimit caps the sustained inbound-message rate (messages per
 	// second) for each peer. Zero (the default) means unlimited, preserving
@@ -1166,9 +1460,12 @@ type Server struct {
 	// PeerWriteTimeout is the deadline on one write to a peer: each frame
 	// the writer goroutine takes off the queue (writeToConn) and the close
 	// frame a disconnect sends (sendCloseFrame). A write that passes it
-	// closes the connection, which the reader sees as 1006, with no close
-	// frame to say why. Zero (the default) uses 10 s, the deadline this
-	// server used before the field existed.
+	// ends the connection, which the reader sees as 1006, with no close
+	// frame to say why: after a frame from the queue the server writes
+	// nothing more and closes the connection once it has read what the
+	// peer already sent, five seconds later at most, and after a close
+	// frame it closes the connection at once. Zero (the default) uses 10 s,
+	// the deadline this server used before the field existed.
 	//
 	// It is a field because how slow a reader may be is the embedder's to
 	// say, and this package's constant disagrees with the embedder's own
@@ -1215,11 +1512,10 @@ type Server struct {
 	SlowPeerPolicy SlowPeerPolicy
 
 	// RoomIdleTimeout, when > 0, switches room eviction from eager to lazy
-	// (#183): when the last peer leaves a room, the v1.37.0 durable
-	// flush-before-evict still runs (so pending writes are never lost), but
-	// the room is NOT deleted from the server map — it is stamped idle
-	// (its idleSince timestamp is set) and stays resident, worker and
-	// in-memory doc alive. A rejoin before eviction reuses the warm doc with
+	// (#183): when the last peer leaves a room, the v1.37.0 flush-before-evict
+	// still runs, but the room is NOT deleted from the server map — it is
+	// stamped idle (its idleSince timestamp is set) and stays resident with
+	// its in-memory doc. A rejoin before eviction reuses the warm doc with
 	// no LoadDoc / reload. Actually evicting rooms whose idle time exceeds
 	// this timeout is done by a separate background sweeper; setting this
 	// field alone only stops eager eviction and marks rooms idle — without a
@@ -1255,36 +1551,61 @@ type Server struct {
 	// not be mutated while the server is handling connections.
 	MaxResidentRooms int
 
+	// ManualIdleSweep, when true, keeps the server from starting the
+	// background idle sweeper, so no ticker sweep runs and only
+	// SweepIdleRooms sweeps: an idle room stays resident until a
+	// SweepIdleRooms call evicts it, by RoomIdleTimeout at the instant given
+	// or by the MaxResidentRooms bound. A test that keeps production's
+	// RoomIdleTimeout sets it so that every sweep it sees is one it ran.
+	// False (the default) starts the sweeper.
+	//
+	// Only meaningful together with RoomIdleTimeout > 0. Set it before the
+	// first room is made, as RoomIdleTimeout is set: a sweeper that has
+	// started does not stop when the field changes. Like the other config
+	// fields, it is read without synchronisation and must not be mutated
+	// while the server is handling connections.
+	ManualIdleSweep bool
+
 	// PersistCoalesceWindow controls debounced coalescing of persistence
-	// writes. Buffered updates are merged into a single StoreUpdate rather than
-	// written one-per-update. The window is a debounce: each new update resets
-	// it; see PersistCoalesceMaxWait for the hard ceiling.
+	// writes. Buffered updates are merged into one StoreUpdate rather than
+	// written one-per-update; when the merge fails, a store is attempted for
+	// each on its own, and the flush fails if any of them does. The window is
+	// a debounce: each new update resets it; see PersistCoalesceMaxWait for
+	// the second timer, which later updates do not reset.
 	//
 	//   0  — default (2s): coalescing ON (matches Hocuspocus).
-	//   <0 — disabled: strict one StoreUpdate per update (pre-v1.36 behaviour).
+	//   <0 — disabled: one unmerged store attempt per update, as before v1.36;
+	//        an update whose store failed with the worker's context found
+	//        cancelled is attempted again at exit (since #229).
 	//   >0 — debounce window of this duration.
 	//
 	// Only affects servers with a PersistenceAdapter configured. Like the other
 	// config fields, set it before serving; it is read without synchronisation
 	// and must not be mutated while the server is handling connections.
 	//
-	// When disabled (<0), the strict per-update path — like the pre-v1.36
-	// behaviour — uses the cancellable worker context for its shutdown drain,
-	// so a context-respecting adapter may abort the final buffered writes on
-	// shutdown; the default coalescing path flushes the final batch with a
-	// background context and is more durable at shutdown.
+	// Since #229 both paths make their final writes on shutdown or stop with a
+	// background context, so a context-respecting adapter is not handed the
+	// cancelled worker context for them: the strict path's exit drain, and its
+	// retry of an update whose store failed with the worker's context found
+	// cancelled; the coalescing path's final batch flush. Before #229 the
+	// strict path used the cancellable worker context for its shutdown drain,
+	// so such an adapter could abort the final buffered writes.
 	PersistCoalesceWindow time.Duration
 
-	// PersistCoalesceMaxWait bounds how long a buffered update waits before it is
-	// flushed, measured from the batch's first update (Hocuspocus maxDebounce).
-	// Under sustained editing the debounce window keeps resetting, so flushes
-	// occur every PersistCoalesceMaxWait and durable state can lag live state by
-	// up to this duration. 0 uses the default (10s). The effective value is
-	// clamped to be at least the effective PersistCoalesceWindow, so any value
-	// below the window — including a negative one — resolves to the window
-	// rather than the 10s default (a negative maxWait is NOT a disable switch;
-	// only a negative PersistCoalesceWindow disables coalescing). Ignored when
-	// coalescing is disabled.
+	// PersistCoalesceMaxWait is the second coalescing timer (Hocuspocus
+	// maxDebounce): started with a batch's first update and not reset by later
+	// ones, it becomes ready this long after that update. A ready timer makes a
+	// flush one of the cases the persistence worker's select can choose, which
+	// under sustained editing - where the debounce window keeps resetting - is
+	// what makes a flush ready. It does not bound how long an update waits, nor
+	// how far durable state lags live state: the select can still choose an
+	// update waiting to be read first, and a timed flush that fails clears both
+	// timers until the next update. 0 uses the default (10s). The effective
+	// value is clamped to be at least the effective PersistCoalesceWindow, so
+	// any value below the window — including a negative one — resolves to the
+	// window rather than the 10s default (a negative maxWait is NOT a disable
+	// switch; only a negative PersistCoalesceWindow disables coalescing).
+	// Ignored when coalescing is disabled.
 	PersistCoalesceMaxWait time.Duration
 
 	// CompactEvery, when > 0, asks a CompactableAdapter to Compact a room after
@@ -1318,13 +1639,23 @@ type Server struct {
 	// (resolves to realClock). Tests inject a fake for deterministic debounce.
 	clock wsClock
 
+	// readWaitAfterFailedWrite replaces failedWriteReadWait when positive.
+	// Zero in production (resolves to closeHandshakeTimeout). Tests set a
+	// short one, so a peer whose write failed leaves its room without the
+	// five-second wait.
+	readWaitAfterFailedWrite time.Duration
+
 	// mergeFn merges a batch of V1 updates. nil in production (resolves to
 	// crdt.MergeUpdatesV1). Tests inject a failing merge to exercise fallback.
 	mergeFn func(...[]byte) ([]byte, error)
 
 	// MaxPendingItems caps each document's parked items and, separately, parked
-	// delete ranges (crdt.WithMaxPendingItems).
+	// delete ranges unless MaxPendingDeleteRanges is set (crdt.WithMaxPendingItems).
 	MaxPendingItems int
+	// MaxPendingDeleteRanges, when positive, caps each document's parked delete
+	// ranges apart from MaxPendingItems (crdt.WithMaxPendingDeleteRanges); it
+	// applies once the room's stored state has loaded, as MaxPendingItems does.
+	MaxPendingDeleteRanges int
 
 	// HandshakeTimeout caps how long a peer may stay connected without sending
 	// any message after the WebSocket upgrade completes. This is the first-line
@@ -1422,10 +1753,11 @@ type Server struct {
 
 	// Idle-room sweeper (#183, G4). A single background goroutine per Server,
 	// started lazily by ensureIdleSweeper the first time a room is created while
-	// RoomIdleTimeout > 0, that periodically evicts rooms idle longer than
-	// RoomIdleTimeout and enforces the MaxResidentRooms LRU bound. sweeperDone is
-	// closed when the loop exits (on Shutdown), letting tests observe a clean
-	// stop. sweeperStarted records whether the loop was ever launched.
+	// RoomIdleTimeout > 0 and ManualIdleSweep is false, that periodically evicts
+	// rooms idle longer than RoomIdleTimeout and enforces the MaxResidentRooms
+	// LRU bound. sweeperDone is closed when the loop exits (on Shutdown), letting
+	// tests observe a clean stop. sweeperStarted records whether the loop was
+	// ever launched.
 	// idleSweepInterval overrides the poll cadence in tests; production derives
 	// it from RoomIdleTimeout.
 	sweeperOnce       sync.Once
@@ -1582,15 +1914,16 @@ func NewServer() *Server {
 // not handled, and waits for their goroutines to exit or for ctx to expire.
 //
 // It waits for every ServeHTTP call in progress to return, so no hook that
-// ServeHTTP calls (Authorize or AuthFunc, OnLoadDocument, OnFirstPeer,
-// OnTokenAuth, OnPeerUpdate, OnStateless, OnLastPeer, OnUnloadDocument) is
-// still running when it returns nil. A ServeHTTP call that begins after that
-// wait is not covered, so stop accepting connections first. A hook that never
-// returns holds Shutdown until ctx expires, and Shutdown then returns
-// ctx.Err(). So does a relay RoomActivated or RoomDeactivated call that a
-// connection started before Shutdown began and that waits on the relay
-// context, which Shutdown cancels only after this wait. A hook that calls
-// Shutdown waits for its own connection, so it must pass a ctx that expires.
+// ServeHTTP runs (Authorize or AuthFunc, OnLoadDocument, OnFirstPeer,
+// OnPeerJoin, OnTokenAuth, OnPeerUpdate, OnStateless, OnPeerLeave, OnLastPeer,
+// OnUnloadDocument) is still running when it returns nil. A ServeHTTP call
+// that begins after that wait is not covered, so stop accepting connections
+// first. A hook that never returns holds Shutdown until ctx expires, and
+// Shutdown then returns ctx.Err(). So does a relay RoomActivated or
+// RoomDeactivated call that a connection started before Shutdown began and
+// that waits on the relay context, which Shutdown cancels only after this
+// wait. A hook that calls Shutdown waits for its own connection, so it must
+// pass a ctx that expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 
@@ -1601,9 +1934,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// otherwise have returned, which a caller reasonably assumes means "no more
 	// hooks will fire". Waiting here also keeps the sweeper from concurrently
 	// mutating s.rooms while Shutdown enumerates it below. Only wait if the
-	// sweeper was ever started (RoomIdleTimeout > 0 at some point); bounded by
-	// ctx, like the persistDone wait further down, so a stuck sweep can't hang
-	// Shutdown forever.
+	// sweeper was ever started (RoomIdleTimeout > 0 and ManualIdleSweep false
+	// when a room was made); bounded by ctx, like the persistDone wait further
+	// down, so a stuck sweep can't hang Shutdown forever.
 	if s.sweeperStarted.Load() {
 		select {
 		case <-s.sweeperDone:
@@ -1681,10 +2014,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// connection closes and its adapter write must finish before Shutdown
 	// returns.
 	//
-	// Placed HERE deliberately: after the persistence join (a stranded writer
-	// cannot even start until its worker has exited) and before the relay steps
-	// below, so #202's retire→drain→join→cancel ordering is untouched. Bounded
-	// by ctx like every other wait in this function, so a wedged adapter costs
+	// Placed HERE deliberately: after the persistence join, since the adapter
+	// writes the goroutines this counter counts make themselves go through
+	// persistStranded, which waits for its worker's persistDone first. The
+	// goroutines can start earlier, though: a feeder hands updates to its
+	// worker while that worker runs - the worker of a snapshotted room until
+	// it retires, or that of a room still loading at the snapshot, which
+	// Shutdown does not wait for - so the counter can also wait on a feeder
+	// whose updates a live worker writes. And before the relay steps below,
+	// so #202's retire→drain→join→cancel ordering is untouched. Bounded by ctx like the
+	// other joins in this function (its lock acquisitions, s.rmu and each
+	// room's mu for the snapshot above, are not), so a wedged adapter costs
 	// the caller its deadline and shows up as ctx.Err() rather than as a hang.
 	//
 	// This bounds what Shutdown can see; it is not a claim of losslessness.
@@ -1703,10 +2043,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	//     guarantee must stop accepting connections BEFORE calling Shutdown
 	//     (see docs/PERSISTENCE.md). Pre-existing; recorded here because the
 	//     join above would otherwise read as covering it.
-	//   - Conversely the counter covers EVERY commit, not only the stranded
-	//     ones (that breadth is required — see Server.stranded), so a
-	//     sustained writer can hold this wait open until ctx expires even
-	//     though nothing is stuck.
+	//   - Conversely the counter covers EVERY commit that produces an update,
+	//     not only the stranded ones (that breadth is required — see
+	//     Server.stranded), so a sustained writer can hold this wait open
+	//     until ctx expires even though nothing is stuck.
 	s.stranded.wait(ctx)
 
 	// Wind down outbound relay delivery (#202), in three ordered steps. The
@@ -1820,6 +2160,10 @@ func (s *Server) GetDoc(name string) *crdt.Doc {
 // with s.rmu released, so one slow or large load never stalls create / lookup /
 // evict for every other room process-wide.
 //
+// The load runs under ctx, the context of the caller that creates the room:
+// the OnLoadDocument hook receives it, and so does an adapter that implements
+// PersistenceAdapterLoadContext. A nil ctx is context.Background().
+//
 // The creating goroutine (created==true) performs the load and closes r.ready;
 // every other caller — including a caller for the same still-loading room —
 // waits on r.ready rather than on s.rmu. On load failure the placeholder has
@@ -1832,6 +2176,9 @@ func (s *Server) GetDoc(name string) *crdt.Doc {
 // call finds the room and returns off an already-closed barrier instead of
 // self-deadlocking on the non-reentrant s.rmu.
 func (s *Server) getOrCreateRoom(ctx context.Context, name string) (*room, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r, created, err := s.createRoomPlaceholder(name)
 	if err != nil {
 		return nil, false, err
@@ -1862,10 +2209,11 @@ func (s *Server) getOrCreateRoom(ctx context.Context, name string) (*room, bool,
 	}
 
 	// #183 (G4): start the idle-room sweeper lazily on first room creation when
-	// RoomIdleTimeout > 0. getOrCreateRoom is the single funnel for every room
-	// creation (peer upgrade, Apply, BroadcastUpdate, relay Inject), so this
-	// covers all of them; the sync.Once makes it a cheap no-op afterwards and a
-	// no-op entirely in eager-evict mode (RoomIdleTimeout == 0).
+	// RoomIdleTimeout > 0 and ManualIdleSweep is false. getOrCreateRoom is the
+	// single funnel for every room creation (peer upgrade, Apply,
+	// BroadcastUpdate, relay Inject), so this covers all of them; the sync.Once
+	// makes it a cheap no-op afterwards and a no-op entirely in eager-evict mode
+	// (RoomIdleTimeout == 0) or while ManualIdleSweep is true.
 	s.ensureIdleSweeper()
 
 	// NOTE (#183): idleSince is deliberately NOT cleared here. Looking a room up
@@ -1980,9 +2328,10 @@ func (s *Server) releaseInflight(rm *room) {
 // room parks on <-r.ready forever — a permanent goroutine/connection/MaxRooms
 // leak that administrative CloseRoom cannot even clear (#182 follow-up).
 func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
-	loadErr := s.loadRoomDoc(r, name)
+	loadErr := s.loadRoomDoc(ctx, r, name)
 	// Cap only after the stored state is in, since it can hold more than the cap.
 	r.doc.SetMaxPendingItems(s.MaxPendingItems)
+	r.doc.SetMaxPendingDeleteRanges(s.MaxPendingDeleteRanges)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the
 	// persistence worker starts, so a hook returning an error fails room creation
 	// cleanly. Runs off-lock now (#182), so a slow hook no longer stalls other
@@ -2007,35 +2356,27 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 
 	if s.persistence != nil {
 		// Serialise persistence writes through a buffered channel so that a
-		// slow storage backend does not block the Transact caller (N-H7) and
-		// writes arrive in order. Registered AFTER the bootstrap decode so the
-		// loaded state is not re-persisted.
+		// slow storage backend does not block the Transact caller (N-H7) and,
+		// while the worker runs, writes arrive in the order the observer
+		// handed the updates over (persistUpdate), which need not be commit
+		// order (see room.persistMu); on the strict path, an update whose store
+		// failed with the worker's ctx found cancelled after it is attempted
+		// again at exit, possibly after a later update that stored meanwhile.
+		// Registered AFTER the bootstrap decode so the loaded state is not
+		// re-persisted. The observer never waits on that channel: while the
+		// worker runs, an update it cannot send at once queues for the room's
+		// feeder, as does every update while earlier ones are queued
+		// (persistUpdate), so a full buffer cannot hold a committing goroutine.
 		r.persistCh = make(chan []byte, 256)
 		r.persistStop = make(chan struct{})
 		r.persistDone = make(chan struct{})
 		r.persistRetire = make(chan struct{})
 		r.flushReq = make(chan chan bool)
 		s.startPersistenceWorker(r, name)
-		r.doc.OnUpdate(func(update []byte, _ any) {
-			// #229 — handing the update to persistCh is only safe while the
-			// worker is still reading it. The worker publishes its retirement
-			// by closing persistRetire BEFORE its final drain, which gives this
-			// observer two airtight cases and no third one:
-			//
-			//   1. persistRetire is still open when the send completes. Then
-			//      close(persistRetire) — and therefore the final drain that
-			//      follows it — happens after the send, so the buffered element
-			//      is still there to be drained. Nothing to do.
-			//   2. persistRetire is already closed. A select whose case is a
-			//      closed channel is always ready, so the check below sees it
-			//      with certainty (no scheduling window), and this goroutine
-			//      takes over the write itself.
-			//
-			// The escape hatch must stay: without it a producer would block
-			// forever on a full 256-slot buffer once the worker has gone. What
-			// #229 changes is that the escape hatch now has a durable
-			// destination instead of dropping the update on the floor.
-			//
+		r.doc.OnUpdate(func(update []byte, origin any) {
+			// Every commit is a store the answers wait for
+			// (AnswerOnceStored), from before the worker can store it.
+			s.armStore(r, update)
 			// The enter/leave pair brackets the WHOLE observer, including the
 			// latch reads, so Shutdown can see this goroutine from before it
 			// decides whether it must write. Registering only inside the
@@ -2044,20 +2385,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 			// write it has not started (see Server.stranded).
 			s.stranded.enter()
 			defer s.stranded.leave()
-
-			select {
-			case r.persistCh <- update:
-				// Case 1 unless retirement began in between; re-check, since
-				// select picks uniformly among ready cases and may have taken
-				// the send even with persistRetire already closed.
-				select {
-				case <-r.persistRetire:
-					s.persistStranded(r, name, nil)
-				default:
-				}
-			case <-r.persistRetire:
-				s.persistStranded(r, name, update)
-			}
+			s.persistUpdate(r, name, update)
 		})
 	}
 	// Wire relay observers (doc.OnUpdate + awareness.OnUpdate) so local changes
@@ -2072,15 +2400,16 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	close(r.ready)
 }
 
-// loadRoomDoc performs the persistence LoadDoc call and, if data was returned,
-// the full-state V1 decode into r.doc. A panic raised by either — a
-// buggy/malicious PersistenceAdapter, or a decode panic on malformed/corrupt
-// persisted bytes — is recovered and converted into the returned error rather
-// than propagating up through loadRoom. This must NOT re-panic: the caller
-// (the goroutine that published the placeholder into s.rooms) has to reach
-// failRoomLoad/close(r.ready) so waiters wake with an error instead of
-// parking on r.ready forever (#182 follow-up).
-func (s *Server) loadRoomDoc(r *room, name string) (loadErr error) {
+// loadRoomDoc performs the persistence load (LoadDocContext with ctx when the
+// adapter implements PersistenceAdapterLoadContext, LoadDoc otherwise) and, if
+// data was returned, the full-state V1 decode into r.doc. A panic raised by
+// either — a buggy/malicious PersistenceAdapter, or a decode panic on
+// malformed/corrupt persisted bytes — is recovered and converted into the
+// returned error rather than propagating up through loadRoom. This must NOT
+// re-panic: the caller (the goroutine that published the placeholder into
+// s.rooms) has to reach failRoomLoad/close(r.ready) so waiters wake with an
+// error instead of parking on r.ready forever (#182 follow-up).
+func (s *Server) loadRoomDoc(ctx context.Context, r *room, name string) (loadErr error) {
 	if s.persistence == nil {
 		return nil
 	}
@@ -2089,7 +2418,13 @@ func (s *Server) loadRoomDoc(r *room, name string) (loadErr error) {
 			loadErr = fmt.Errorf("LoadDoc panic for room %q: %v", name, rv)
 		}
 	}()
-	data, err := s.persistence.LoadDoc(name)
+	var data []byte
+	var err error
+	if lc, ok := s.persistence.(PersistenceAdapterLoadContext); ok {
+		data, err = lc.LoadDocContext(ctx, name)
+	} else {
+		data, err = s.persistence.LoadDoc(name)
+	}
 	switch {
 	case err != nil:
 		return fmt.Errorf("loading room %q: %w", name, err)
@@ -2128,7 +2463,10 @@ func (s *Server) failRoomLoad(r *room, name string, loadErr error) {
 // CloseCode() (int, string), directly or wrapped, ServeHTTP first sends the
 // peer a close frame with that code and reason, so an embedder can end one
 // session with an application close code (4000–4999) such as "session
-// revoked". Only 1000 and 3000–4999 are sent; the reason is truncated to 123
+// revoked", and waits up to five seconds for the peer's own close frame
+// before it closes the socket (RFC 6455's closing handshake), since a socket
+// closed while the peer is still sending is reset and the peer then loses the
+// frame. Only 1000 and 3000–4999 are sent; the reason is truncated to 123
 // bytes and invalid UTF-8 is dropped from it. The peer's input is ignored from
 // the cancel on. Any other cause, or an unsendable code, closes the socket
 // without a close frame, as before.
@@ -2289,14 +2627,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Start the per-peer writer ONLY after the peer is registered with the
-	// room. From this point handleDisconnect (registered next) owns the
+	// room. From this point handleDisconnect (deferred below) owns the
 	// runWriter teardown via close(writeCh) + <-writerDone. Before this
 	// point, a TOCTOU loss returned without cleanup, leaking runWriter (#33).
 	go p.runWriter()
 
+	// OnPeerJoin runs on its own goroutine so that it may close its own room:
+	// CloseRoom waits for the read loop below, which would otherwise start only
+	// after the hook returns. handleDisconnect waits for joinDone before it
+	// removes the peer, so OnPeerLeave follows the hook and ServeHTTP returns
+	// after it. The hook's ctx derives from the request context and is also
+	// cancelled once the connection ends: handleDisconnect cancels it right
+	// before that wait, so a hook that waits on ctx does not hold the peer.
+	// Deferred ahead of the teardown, the cancel here runs after it and covers
+	// every path.
+	if hook := s.OnPeerJoin; hook != nil {
+		var joinCtx context.Context
+		joinCtx, p.cancelJoin = context.WithCancel(p.ctx)
+		defer p.cancelJoin()
+		p.joinDone = make(chan struct{})
+		go func() {
+			defer close(p.joinDone)
+			s.safeHook("OnPeerJoin", func() { hook(joinCtx, name) })
+		}()
+	}
+
+	// answered is whether the read loop ended on the peer's close frame, which
+	// completes a closing handshake the server began.
+	answered := false
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
 		p.handleDisconnect()
+		if p.closeSent.Load() && !answered {
+			// The peer may still be reading what came before the close frame.
+			p.lingerClose()
+			return
+		}
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
 
@@ -2307,12 +2673,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		select {
 		case <-ctx.Done():
-			// A cause naming a close code is sent to the peer before the socket
-			// closes. The read loop drops input meanwhile, since WriteControl can
-			// wait on a writer stuck on a peer that has stopped reading.
-			if frame := closeFrameFor(context.Cause(ctx)); frame != nil {
-				p.inputClosed.Store(true)
-				_ = ws.WriteControl(gws.CloseMessage, frame, time.Now().Add(s.closeFrameTimeout()))
+			// A cause naming a close code is sent to the peer, with the closing
+			// handshake, and the read loop's teardown then ends the connection
+			// (closeForCause).
+			if code, reason, ok := causeClose(context.Cause(ctx)); ok && p.closeForCause(code, reason) {
+				return
 			}
 			p.closeConn()
 		case <-s.shutdownCh:
@@ -2341,25 +2706,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// indefinitely. After the first successful ReadMessage we clear the
 	// deadline; downstream slow-peer protection is handled by the writeCh
 	// disconnect-on-overflow path (see #19) and gorilla/websocket's pong
-	// handling. See #47.
-	if err := ws.SetReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+	// handling. See #47. Neither deadline replaces the one a failed write
+	// sets, which ends the loop of a peer the server no longer writes to
+	// (setReadLoopDeadline).
+	if err := p.setReadLoopDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
 		return
 	}
 	firstMessage := true
 	for {
-		_, data, err := ws.ReadMessage()
+		_, msg, err := ws.NextReader()
 		if err != nil {
+			var closed *gws.CloseError
+			answered = errors.As(err, &closed)
 			break
 		}
 		if p.inputClosed.Load() {
-			// Continue, not break, so the deferred teardown neither drops the
-			// queued close frame nor races the one being sent.
+			// The peer's input is dropped from a close on, as it is read,
+			// through io.Discard's small pooled buffer: until the peer's close
+			// frame ends the loop, a peer could otherwise make the server hold
+			// a frame as large as MaxMessageBytes for nothing. Continue, not
+			// break, so the deferred teardown neither drops the queued close
+			// frame nor races the one being sent.
+			if _, err := io.Copy(io.Discard, msg); err != nil {
+				break
+			}
 			continue
+		}
+		data, err := io.ReadAll(msg)
+		if err != nil {
+			break
 		}
 		if firstMessage {
 			// Clear the handshake deadline; subsequent reads can take as long
 			// as the WebSocket protocol's own pong-timeout machinery allows.
-			if err := ws.SetReadDeadline(time.Time{}); err != nil {
+			if err := p.setReadLoopDeadline(time.Time{}); err != nil {
 				return
 			}
 			firstMessage = false
