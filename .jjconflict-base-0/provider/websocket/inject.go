@@ -1,0 +1,782 @@
+// Server-side document injection — BroadcastUpdate, Apply, and CloseRoom
+// plus their types, error sentinels, and hook signature. See doc.go for the
+// package-level overview.
+package websocket
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/encoding"
+	"github.com/reearth/ygo/internal/updatecheck"
+	ygsync "github.com/reearth/ygo/sync"
+)
+
+// InjectOp identifies which server-side write path is being invoked.
+type InjectOp int
+
+const (
+	// OpBroadcastUpdate is passed to OnInject when BroadcastUpdate is
+	// the calling method.
+	OpBroadcastUpdate InjectOp = iota
+	// OpApply is passed to OnInject when Apply is the calling method.
+	OpApply
+)
+
+// String returns a human-readable name for the op.
+func (o InjectOp) String() string {
+	switch o {
+	case OpBroadcastUpdate:
+		return "BroadcastUpdate"
+	case OpApply:
+		return "Apply"
+	default:
+		return "unknown"
+	}
+}
+
+// InjectInfo is passed to OnInject. Additional fields may be added in
+// future versions; callers must not rely on the struct being fixed-size.
+//
+// Fields:
+//   - Room: the room name the operation targets.
+//   - Op: identifies the calling method (BroadcastUpdate or Apply).
+//   - UpdateSize: length of the update bytes for BroadcastUpdate,
+//     or 0 for Apply (the delta has not yet been produced).
+type InjectInfo struct {
+	// Room is the room name the operation targets.
+	Room string
+	// Op identifies the calling method.
+	Op InjectOp
+	// UpdateSize is the length of the update bytes for BroadcastUpdate,
+	// or 0 for Apply (the delta has not yet been produced).
+	UpdateSize int
+}
+
+// InjectHook is called before every server-side write. Return a non-nil
+// error to refuse the operation; the error is wrapped and returned to
+// the caller.
+type InjectHook func(ctx context.Context, info InjectInfo) error
+
+// StatelessInfo is passed to Server.OnStateless when a Hocuspocus
+// Stateless (#55, tag 5) or BroadcastStateless (#55, tag 6) message
+// arrives from a peer. Additional fields may be added in future
+// versions; callers must not rely on the struct being fixed-size.
+type StatelessInfo struct {
+	// Room is the room name the message arrived on.
+	Room string
+	// Payload is the UTF-8 string carried by the stateless message.
+	// Empty payloads are valid (Hocuspocus does not require non-empty).
+	Payload string
+	// IsBroadcast reports whether the message arrived as
+	// BroadcastStateless (tag 6) rather than plain Stateless (tag 5).
+	// When true the server has already fanned the payload out to all
+	// other peers in the room as a Stateless (tag 5) frame by the time
+	// the hook fires.
+	IsBroadcast bool
+}
+
+// StatelessHook is called when a peer sends a Hocuspocus Stateless or
+// BroadcastStateless message. The hook is purely informational — it
+// runs after any broadcast fan-out has already happened and its return
+// value has no effect on the server. Use it to surface out-of-band
+// signals (Tiptap comments, custom presence metadata, application
+// heartbeats) to the embedding application.
+//
+// The hook is invoked on the peer's read goroutine; long-running work
+// should be dispatched to a separate goroutine to avoid blocking
+// subsequent message processing for that peer.
+type StatelessHook func(info StatelessInfo)
+
+// applyOriginSentinel is the concrete type of the private per-call origin
+// Server.Apply stamps on its own transaction. Apply's doc.OnUpdate observer
+// compares an update's origin against ITS OWN instance of this type by == to
+// capture only the update(s) its own transact() calls produced — not a
+// concurrent relay injection or peer write landing on the same room.
+//
+// This type MUST stay a non-zero-size struct (the `_ byte` field is load-
+// bearing — do not remove it, and do not "simplify" this back to `struct{}`).
+// See cluster.go's relayOriginSentinel doc comment for the full mechanism:
+// in short, Go satisfies every *zero-size* allocation from the same
+// `runtime.zerobase` address, so a bare `new(struct{})` here once compared ==
+// to AttachRelay's own relay-echo sentinel (also a bare `new(struct{})`).
+// That had two consequences, both silent: (1) every Apply-driven write was
+// misidentified by the relay's echo guard as a self-echo and never
+// published to the cluster — permanent cross-node divergence; (2) a
+// concurrent relay-injected update (carrying the relay's sentinel as origin)
+// could be captured into the delta Apply returns to its caller, since `o !=
+// origin` below failed to exclude it. Distinct non-zero-size named types
+// for the two sentinels close both gaps structurally.
+type applyOriginSentinel struct{ _ byte }
+
+// Error sentinels returned by BroadcastUpdate, Apply, and CloseRoom.
+// Callers should compare with errors.Is rather than ==.
+var (
+	// ErrServerShutdown is returned when a server-side write is attempted
+	// after Server.Shutdown has been called.
+	ErrServerShutdown = errors.New("ygo/websocket: server is shut down")
+	// ErrInvalidRoomName is returned when a room name fails validation
+	// (empty, > 255 bytes, path-unsafe, or contains control characters).
+	ErrInvalidRoomName = errors.New("ygo/websocket: invalid room name")
+	// ErrRoomNotFound is returned when a server-side write targets a
+	// room that does not currently exist. May occur if the last peer
+	// disconnected concurrently; callers broadcasting to ephemeral rooms
+	// should treat this as non-fatal.
+	ErrRoomNotFound = errors.New("ygo/websocket: room not found")
+	// ErrRoomHasPeers is returned by CloseRoom when called with force=false
+	// on a room that still has connected peers.
+	ErrRoomHasPeers = errors.New("ygo/websocket: room has connected peers")
+	// ErrRoomInUse is returned by CloseRoom, with or without force, while an
+	// Apply callback, a relay Inject or a join is inside the room.
+	ErrRoomInUse = errors.New("ygo/websocket: room is in use")
+	// ErrNotInApply is returned by CloseRoomWithin when no caller is inside the room.
+	ErrNotInApply = errors.New("ygo/websocket: not inside an Apply on the room")
+	// ErrInvalidUpdate is returned when BroadcastUpdate cannot parse the
+	// caller-supplied update bytes as a V1 update.
+	ErrInvalidUpdate = errors.New("ygo/websocket: invalid V1 update")
+	// ErrUpdateTooLarge is returned when an update exceeds MaxUpdateBytes.
+	ErrUpdateTooLarge = errors.New("ygo/websocket: update exceeds MaxUpdateBytes")
+	// ErrTooManyRooms is returned when auto-creating a room would
+	// exceed Server.MaxRooms.
+	ErrTooManyRooms = errors.New("ygo/websocket: MaxRooms exceeded")
+	// ErrNoChanges is returned by Apply when fn produces no delta
+	// (either never called transact or called transact with a no-op body).
+	ErrNoChanges = errors.New("ygo/websocket: no changes produced")
+	// ErrInjectRefused is returned when the OnInject hook returns a
+	// non-nil error. The hook's error is wrapped as the cause and
+	// remains reachable via errors.Unwrap.
+	ErrInjectRefused = errors.New("ygo/websocket: inject refused")
+)
+
+// effectiveMaxUpdateBytes returns the server's configured per-update
+// cap, or the default 64 MiB (matching the peer frame cap) when unset.
+func (s *Server) effectiveMaxUpdateBytes() int {
+	if s.MaxUpdateBytes > 0 {
+		return s.MaxUpdateBytes
+	}
+	return int(maxWSMessageBytes)
+}
+
+// BroadcastUpdate fans out a pre-encoded V1 update to all peers
+// currently connected to the named room. It does NOT apply the update
+// to the server's doc; callers who want the server's state to reflect
+// the broadcast must call crdt.ApplyUpdateV1 first (or use Apply).
+// Failing to do so creates divergence: live peers see the update, but
+// peers joining after the broadcast receive the server's stale state
+// via sync step 2.
+//
+// The update is checked first by decoding it into a scratch document; bytes
+// that do not decode return ErrInvalidUpdate. The check does not apply
+// MaxPendingItems: decoded without the room's state, an incremental update
+// parks every item that depends on that state, and the room's document, which
+// holds that state, enforces MaxPendingItems when it applies the update.
+//
+// Peer write failures during fan-out do not produce an error: writes
+// are dispatched in goroutines with a per-write deadline
+// (Server.PeerWriteTimeout), matching the existing peer-broadcast path. A
+// slow peer cannot block the broadcast to other peers.
+func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte) error {
+	return s.broadcastUpdate(ctx, room, update, true)
+}
+
+// broadcastUpdate is the implementation behind BroadcastUpdate. fireHook
+// controls whether the OnInject policy hook runs: public BroadcastUpdate (and
+// thus all existing callers) passes true, preserving the documented behaviour.
+// The relay Inject path passes false: an inbound relay update has already been
+// applied to the local doc, so letting OnInject veto the fan-out would mutate
+// this node's doc while peers never receive it — silently diverging this node
+// from the cluster (FIX H). OnInject is for LOCALLY-originated server writes
+// (rate limits / content policy), not for replaying remote cluster traffic.
+func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte, fireHook bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-s.shutdownCh:
+		return ErrServerShutdown
+	default:
+	}
+	if !isValidRoomName(room) {
+		return ErrInvalidRoomName
+	}
+	if len(update) > s.effectiveMaxUpdateBytes() {
+		return ErrUpdateTooLarge
+	}
+	// Validate by decoding into a throwaway doc. If the bytes are
+	// malformed, peers would reject them anyway; catching at the
+	// server boundary surfaces caller bugs eagerly. This is the bundled
+	// stores' check, with no pending cap: the room's document has already
+	// applied the update (callers apply first, and Inject applies before it
+	// rebroadcasts), so refusing here would only keep it from the peers.
+	if err := updatecheck.ValidateV1(update); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidUpdate, err)
+	}
+	if fireHook && s.OnInject != nil {
+		if err := s.OnInject(ctx, InjectInfo{
+			Room:       room,
+			Op:         OpBroadcastUpdate,
+			UpdateSize: len(update),
+		}); err != nil {
+			return fmt.Errorf("%w: %w", ErrInjectRefused, err)
+		}
+	}
+	s.rmu.RLock()
+	rm, ok := s.rooms[room]
+	s.rmu.RUnlock()
+	if !ok {
+		return ErrRoomNotFound
+	}
+	// Gate on the room's load barrier (#182). For the public BroadcastUpdate path
+	// this waits until the off-lock load finished; for the relay Inject path the
+	// room was already obtained via getOrCreateRoom (ready closed), so this is a
+	// no-op. A room whose load failed was removed from s.rooms and is treated as
+	// not found. The wait holds no lock, so it cannot stall other rooms.
+	<-rm.ready
+	if rm.loadErr != nil {
+		return ErrRoomNotFound
+	}
+	rm.mu.Lock()
+	targets := make([]*peer, 0, len(rm.peers))
+	for p := range rm.peers {
+		targets = append(targets, p)
+	}
+	rm.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data := encodeBroadcastWire(update)
+	for _, p := range targets {
+		p.write(data)
+	}
+	return nil
+}
+
+// Apply auto-creates the room if needed, runs fn with a bound transact
+// helper, captures the update(s) produced by fn's transaction(s), and
+// fans the result out to all connected peers.
+//
+// fn MUST call transact() to mutate the doc. Calls to doc.GetText,
+// doc.GetMap, doc.GetXmlFragment, etc. must happen OUTSIDE transact():
+// these acquire the doc's write lock, which transact() already holds,
+// so calling them inside would deadlock.
+//
+// fn should be fast — it runs inside the doc's write lock and blocks
+// all peer reads and writes to the room for the duration.
+//
+// fn must not spawn goroutines that call transact after fn returns.
+// Any such late transact invocation will commit to the doc (the
+// origin is still recognized by the private OnUpdate listener until
+// the deferred unsub fires) but its delta will not be captured or
+// broadcast — Apply's captured-snapshot happens immediately after
+// fn returns. The doc state will drift from live peers in the same
+// way an unapplied BroadcastUpdate does.
+//
+// ctx bounds the wait for an existing room's load. When Apply creates the
+// room, an adapter that implements PersistenceAdapterLoadContext loads it with
+// ctx and can stop that load when ctx is done. ctx does not interrupt a load
+// through LoadDoc or a running callback.
+// Once fn commits, persistence and broadcast complete even if ctx is cancelled.
+//
+// IMPORTANT: if fn calls doc.Transact directly (bypassing the supplied
+// transact helper), the delta is NOT captured and Apply returns
+// ErrNoChanges even though the doc has been mutated. This is a
+// contract violation, but the behavior is well-defined.
+//
+// IMPORTANT: ErrUpdateTooLarge is post-hoc. The size check runs after
+// the transaction commits and after persistence has enqueued the
+// update. On this error the server's doc reflects fn's mutation and
+// the update IS persisted, but peers do NOT see it. This creates the
+// same divergence hazard as a BroadcastUpdate without ApplyUpdateV1.
+// Callers who set MaxUpdateBytes should size-bound fn's effects
+// explicitly or prepare to reconcile via a sync step 1/2 exchange.
+//
+// NOTE: a panic inside fn propagates to the caller. The OnUpdate
+// subscription is cleaned up via defer, so no listener leaks. Starting
+// in v1.1.1, Doc.Transact is panic-safe: the doc lock is released and
+// observers fire with whatever partial state fn committed before the
+// panic. Apply therefore broadcasts that partial state to peers and
+// triggers persistence before re-raising the panic. Callers should
+// still avoid panicking fn bodies in production because the doc is
+// left with unrolled-back partial mutations; recover and either
+// reconcile via sync or recreate the doc from persistence.
+func (s *Server) Apply(
+	ctx context.Context,
+	room string,
+	fn func(doc *crdt.Doc, transact func(func(*crdt.Transaction))),
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-s.shutdownCh:
+		return ErrServerShutdown
+	default:
+	}
+	if !isValidRoomName(room) {
+		return ErrInvalidRoomName
+	}
+	if s.OnInject != nil {
+		if err := s.OnInject(ctx, InjectInfo{
+			Room:       room,
+			Op:         OpApply,
+			UpdateSize: 0,
+		}); err != nil {
+			return fmt.Errorf("%w: %w", ErrInjectRefused, err)
+		}
+	}
+	rm, _, err := s.getOrCreateRoom(ctx, room)
+	if err != nil {
+		return err
+	}
+	// Balance the inflight++ from getOrCreateRoom: this call uses rm
+	// synchronously and then returns, so a deferred release is correct
+	// (#193 review). Also protects rm from a concurrent eviction while in use.
+	defer s.releaseInflight(rm)
+	rm.clearIdle() // #183: Apply mutates the doc immediately; no registration delay.
+	// see markIdleIfEmpty
+	defer s.markIdleIfEmpty(rm)
+
+	origin := &applyOriginSentinel{}
+	var (
+		captured   [][]byte
+		capturedMu sync.Mutex
+	)
+	unsub := rm.doc.OnUpdate(func(update []byte, o any) {
+		if o != origin {
+			return
+		}
+		// Mutex guards against the (unusual but legal) case where fn
+		// spawns a goroutine that calls transact() concurrently with
+		// the main fn body. Also guards against deep-observer chains
+		// that re-enter transact.
+		capturedMu.Lock()
+		captured = append(captured, update)
+		capturedMu.Unlock()
+	})
+	defer unsub()
+
+	transact := func(inner func(*crdt.Transaction)) {
+		rm.doc.Transact(inner, origin)
+	}
+
+	// NOTE: the fan-out logic below is near-identical to the normal-path
+	// fan-out later in this function. The two paths diverge only in error
+	// handling: the normal path returns ErrNoChanges / ErrUpdateTooLarge /
+	// wrapped MergeUpdatesV1 errors to the caller, while fan() silently
+	// best-efforts these (no caller to return to on the panic path).
+	// Keep the two in sync — a divergence in size check, merge logic,
+	// target snapshot, or encodeBroadcastWire use would mean peers see
+	// different framing between normal and panic paths.
+	// fan broadcasts whatever has been captured so far to all connected peers.
+	// Called on both the normal path and the panic path so partial-state
+	// mutations are always propagated (matching the godoc contract).
+	fan := func() {
+		capturedMu.Lock()
+		capturedCopy := make([][]byte, len(captured))
+		copy(capturedCopy, captured)
+		capturedMu.Unlock()
+
+		if len(capturedCopy) == 0 {
+			return
+		}
+		var merged []byte
+		if len(capturedCopy) == 1 {
+			merged = capturedCopy[0]
+		} else {
+			m, mergeErr := crdt.MergeUpdatesV1(capturedCopy...)
+			if mergeErr != nil {
+				return // best-effort on panic path
+			}
+			merged = m
+		}
+		if len(merged) > s.effectiveMaxUpdateBytes() {
+			return // size-limit: skip fan-out (same as ErrUpdateTooLarge on normal path)
+		}
+		rm.mu.Lock()
+		targets := make([]*peer, 0, len(rm.peers))
+		for p := range rm.peers {
+			targets = append(targets, p)
+		}
+		rm.mu.Unlock()
+		data := encodeBroadcastWire(merged)
+		for _, p := range targets {
+			p.write(data)
+		}
+	}
+
+	// On panic: broadcast partial state, then re-raise so the caller
+	// receives the original panic value.
+	var fnPanic any
+	func() {
+		defer func() { fnPanic = recover() }()
+		fn(rm.doc, transact)
+	}()
+	if fnPanic != nil {
+		fan()
+		panic(fnPanic)
+	}
+
+	capturedMu.Lock()
+	capturedCopy := make([][]byte, len(captured))
+	copy(capturedCopy, captured)
+	capturedMu.Unlock()
+
+	if len(capturedCopy) == 0 {
+		return ErrNoChanges
+	}
+
+	var merged []byte
+	if len(capturedCopy) == 1 {
+		merged = capturedCopy[0]
+	} else {
+		m, err := crdt.MergeUpdatesV1(capturedCopy...)
+		if err != nil {
+			return fmt.Errorf("ygo/websocket: merging captured updates: %w", err)
+		}
+		merged = m
+	}
+	if len(merged) > s.effectiveMaxUpdateBytes() {
+		return ErrUpdateTooLarge
+	}
+
+	rm.mu.Lock()
+	targets := make([]*peer, 0, len(rm.peers))
+	for p := range rm.peers {
+		targets = append(targets, p)
+	}
+	rm.mu.Unlock()
+
+	data := encodeBroadcastWire(merged)
+	for _, p := range targets {
+		p.write(data)
+	}
+	return nil
+}
+
+// encodeBroadcastWire wraps a V1 update in the outer sync frame used by
+// both peer and server-side broadcasts:
+//
+//	[msgSync][MsgUpdate][VarBytes(update bytes)]
+//
+// The outer sync type byte is NOT VarBytes-wrapped (matching broadcastSync),
+// but the update payload inside the sync message IS VarBytes-wrapped (matching
+// what ApplySyncMessage expects for MsgUpdate and MsgSyncStep2 messages).
+func encodeBroadcastWire(update []byte) []byte {
+	enc := encoding.NewEncoder()
+	enc.WriteVarUint(msgSync)
+	enc.WriteVarUint(ygsync.MsgUpdate)
+	enc.WriteVarBytes(update)
+	return enc.Bytes()
+}
+
+// CloseRoom removes the named room from the server. Drains the room's
+// persistence write queue and deletes the room from the server's map so
+// that subsequent GetDoc / BroadcastUpdate / Apply calls do not see it.
+//
+// If peers are connected:
+//   - force=false: returns ErrRoomHasPeers without modifying state. A peer
+//     that joins while CloseRoom runs counts too.
+//   - force=true:  closes each peer connection, dropping input its read loop
+//     has not handled, and waits for its read loop to exit, then deletes the
+//     room. A peer that joins while CloseRoom runs is closed the same way
+//     before the CloseRoom call that deletes the room returns. A closed
+//     peer's disconnect handler, and so OnLastPeer, can still be running when
+//     CloseRoom returns.
+//
+// While a caller is inside the room (an Apply callback, a relay Inject, or a
+// join before its peer registers), CloseRoom returns ErrRoomInUse without
+// waiting, with or without force, and leaves the room resident. A caller
+// already inside is refused before any peer is closed; one that enters while
+// force closes the peers leaves those peers closed. A caller inside its own
+// Apply on the room uses CloseRoomWithin.
+//
+// CloseRoom is primarily intended for releasing rooms created by Apply
+// that never accumulated peer connections. In eager-evict mode
+// (RoomIdleTimeout == 0) such rooms linger until process exit without
+// it; with RoomIdleTimeout > 0 and ManualIdleSweep false the idle sweeper
+// reclaims them once they have been idle that long, and with ManualIdleSweep
+// true a SweepIdleRooms call does.
+func (s *Server) CloseRoom(name string, force bool) error {
+	return s.CloseRoomContext(context.Background(), name, force)
+}
+
+// CloseRoomContext is CloseRoom with a cancellable room-load wait.
+// Cancellation before close starts returns ctx.Err() without changing the room.
+// Once close starts, peer disconnection and persistence draining run to completion.
+func (s *Server) CloseRoomContext(ctx context.Context, name string, force bool) error {
+	return s.closeRoom(ctx, name, force, nil)
+}
+
+// CloseRoomWithin is CloseRoom for a caller inside its own Apply on the room,
+// whose in-flight count it discounts. doc is the document that Apply passed to
+// its callback. If the name holds another room instance when the call starts,
+// it returns ErrRoomNotFound. Any other caller inside the room still gives
+// ErrRoomInUse, and a call with no caller inside returns ErrNotInApply. The
+// discount trusts the caller: made outside its Apply while another caller is
+// inside, it evicts that caller's room. Call it from the Apply callback, not
+// from a transact callback, as the callback's last act: a force close waits
+// for each peer's read loop, which needs the document lock transact holds, and
+// later mutations go to a document the server no longer holds.
+func (s *Server) CloseRoomWithin(name string, doc *crdt.Doc, force bool) error {
+	return s.CloseRoomWithinContext(context.Background(), name, doc, force)
+}
+
+// CloseRoomWithinContext is CloseRoomWithin with a cancellable room-load wait.
+// Cancellation before close starts returns ctx.Err() without changing the room.
+// Once close starts, peer disconnection and persistence draining run to completion.
+func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *crdt.Doc, force bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if doc == nil {
+		return ErrNotInApply
+	}
+	return s.closeRoom(ctx, name, force, doc)
+}
+
+// closeInUseErr returns the error a close gets from the room's in-flight count,
+// counting the calling Apply as one unit when within is set; rm.mu must be held.
+func (rm *room) closeInUseErr(within *crdt.Doc) error {
+	self := 0
+	if within != nil {
+		self = 1
+	}
+	switch {
+	case rm.inflight < self:
+		return ErrNotInApply
+	case rm.inflight > self:
+		return ErrRoomInUse
+	}
+	return nil
+}
+
+// closeRoom shares close admission and teardown between the public close methods.
+func (s *Server) closeRoom(ctx context.Context, name string, force bool, within *crdt.Doc) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-s.shutdownCh:
+		return ErrServerShutdown
+	default:
+	}
+	if !isValidRoomName(name) {
+		return ErrInvalidRoomName
+	}
+
+	// Find the room, waiting out any in-progress off-lock load (#182). Evicting a
+	// room whose loadRoom is still running would race the loader (which may still
+	// wire the persistence worker, or remove the placeholder on failure). A
+	// loading room has no peers yet, so waiting is safe; we release s.rmu across
+	// the wait so we neither reintroduce the global stall this fix removes nor
+	// deadlock the loader's failure-path delete (which needs s.rmu). After the
+	// wait we re-look-up: the load may have failed and removed the placeholder, or
+	// the room may have been evicted/replaced.
+	s.rmu.Lock()
+	var rm *room
+	for {
+		if err := ctx.Err(); err != nil {
+			s.rmu.Unlock()
+			return err
+		}
+		r, ok := s.rooms[name]
+		if !ok {
+			s.rmu.Unlock()
+			return ErrRoomNotFound
+		}
+		select {
+		case <-r.ready:
+			rm = r
+		default:
+			s.rmu.Unlock()
+			select {
+			case <-r.ready:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			s.rmu.Lock()
+			continue
+		}
+		break
+	}
+
+	rm.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return err
+	}
+	if within != nil && rm.doc != within {
+		// The name holds another room instance than the one the calling Apply writes.
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return ErrRoomNotFound
+	}
+	peerCount := len(rm.peers)
+	if peerCount > 0 && !force {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return ErrRoomHasPeers
+	}
+	// Refuse before closing any peer; the delete below checks again because
+	// both locks are released in between.
+	if err := rm.closeInUseErr(within); err != nil {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return err
+	}
+
+	// Collect peers and done channels for force-close.
+	peers, dones := peerHandles(rm)
+	rm.mu.Unlock()
+	s.rmu.Unlock()
+
+	// Close each connection outside the locks. handleDisconnect reacquires
+	// s.rmu and rm.mu, so we MUST have released both before entering this
+	// block to avoid deadlock.
+	closePeerConns(peers, dones)
+
+	// FLUSH-BEFORE-EVICT (#175 follow-up). Ask the worker to flush the pending
+	// batch before this call re-acquires s.rmu to delete rm, so the updates
+	// the flush covers (see room.flushReq and awaitOverflow) have had their
+	// stores attempted before a reconnect after this call's delete can load
+	// the store; updates the room's feeder still holds can land later. A
+	// competing teardown that also passed admission may already have removed
+	// rm and closed persistStop, and the worker can still take this request
+	// after that removal, before it selects its closed persistStop. Uses the
+	// flushReq path (it does not stop the worker) instead of relying on
+	// close(persistStop)'s exit-flush. Guard against a worker that already
+	// exited: a last-peer handleDisconnect forced above, or another close, may
+	// have already evicted the room and closed persistStop; this call then
+	// either finds persistDone closed and makes no flush, or the worker takes
+	// the request first. No lock is held across the send/ack; the ack is
+	// buffered (cap 1) so the worker never blocks reporting the result.
+	//
+	// Unlike handleDisconnect, CloseRoom is a FORCED admin removal: it proceeds to
+	// evict regardless of flush success. The close(persistStop) below drives the
+	// worker's exit-flush, which retries a batch the coalescing path retained
+	// (the strict path retains a failed store only when the worker finds its
+	// ctx cancelled as it checks after the store returned, and drops the rest),
+	// so a false result here is not fatal — we only log it (best effort) and do
+	// not abort. Without force, a peer that joined meanwhile keeps the room
+	// open below, and this path does not stop its worker.
+	if rm.flushReq != nil {
+		ack := make(chan bool, 1)
+		rm.awaitOverflow()
+		select {
+		case rm.flushReq <- ack:
+			if !<-ack {
+				s.log().Warn("CloseRoom flush did not fully persist", "room", name)
+			}
+		case <-rm.persistDone:
+		}
+	}
+
+	// Re-acquire locks to delete the room. Compare pointer identity so we
+	// don't delete a REPLACEMENT room that was created at the same key:
+	//   - handleDisconnect may have already deleted the original.
+	//   - A subsequent Apply or peer upgrade may have inserted a new room.
+	// In either case our work is done — return nil.
+	s.rmu.Lock()
+	fresh, ok := s.rooms[name]
+	if !ok || fresh != rm {
+		s.rmu.Unlock()
+		if rm.persistDone != nil {
+			<-rm.persistDone
+		}
+		// #60 — another teardown (handleDisconnect, an idle eviction or a
+		// concurrent close) removed the room and fires OnUnloadDocument itself;
+		// nothing more for CloseRoom to do here.
+		return nil
+	}
+	// A caller may have entered while both locks were released, so the check
+	// is repeated where the delete is, keeping the room alive as evictIdleRoom
+	// does. A peer can join rm after the peer list above was taken too:
+	// ServeHTTP admits a peer while s.rooms[name] is still rm, and rm stayed
+	// in s.rooms through the wait and the flush above. Such a peer is in
+	// rm.peers now. rm.peers may also still hold a peer closed above whose
+	// disconnect handler has not removed it yet. Without force, a room with a
+	// peer stays open. With force, rm leaves s.rooms here, under s.rmu, which
+	// a join holds while it checks s.rooms and adds itself: no join reaches rm
+	// after this, so the peers taken here are the last. Closing a peer closed
+	// above again is harmless.
+	rm.mu.Lock()
+	if err := rm.closeInUseErr(within); err != nil {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return err
+	}
+	if len(rm.peers) > 0 && !force {
+		rm.mu.Unlock()
+		s.rmu.Unlock()
+		return ErrRoomHasPeers
+	}
+	latePeers, lateDones := peerHandles(rm)
+	delete(s.rooms, name)
+	if rm.persistStop != nil {
+		select {
+		case <-rm.persistStop:
+			// already closed by another teardown
+		default:
+			close(rm.persistStop)
+		}
+	}
+	rm.mu.Unlock()
+	s.rmu.Unlock()
+
+	closePeerConns(latePeers, lateDones)
+
+	if rm.persistDone != nil {
+		<-rm.persistDone
+	}
+
+	// #60 — Fire OnUnloadDocument after locks are released and the
+	// persistence drain finished. (CloseRoom does not have its own
+	// OnLastPeer fire path — the per-peer handleDisconnect path fires
+	// it as those peers' read loops notice the closed connections.)
+	// Reaching this line implies we were the path that removed rm from
+	// s.rooms (the early-return above handled the lost-race case), so
+	// firing here is exactly-once vs handleDisconnect — see #93 self-
+	// review B1.
+	// Stop the awareness auto-expiry goroutine (if any) so it doesn't outlive
+	// the room. Idempotent; no-op when expiry was never started.
+	rm.awareness.Destroy()
+	s.teardownRelayRoom(rm, name)
+	if hook := s.OnUnloadDocument; hook != nil {
+		s.safeHook("OnUnloadDocument", func() {
+			hook(context.Background(), name)
+		})
+	}
+	return nil
+}
+
+// peerHandles returns each peer in rm and the done channel its read loop
+// closes when it exits. The caller holds rm.mu.
+func peerHandles(rm *room) ([]*peer, []chan struct{}) {
+	if len(rm.peers) == 0 {
+		return nil, nil
+	}
+	peers := make([]*peer, 0, len(rm.peers))
+	dones := make([]chan struct{}, 0, len(rm.peers))
+	for p := range rm.peers {
+		peers = append(peers, p)
+		dones = append(dones, p.done)
+	}
+	return peers, dones
+}
+
+// closePeerConns closes each peer's connection through closeConn, so its read
+// loop drops input it has not handled, then waits for each done channel. The
+// caller holds neither s.rmu nor rm.mu: each peer's handleDisconnect takes
+// both.
+func closePeerConns(peers []*peer, dones []chan struct{}) {
+	for _, p := range peers {
+		p.closeConn()
+	}
+	for _, d := range dones {
+		<-d
+	}
+}
