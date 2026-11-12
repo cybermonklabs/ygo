@@ -508,9 +508,16 @@ func (u *UndoManager) redoItem(txn *Transaction, item *Item, rest []*Item, p *re
 	if item.ParentSub == nil {
 		// Sequence element: position between the original left neighbour and the
 		// item itself, following redone pointers across neighbours that now belong
-		// to a different (re-inserted) parent.
+		// to a different (re-inserted) parent. A map entry in the shared list
+		// is no neighbour, and neither is its redone copy: Yjs's item.left and
+		// item.right never reach one, and an origin on one would make a Yjs
+		// peer read the copy as a value of that key.
 		left = item.Left
 		for left != nil {
+			if left.ParentSub != nil {
+				left = left.Left
+				continue
+			}
 			lt := left
 			for lt != nil && lt.Parent != parent {
 				if lt.redone == nil {
@@ -527,6 +534,10 @@ func (u *UndoManager) redoItem(txn *Transaction, item *Item, rest []*Item, p *re
 		}
 		right = item
 		for right != nil {
+			if right.ParentSub != nil {
+				right = right.Right
+				continue
+			}
 			rt := right
 			for rt != nil && rt.Parent != parent {
 				if rt.redone == nil {
