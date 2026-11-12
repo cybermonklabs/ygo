@@ -67,6 +67,21 @@ type idleCandidate struct {
 	idleSince time.Time
 }
 
+// SweepIdleRooms runs one pass of the idle-room sweeper at now, as one tick of
+// the background sweeper does. It evicts empty rooms idle for RoomIdleTimeout
+// or longer and, when MaxResidentRooms > 0, the least-recently-idle rooms over
+// that bound. It uses the same eviction path: flush before eviction, then
+// OnUnloadDocument.
+//
+// The pass reads no clock: now determines which rooms have expired.
+// It does nothing when RoomIdleTimeout is 0. A test can keep its production
+// timeout and run a pass at an instant past the idle deadline.
+//
+// It is safe to call alongside the background sweeper because eviction
+// re-checks each room under its lock. Do not call it during or after Shutdown,
+// which joins the background sweeper.
+func (s *Server) SweepIdleRooms(now time.Time) { s.sweepIdleRooms(now) }
+
 // sweepIdleRooms performs one sweep pass. It snapshots the idle-resident rooms
 // under s.rmu (O(1) per room; no I/O and no flush under the lock), then decides
 // which to evict: any room idle longer than RoomIdleTimeout, plus — when
