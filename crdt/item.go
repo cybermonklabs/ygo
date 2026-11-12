@@ -81,6 +81,20 @@ func parentSubEqual(a, b *string) bool {
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
 
+// isXMLAttribute reports whether the parent's child index skips this keyed
+// item. The array and text marker walks can count keyed items.
+func (item *Item) isXMLAttribute() bool {
+	if item.ParentSub == nil {
+		return false
+	}
+	switch item.Parent.owner.(type) {
+	case *YXmlFragment, *YXmlElement:
+		return true
+	default:
+		return false
+	}
+}
+
 // integrate inserts this item into its parent's linked list using the YATA
 // conflict-resolution algorithm. After integrate returns, Left and Right
 // reflect the item's final position. An item whose right origin is a GC struct
@@ -289,7 +303,8 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// or after the insertion point right by the inserted length while preserving
 	// markers before it — so a subsequent nearby lookup still gets a cache hit.
 	// For hintless middle insertions (remote applies, where the rendered index
-	// is not known here) we conservatively clear all markers.
+	// is not known here) we conservatively clear all markers, except for keyed
+	// XML items, which do not occupy child positions.
 	// The hint is one-shot for whichever item integrates next: a non-countable
 	// insert (ContentMove) must not leave it for a later, unrelated insert.
 	hint := item.Parent.insertHint
@@ -303,7 +318,7 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 					item.Parent.dropUncountedMarkersAt(hint)
 				}
 				item.Parent.updateMarkerChanges(hint, length)
-			} else {
+			} else if !item.isXMLAttribute() {
 				item.Parent.clearMarkers()
 			}
 		}
@@ -346,10 +361,14 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// item) runs before the "delete if not the current attribute value"
 	// check in Item.integrate.
 	if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
-		shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
-		txn.addSubdocAdded(cd.Doc)
-		if shouldLoad {
-			txn.addSubdocLoaded(cd.Doc)
+		if j := txn.applyJournal(); j != nil && j.speculation != nil {
+			j.speculation.checkSubdocAttach(cd.Doc)
+		} else {
+			shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
+			txn.addSubdocAdded(cd.Doc)
+			if shouldLoad {
+				txn.addSubdocLoaded(cd.Doc)
+			}
 		}
 	}
 
@@ -544,7 +563,7 @@ func (item *Item) delete(txn *Transaction) {
 		}
 		if current.Parent != nil && current.Content.IsCountable() {
 			current.Parent.length -= nativeContentLen(current.Content)
-			if !txn.Local {
+			if !txn.Local && !current.isXMLAttribute() {
 				current.Parent.clearMarkers()
 			}
 		}
@@ -571,7 +590,7 @@ func (item *Item) delete(txn *Transaction) {
 
 		// #63 — subdocument removal. Cancel an add-in-same-txn; else mark removed.
 		// GC does not remove subdocs (matches Yjs ContentDoc: gc is a no-op).
-		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil {
+		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil && !txn.isSpeculative() {
 			cd.Doc.detachSubdoc(current)
 			if _, added := txn.subdocsAdded[cd.Doc]; added {
 				delete(txn.subdocsAdded, cd.Doc)
@@ -659,8 +678,15 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	// no record of it (rollBackTo). So the take-back the budget refusal now
 	// starts is the ordinary one, and it gives the item back whole
 	// (TestUnit_ApplyBudget_ARefusedSplitInADrainParksTheItemBackWhole).
-	if j := txn.applyJournal(); j != nil && j.drained(item) {
-		j.keepParked(item)
+	var unsplit Content
+	j := txn.applyJournal()
+	if j != nil {
+		if j.drained(item) {
+			j.keepParked(item)
+		}
+		if j.speculation != nil && item.ID.Clock < j.start.sv.Clock(item.ID.Client) {
+			unsplit = copySplitContent(item.Content)
+		}
 	}
 	// A split adds a struct to the encoded state a report keeps: the right
 	// half's header and the length prefix of each half's content, the content
@@ -686,9 +712,15 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	}
 	item.Right = right
 	txn.doc.store.insertItem(right)
+	if unsplit != nil {
+		j.speculation.splits = append(j.speculation.splits, splitUndo{item, right, unsplit})
+	}
 	measured.note(item, right)
 	// A key's entry is its rightmost unit, so Set's origin stays the run's end.
 	if item.ParentSub != nil && item.Parent != nil && item.Parent.itemMap[*item.ParentSub] == item {
+		if unsplit != nil {
+			j.tookMapKey(item.Parent, *item.ParentSub)
+		}
 		item.Parent.itemMap[*item.ParentSub] = right
 	}
 	// A split does not move any rendered position — the two halves occupy exactly
