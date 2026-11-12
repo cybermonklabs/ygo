@@ -1,5 +1,7 @@
 package crdt
 
+import "slices"
+
 // maxSearchMarker is the maximum number of search markers cached per
 // abstractType, matching the value used by the Yjs reference implementation
 // (ArraySearchMarker). A small fixed cap keeps the nearest-marker scan O(1)
@@ -35,6 +37,10 @@ type searchMarker struct {
 //
 // Move-rendering model (identical to yarray.go's cold walks):
 //   - deleted item → contributes nothing.
+//   - a map entry (ParentSub non-nil, the empty key included) → contributes
+//     nothing: it shares the type's linked list, but Yjs keeps it in the
+//     type's map, out of the sequence, so it is no position, length unit or
+//     marker anchor (an attribute of a text or XML element).
 //   - a ContentMove that is the current WINNER for its target (target resolvable,
 //     target.MovedBy == this move, target live) → renders the target's values at
 //     this position; contributes target.Content.Len(), renderAt = target. A
@@ -46,9 +52,10 @@ type searchMarker struct {
 //   - otherwise → contributes Content.Len(), renderAt nil.
 //
 // YText has no moves and never sets MovedBy, so the move branches are inert for
-// text: the function collapses to "deleted/non-countable → 0, else Content.Len()".
+// text: the function collapses to "deleted/map entry/non-countable → 0, else
+// Content.Len()".
 func (t *abstractType) renderedStep(item *Item) (countable bool, n int, renderAt *Item) {
-	if item == nil || item.Deleted {
+	if item == nil || item.Deleted || item.ParentSub != nil {
 		return false, 0, nil
 	}
 	if cm, ok := item.Content.(*ContentMove); ok {
@@ -305,7 +312,7 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
 		m := &t.markers[i]
 		if m.item == nil || m.item.Deleted {
-			t.markers = append(t.markers[:i], t.markers[i+1:]...)
+			t.markers = slices.Delete(t.markers, i, i+1)
 			continue
 		}
 		if index <= m.index {
@@ -318,14 +325,18 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 	}
 }
 
-// dropUncountedMarkersAt drops markers on non-countable items at rendered
-// index: one there may sit on either side of an item inserted after a
-// non-countable neighbour, so updateMarkerChanges cannot tell whether to
-// shift it.
+// dropUncountedMarkersAt drops the markers at rendered index on items
+// renderedStep gives no position (format markers, map entries, moved-away or
+// deleted items): one there may sit on either side of an item inserted after
+// such a neighbour, so updateMarkerChanges cannot tell whether to shift it.
 func (t *abstractType) dropUncountedMarkersAt(index int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
-		if m := t.markers[i]; m.index == index && m.item != nil && !m.item.Content.IsCountable() {
-			t.markers = append(t.markers[:i], t.markers[i+1:]...)
+		m := t.markers[i]
+		if m.index != index || m.item == nil {
+			continue
+		}
+		if countable, _, _ := t.renderedStep(m.item); !countable {
+			t.markers = slices.Delete(t.markers, i, i+1)
 		}
 	}
 }

@@ -213,7 +213,10 @@ func cleanupYTextAfterTransaction(remote, txn *Transaction) {
 		for _, r := range sorted.clients[client] {
 			storeRange(store, client, r.Clock, r.Clock+r.Len, func(it *Item) {
 				p := it.Parent
-				if p == nil || !p.cleanFormatting || needFull[p] {
+				// A deleted attribute (a replaced or removed value) leaves no
+				// gap: Yjs's contextless cleanup from it walks only the key's
+				// own values, which hold no markers, so it deletes nothing.
+				if p == nil || it.ParentSub != nil || !p.cleanFormatting || needFull[p] {
 					return
 				}
 				// it may hold several deleted items since a merge; Yjs visits
@@ -291,15 +294,22 @@ func storeRange(store *StructStore, client ClientID, from, to uint64, fn func(*I
 	}
 }
 
+// formatGapItem reports whether it belongs to a formatting gap: a deleted or
+// non-countable item, which Yjs's gap walks pass, or an attribute, which they
+// never meet since Yjs keeps it out of the sequence list.
+func formatGapItem(it *Item) bool {
+	return it.Deleted || it.ParentSub != nil || !it.Content.IsCountable()
+}
+
 // cleanupContextlessFormattingGap keeps only the last live marker per key in
 // the run of deleted and non-countable items around item, adding the run's
 // items to cleaned. Mirrors Yjs.
 func cleanupContextlessFormattingGap(txn *Transaction, item *Item, cleaned map[*Item]bool) {
-	for item != nil && item.Right != nil && (item.Right.Deleted || !item.Right.Content.IsCountable()) {
+	for item != nil && item.Right != nil && formatGapItem(item.Right) {
 		item = item.Right
 	}
 	seen := map[string]bool{}
-	for item != nil && (item.Deleted || !item.Content.IsCountable()) {
+	for item != nil && formatGapItem(item) {
 		cleaned[item] = true
 		if cf, ok := item.Content.(*ContentFormat); ok && !item.Deleted {
 			if seen[cf.Key] {
@@ -320,7 +330,7 @@ func cleanupYTextFormatting(txn *Transaction, t *abstractType) {
 	startAttrs := fmtAttrs{}
 	cur := fmtAttrs{}
 	for end := t.start; end != nil; end = end.Right {
-		if end.Deleted {
+		if end.Deleted || end.ParentSub != nil {
 			continue
 		}
 		if cf, ok := end.Content.(*ContentFormat); ok {
@@ -363,7 +373,7 @@ func cleanupDeleteGap(txn *Transaction, start, curr, firstLive *Item, cur *attrS
 // The walk left stops at firstLive, the text's first live item.
 func gapStartAttrs(start, firstLive *Item, attrs fmtAttrs) bool {
 	pending := 0
-	for it := start; it != nil && (it.Deleted || !it.Content.IsCountable()); it = it.Right {
+	for it := start; it != nil && formatGapItem(it); it = it.Right {
 		if cf, isFmt := it.Content.(*ContentFormat); isFmt && !it.Deleted {
 			if _, seen := attrs[cf.Key]; !seen {
 				attrs[cf.Key] = nil
@@ -412,7 +422,7 @@ func (a fmtAttrs) update(cf *ContentFormat) {
 func cleanupFormattingGap(txn *Transaction, start, curr *Item, startAttrs, curAttrs fmtAttrs, cur *attrState) {
 	end := start
 	endFormats := map[string]*ContentFormat{}
-	for end != nil && (!end.Content.IsCountable() || end.Deleted) {
+	for end != nil && formatGapItem(end) {
 		if cf, ok := end.Content.(*ContentFormat); ok && !end.Deleted {
 			endFormats[cf.Key] = cf
 		}
