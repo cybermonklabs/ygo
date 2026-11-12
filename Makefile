@@ -69,6 +69,7 @@ fixtures:
 	node testutil/gen_fixtures_structdecode.js
 	node testutil/gen_fixtures_deleted.js
 	node testutil/gen_fixtures_clientorder.js
+	node testutil/gen_fixtures_xmltext_keyed.js
 
 # mobile/ is its own module (see mobile/README.md); these need Go 1.26+.
 mobile-test:
