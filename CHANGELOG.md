@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.40] — 2026-11-29
+
+This release adds one `provider/websocket` method without changing the wire
+format or the behaviour of a server that does not call it.
+
+### Added
+
+- **`provider/websocket`: `Server.SweepIdleRooms(now)`** — runs one idle-room
+  sweep at the supplied instant, with the same timeout and room limit as the
+  background sweep.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),
