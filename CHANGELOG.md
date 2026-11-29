@@ -7,8 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.55.1-sami.40] — 2026-11-29
 
-This release adds one `provider/websocket` method without changing the wire
-format or the behaviour of a server that does not call it.
+Fork release on [1.55.1-sami.11](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11),
+adding one `provider/websocket` method. No wire format changes, and a server
+that does not call it behaves exactly as before.
 
 ### Added
 

@@ -1,7 +1,9 @@
 ## v1.55.1-sami.40
 
-This release adds one method to `provider/websocket`. There are no wire
-format changes, and a server that does not call it behaves exactly as before.
+This fork release retains the complete
+[v1.55.1-sami.11 release](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11)
+and adds one method to `provider/websocket`. There are no wire format changes,
+and a server that does not call it behaves exactly as before.
 
 ### Run an idle-room sweep at a chosen instant
 
