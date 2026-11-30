@@ -7,9 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/reearth/ygo/crdt"
 	ygws "github.com/reearth/ygo/provider/websocket"
-	"github.com/stretchr/testify/require"
 )
 
 // persistBuffer is the size of a room's persistence channel (loadRoom): the
@@ -50,7 +51,8 @@ func TestPersistence_ACommitNeverWaitsOnABehindWorker(t *testing.T) {
 					})
 				})
 			}
-			marks := []string{"a"}
+			marks := make([]string, 0, 1+commits)
+			marks = append(marks, "a")
 			for i := range commits {
 				marks = append(marks, fmt.Sprintf("%d", i%10))
 			}
