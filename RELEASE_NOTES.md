@@ -1,3 +1,26 @@
+## v1.55.1-sami.41
+
+This fork release retains the complete
+[v1.55.1-sami.11 release](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11).
+There are no wire format changes, and existing APIs behave as before.
+
+### Search markers for XML child edits
+
+Indexed insertion and deletion in `YXmlFragment` and `YXmlElement` start from
+a nearby search marker when one is available. This avoids scanning the child
+list from the start for each replacement. Attributes do not count toward
+child positions.
+
+### Iteration without a child slice
+
+`EachChild` on `YXmlFragment` and `YXmlElement` visits live children in
+`Children()` order without allocating a slice. The callback returns false to
+stop early.
+
+`TestXmlChildMarkersMatchTheColdWalk` compares children and update bytes,
+`TestXmlChildIterationAllocatesNoSlice` checks order and allocations, and
+`TestScatteredXmlReplacementsAreLinear` counts items examined during edits.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.41] — 2026-12-02
+
+Fork release on [1.55.1-sami.11](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11).
+No wire format changes, and existing APIs behave as before.
+
+### Added
+
+- **XML child search markers** — indexed insertion and deletion in
+  `YXmlFragment` and `YXmlElement` reuse nearby positions instead of starting
+  at the first item. Attributes do not count toward child positions.
+- **`EachChild` on `YXmlFragment` and `YXmlElement`** — visits live children in
+  `Children()` order without allocating a slice. Return false to stop early.
+
+Tests: `TestXmlChildMarkersMatchTheColdWalk`,
+`TestXmlChildIterationAllocatesNoSlice`, and
+`TestScatteredXmlReplacementsAreLinear`.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),
