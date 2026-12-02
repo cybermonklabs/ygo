@@ -342,10 +342,14 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// item) runs before the "delete if not the current attribute value"
 	// check in Item.integrate.
 	if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
-		shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
-		txn.addSubdocAdded(cd.Doc)
-		if shouldLoad {
-			txn.addSubdocLoaded(cd.Doc)
+		if j := txn.applyJournal(); j != nil && j.speculation != nil {
+			j.speculation.checkSubdocAttach(cd.Doc)
+		} else {
+			shouldLoad := cd.Doc.attachSubdoc(item, txn.doc)
+			txn.addSubdocAdded(cd.Doc)
+			if shouldLoad {
+				txn.addSubdocLoaded(cd.Doc)
+			}
 		}
 	}
 
@@ -567,7 +571,7 @@ func (item *Item) delete(txn *Transaction) {
 
 		// #63 — subdocument removal. Cancel an add-in-same-txn; else mark removed.
 		// GC does not remove subdocs (matches Yjs ContentDoc: gc is a no-op).
-		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil {
+		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil && !txn.isSpeculative() {
 			cd.Doc.detachSubdoc(current)
 			if _, added := txn.subdocsAdded[cd.Doc]; added {
 				delete(txn.subdocsAdded, cd.Doc)
@@ -655,8 +659,15 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	// no record of it (rollBackTo). So the take-back the budget refusal now
 	// starts is the ordinary one, and it gives the item back whole
 	// (TestUnit_ApplyBudget_ARefusedSplitInADrainParksTheItemBackWhole).
-	if j := txn.applyJournal(); j != nil && j.drained(item) {
-		j.keepParked(item)
+	var unsplit Content
+	j := txn.applyJournal()
+	if j != nil {
+		if j.drained(item) {
+			j.keepParked(item)
+		}
+		if j.speculation != nil && item.ID.Clock < j.start.sv.Clock(item.ID.Client) {
+			unsplit = copySplitContent(item.Content)
+		}
 	}
 	rightContent := item.Content.Splice(offset) // mutates item.Content → [0, offset)
 	right := &Item{
@@ -678,8 +689,14 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	}
 	item.Right = right
 	txn.doc.store.insertItem(right)
+	if unsplit != nil {
+		j.speculation.splits = append(j.speculation.splits, splitUndo{item, right, unsplit})
+	}
 	// A key's entry is its rightmost unit, so Set's origin stays the run's end.
 	if item.ParentSub != nil && item.Parent != nil && item.Parent.itemMap[*item.ParentSub] == item {
+		if unsplit != nil {
+			j.tookMapKey(item.Parent, *item.ParentSub)
+		}
 		item.Parent.itemMap[*item.ParentSub] = right
 	}
 	// A split does not move any rendered position — the two halves occupy exactly

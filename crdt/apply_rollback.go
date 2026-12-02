@@ -77,6 +77,7 @@ import (
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
 type applyJournal struct {
+	speculation  *speculativeJournal
 	start        applyPoint
 	pending      *pendingUpdate
 	pendingItems []*Item
@@ -93,13 +94,13 @@ type applyJournal struct {
 	// missingCopied is whether pending's missing map is the apply's own copy
 	// (parkedMissing).
 	missingCopied bool
-	// pendingTail and pendingTailValid are the queue's tail record
-	// (pendingUpdate.noteTail) as the apply found it; a park moves it in place.
-	pendingTail      uint64
-	pendingTailValid bool
-	pendingReady     bool
-	pendingDs        parkedDeletesAt
-	pendingMoves     pendingMovesAt
+	// The queue's tail record (pendingUpdate.noteTail) as the apply found it.
+	pendingTailClient ClientID
+	pendingTail       uint64
+	pendingTailValid  bool
+	pendingReady      bool
+	pendingDs         parkedDeletesAt
+	pendingMoves      pendingMovesAt
 	// drain is the point the drain began at, once it has; at is the point a
 	// map key's previous value is recorded on.
 	drain *applyPoint
@@ -176,20 +177,14 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 	return point
 }
 
-// beginRemoteApply starts txn's journal when its document is bounded, and sets
-// the most its scans may pass from the document's budget for txn's origin or
-// its bound; before is the store's state vector as the apply begins. The
-// parked items, their missing map and the pending deletes are kept as they
-// are, by reference (see the top of this file).
-func beginRemoteApply(txn *Transaction, before StateVector) {
-	d := txn.doc
-	if !d.scanBounded() {
-		return
-	}
-	s := d.store
+// newApplyJournal keeps the current store and queue state for rollback. The
+// parked items, their missing map, and the pending deletes are kept by
+// reference (see the top of this file).
+func newApplyJournal(txn *Transaction, before StateVector) *applyJournal {
+	s := txn.doc.store
 	j := &applyJournal{
 		start:             pointNow(txn, before),
-		drainOwnAllowance: d.integrateScanBudget == nil,
+		drainOwnAllowance: txn.doc.integrateScanBudget == nil,
 		tally:             applyTally{budget: noApplyBudget},
 	}
 	j.at = &j.start
@@ -200,9 +195,24 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.missing = s.pending.missing
 		j.pendingReady = s.pending.ready
 		j.pendingTail, j.pendingTailValid = s.pending.tail, s.pending.tailValid
+		j.pendingTailClient = s.pending.tailClient
 	}
 	j.pendingDs = parkedDeletesOf(s)
 	j.pendingMoves = pendingMovesOf(s)
+	return j
+}
+
+// beginRemoteApply sets up rollback and the budgets for a bounded apply.
+// Speculation already has a journal, including on an unbounded document.
+func beginRemoteApply(txn *Transaction, before StateVector) {
+	d := txn.doc
+	if !d.scanBounded() {
+		return
+	}
+	j := txn.applyJournal()
+	if j == nil {
+		j = newApplyJournal(txn, before)
+	}
 	state := txn.beginBoundedApply()
 	state.journal = j
 	// The document points at the journal's tally for the whole apply: the
@@ -368,12 +378,17 @@ func endRemoteApply(txn *Transaction, err error) error {
 		return err
 	}
 	j := state.journal
-	state.journal = nil
+	if j == nil || j.speculation == nil {
+		state.journal = nil
+	}
 	// The apply's counting ends here, before the commit that follows it
 	// merges the split halves and before the next transaction begins.
 	txn.doc.applying = nil
 	if j == nil {
 		return err
+	}
+	if j.speculation != nil && state.drainRefused != nil {
+		return state.drainRefused
 	}
 	if err == nil {
 		noteApplyReport(txn, j)
@@ -381,7 +396,11 @@ func endRemoteApply(txn *Transaction, err error) error {
 		// (checkDrain), and that is the apply's error.
 		return state.drainRefused
 	}
-	j.rollBack(txn)
+	if j.speculation == nil {
+		j.rollBack(txn)
+	} else if !txn.doc.scanBounded() {
+		return err
+	}
 	return &RefusedUpdateError{
 		Err:     err,
 		Scanned: txn.scanned,
@@ -496,6 +515,16 @@ func drainParked(txn *Transaction, drain func()) {
 	defer func() {
 		r := recover()
 		j.at = &j.start
+		if j.speculation != nil {
+			// Speculation takes back the entire sequence on a failed drain.
+			// On success it still needs the drain's changes to take them back
+			// when the callback is done.
+			j.keepDrainChanges(&point)
+			if r != nil {
+				panic(r)
+			}
+			return
+		}
 		if r == nil {
 			j.parkedAs = nil
 			return
@@ -706,6 +735,9 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 			target.Parent.clearMarkers()
 		}
 	}
+	for item, before := range j.parkedAs {
+		*item = before
+	}
 	if j.pending != nil {
 		// What the apply appended past the length kept is dropped, and its
 		// slots cleared so the backing array holds none of the refused items.
@@ -720,6 +752,7 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 		// (addCover), and it holds none of them now.
 		j.pending.cover = nil
 		j.pending.tail, j.pending.tailValid = j.pendingTail, j.pendingTailValid
+		j.pending.tailClient = j.pendingTailClient
 	}
 	s.pending = j.pending
 	j.pendingDs.restore(s)
@@ -756,7 +789,8 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 			}
 			// An item the pending queue gets back is parked again as it was
 			// taken: not deleted, its neighbours to be found on integration.
-			if x.Parent != nil && x.Deleted && !point.deleted.IsDeleted(x.ID) && txn.deleteSet.IsDeleted(x.ID) {
+			if j.speculation == nil && x.Parent != nil && x.Deleted &&
+				!point.deleted.IsDeleted(x.ID) && txn.deleteSet.IsDeleted(x.ID) {
 				x.Deleted = false
 			}
 		}
@@ -793,7 +827,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 				// (Item.delete); alive again, it holds it again, or the
 				// subdocument would stay attached to nothing while the
 				// document still shows it (Doc.reattachSubdoc).
-				if cd, ok := x.Content.(*ContentDoc); ok && cd.Doc != nil {
+				if cd, ok := x.Content.(*ContentDoc); ok && cd.Doc != nil && j.speculation == nil {
 					cd.Doc.reattachSubdoc(x, d)
 				}
 				if x.Parent != nil {
@@ -815,9 +849,17 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 
 	j.restoreFormatting(point)
 
+	if j.speculation != nil {
+		j.speculation.restoreSplits(s, touched)
+	}
 	for parent := range touched {
 		parent.clearMarkers()
 		parent.invalidateFirstLiveCache()
+		if j.speculation != nil {
+			clear(parent.markers[:cap(parent.markers)])
+			parent.attrCache = attrsAfterCache{}
+			parent.insertHint = 0
+		}
 	}
 
 	merge := txn.mergeStructs[:0]
@@ -851,6 +893,9 @@ func (j *applyJournal) restoreMapKeys(point *applyPoint, touched map[*abstractTy
 func (j *applyJournal) restoreFormatting(point *applyPoint) {
 	for t, as := range point.fmtPrev {
 		t.hasFormatting, t.cleanFormatting, t.fmtGen = as.has, as.clean, as.gen
+		if j.speculation != nil {
+			t.attrCache = attrsAfterCache{}
+		}
 	}
 }
 

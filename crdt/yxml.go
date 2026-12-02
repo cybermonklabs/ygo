@@ -195,6 +195,11 @@ func (f *YXmlFragment) Len() int {
 // makes it stageable again.
 func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 	t := &f.abstractType
+	if !t.detached() && txn.isSpeculative() {
+		for _, node := range nodes {
+			txn.keepSpeculativeType(node.baseXMLType())
+		}
+	}
 	claimXMLNodes(t, nodes)
 	if t.detached() {
 		if index < 0 || index > len(f.prelimChildren) {

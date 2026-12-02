@@ -739,6 +739,7 @@ type Doc struct {
 	refusedContent func(origin any) []ContentKind
 	applyReport    func(origin any, report ApplyReport)
 	applyCheck     func(origin any, view *ApplyView) error
+	commitNote     func(txn *Transaction, view *ApplyView) any
 	applying       *applyTally
 
 	store *StructStore
@@ -1071,17 +1072,22 @@ func (d *Doc) upgradeRawType(raw *rawType, dst sharedType, name string) {
 	*at = raw.abstractType // copy all fields (doc, start, itemMap, length, item, name)
 	at.owner = dst
 	at.cleanFormatting = false
-	for item := at.start; item != nil; item = item.Right {
-		item.Parent = at
+	d.reparentRoot(&raw.abstractType, at)
+	d.share[name] = dst
+}
+
+// reparentRoot updates links without changing the state of either root.
+func (d *Doc) reparentRoot(from, to *abstractType) {
+	for item := to.start; item != nil; item = item.Right {
+		item.Parent = to
 	}
 	if d.store.pending != nil {
 		for _, item := range d.store.pending.items {
-			if item != nil && item.Parent == &raw.abstractType {
-				item.Parent = at
+			if item != nil && item.Parent == from {
+				item.Parent = to
 			}
 		}
 	}
-	d.share[name] = dst
 }
 
 // panicRootTypeMismatch keeps a named root's concrete shared type stable. A
@@ -1371,11 +1377,11 @@ func callAll[T any](xs []T, fn func(T)) {
 // Yjs handles this with a per-item keep flag; we take the conservative
 // position of disabling auto-GC entirely while any UndoManager is
 // registered. RunGC remains available as the explicit manual entry point.
-func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
+func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic any) {
 	if txn.boundedApply != nil && txn.boundedApply.rolledBack || txn.refused {
 		// The apply left the document as it was: nothing to collect, encode,
 		// log or report as landed.
-		return nil
+		return nil, nil
 	}
 	if d.gc && d.undoManagerCount == 0 {
 		gcTxnDeleteSet(d, txn)
@@ -1393,13 +1399,17 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 			update = encoded
 		}
 	}
+	var note any
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store)) {
+		note, notePanic = d.noteCommit(txn)
+	}
 	if len(d.updateLogs) > 0 {
-		d.appendUpdateLogs(logged, encoded, parked, txn.Origin)
+		d.appendUpdateLogs(logged, LoggedUpdate{Update: encoded, Parked: parked, Origin: txn.Origin, Note: note})
 	}
 	if txn.landed != nil {
 		*txn.landed = encodeTxnV1Locked(txn)
 	}
-	return update
+	return update, notePanic
 }
 
 // commitLocked finishes txn under d.mu: it builds the observer phase, decides
@@ -1411,6 +1421,8 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 // are built (a type's prepareFire) is returned as built, for the caller to
 // raise once d.mu is released, with no observer phase; the GC, the encode and
 // the update logs still run, since the transaction's changes stand.
+// A panic in the commit note is also returned as built, but does not stop
+// observers or format cleanup.
 func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte), update []byte, cleanup bool, built any) {
 	func() {
 		defer func() {
@@ -1429,7 +1441,11 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 				}
 			}()
 		}
-		update = collectAndEncodeLocked(d, txn)
+		var notePanic any
+		update, notePanic = collectAndEncodeLocked(d, txn)
+		if !panicking && built == nil {
+			built = notePanic
+		}
 	}()
 	return phase2, update, cleanup, built
 }
@@ -1511,9 +1527,8 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 			r = reported
 		}
 		if built != nil {
-			// A panic while the events were built (a type's prepareFire) is
-			// re-raised below, after the unlock, like a panic in fn, and no
-			// observer fires.
+			// A panic from the event build or commit note is raised after
+			// unlocking, like a panic in fn.
 			r = built
 		}
 
@@ -1561,16 +1576,19 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 	if txn.boundedApply != nil {
 		txn.boundedApply.scanMarks = nil
 	}
+	finishTransactionLocked(txn)
+	return retErr
+}
 
+func finishTransactionLocked(txn *Transaction) {
 	rearbitrateMoves(txn)
-	txn.afterState = d.store.StateVector()
+	txn.afterState = txn.doc.store.StateVector()
 
 	squashRuns(txn)
 	// #78 H2 — Re-merge transient splits. Must run after squashRuns so any
 	// new-item run that squash-collapsed disappears from tryMergeWithLefts's
 	// view (its left.Right == item check filters out absorbed items).
 	tryMergeWithLefts(txn)
-	return retErr
 }
 
 // Transact executes fn inside a transaction. All insertions and deletions made

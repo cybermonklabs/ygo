@@ -27,27 +27,34 @@ var ErrApplyCheckDrain = errors.New("crdt: the document's apply check refused wh
 // (checkPanicOf).
 var errApplyCheckPanicked = errors.New("crdt: the document's apply check panicked")
 
-// ApplyView is the document as a remote apply has left it, for the
-// document's apply check (WithApplyCheck) to read while the apply holds the
-// document's lock. Every read method of the document's types takes that
-// lock and so deadlocks in the check; a view's reads take none, and fill no
-// cache of the document, so a read after a refusal finds nothing of the
-// refused state.
+// ApplyView reads a document while an apply check, View callback, or commit
+// note holds the document's lock. Its reads take no lock and fill no cache.
+// Use the view only during that callback. A read after the callback returns,
+// or a read of a different document's type, panics.
 //
-// A view holds no transaction, so the check has nothing to write with: every
-// write takes the transaction it writes in. It reads only the types of the
-// document it was made for, since a type of another document is not under
-// the lock the apply holds, and it reads nothing once the check has returned,
-// since the document is no longer under that lock then. Either misuse panics.
-//
-// The reads of a type that take no lock work in a check too: Len,
-// YXmlFragment.Children, YXmlElement.GetAttribute and GetAttributeValues, and
-// the Parent of a type. A root type's handle is one the check resolved
-// before, as with Doc.GetText: a view resolves no name, since naming a root
-// is a write to the document.
+// Resolve shared type handles before the callback, or obtain them from a view
+// read. A view never creates a root. Use a view method or a type method that
+// takes no lock (such as Parent or Len), not an ordinary locking read.
 type ApplyView struct {
+	state *applyViewState
+}
+
+// Copies of the public view share its lifetime.
+type applyViewState struct {
+	view  ApplyView
+	doc   *Doc
 	txn   *Transaction
 	drain bool
+}
+
+func newApplyView(doc *Doc, txn *Transaction, drain bool) *ApplyView {
+	state := &applyViewState{doc: doc, txn: txn, drain: drain}
+	state.view.state = state
+	return &state.view
+}
+
+func (s *applyViewState) expire() {
+	s.doc, s.txn = nil, nil
 }
 
 // Drained is whether the check is judging what the apply's drain of the
@@ -61,17 +68,21 @@ type ApplyView struct {
 // so. A run that sees false judges the update, whose refusal rolls the whole
 // apply back; a run that sees true judges the drain, whose refusal takes back
 // the drain alone while the update stands (ErrApplyCheckDrain).
+// Drained is false outside an apply check.
 func (v *ApplyView) Drained() bool {
-	v.live()
-	return v.drain
+	return v.live().drain
 }
 
 // ChangedTypes is the types the apply has changed so far, as
 // Transaction.ChangedTypes names them: in the check of the update, the types
 // the update changed, and in the check of a drain, those and the types the
 // drain changed.
+// It returns nil in Doc.View, which is not tied to a transaction.
 func (v *ApplyView) ChangedTypes() []SharedType {
-	return v.live().ChangedTypes()
+	if txn := v.live().txn; txn != nil {
+		return txn.ChangedTypes()
+	}
+	return nil
 }
 
 // TextString is t's text as the apply left it, as YText.ToString returns it.
@@ -109,20 +120,52 @@ func (v *ApplyView) ArraySlice(a *YArray) []any {
 	return a.toSliceLocked()
 }
 
-// live is the transaction of the apply v was made for, and panics once the
-// check that received v has returned.
-func (v *ApplyView) live() *Transaction {
-	if v.txn == nil {
-		panic("crdt: ApplyView read after the apply check it was made for returned")
-	}
-	return v.txn
+// XMLChildren returns the children of a fragment or an element.
+func (v *ApplyView) XMLChildren(node interface {
+	Children() []xmlNode
+	baseXMLType() *abstractType
+}) []xmlNode {
+	v.reads(node.baseXMLType())
+	return node.Children()
 }
 
-// reads panics unless t is a type of the document v was made for, read
-// while its check runs.
+// XMLAttribute returns the typed value of an element's attribute.
+func (v *ApplyView) XMLAttribute(element *YXmlElement, key string) (any, bool) {
+	v.reads(element.baseType())
+	return element.GetAttributeValue(key)
+}
+
+// XMLAttributes returns the typed values of an element's live attributes.
+func (v *ApplyView) XMLAttributes(element *YXmlElement) map[string]any {
+	v.reads(element.baseType())
+	return element.GetAttributeValues()
+}
+
+// Clone copies the document as Doc.Clone does, without taking its lock again.
+func (v *ApplyView) Clone(opts ...DocOption) *Doc {
+	return v.live().doc.cloneLocked(New(opts...))
+}
+
+// EncodeStateAsUpdateV1 encodes the full document, including parked updates.
+func (v *ApplyView) EncodeStateAsUpdateV1() []byte {
+	return encodeStateAsUpdateV1Locked(v.live().doc, nil)
+}
+
+// StateVector returns a copy of the document's state vector.
+func (v *ApplyView) StateVector() StateVector {
+	return v.live().doc.store.StateVector()
+}
+
+func (v *ApplyView) live() *applyViewState {
+	if v.state == nil || v.state.doc == nil {
+		panic("crdt: ApplyView read after the apply check or view callback it was made for returned")
+	}
+	return v.state
+}
+
 func (v *ApplyView) reads(t *abstractType) {
-	if txn := v.live(); t.doc != txn.doc {
-		panic("crdt: ApplyView reads only the document its apply check runs on")
+	if state := v.live(); t.doc != state.doc {
+		panic("crdt: ApplyView reads only the document it was made for")
 	}
 }
 
@@ -209,9 +252,9 @@ func deletedSpan(ds DeleteSet) uint64 {
 // taken back first, as for a refusal. The view reads nothing once the check
 // has returned. The caller holds the document's lock.
 func (j *applyJournal) runCheck(txn *Transaction, drain bool) (panicked bool, err error) {
-	view := &ApplyView{txn: txn, drain: drain}
+	view := newApplyView(txn.doc, txn, drain)
+	defer view.state.expire()
 	defer func() {
-		view.txn = nil
 		if r := recover(); r != nil {
 			txn.boundedApply.checkPanic = r
 			panicked, err = true, nil

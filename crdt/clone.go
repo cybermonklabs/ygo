@@ -135,6 +135,11 @@ func (d *Doc) Clone(opts ...DocOption) *Doc {
 	nd := New(opts...)
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	return d.cloneLocked(nd)
+}
+
+// cloneLocked copies d into the new document nd. The caller holds d.mu.
+func (d *Doc) cloneLocked(nd *Doc) *Doc {
 	c := &docCloner{
 		src:   d,
 		dst:   nd,

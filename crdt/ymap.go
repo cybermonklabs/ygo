@@ -207,7 +207,7 @@ func (m *YMap) Set(txn *Transaction, key string, value any) {
 		// integrate here (#222) — its staging container would panic at its own
 		// attach. The one legitimate claim is this map's own flushPrelim
 		// re-entering Set to integrate its staged children.
-		claimForAttach(t, st.baseType(), "Set")
+		claimForAttach(txn, t, st.baseType(), "Set")
 	}
 
 	// Establish a causal link from the previous value for this key so that

@@ -96,8 +96,9 @@ type Transaction struct {
 // landed update carries (encodeTxnV1Locked); each document keeps one, since
 // its transactions run one at a time.
 type transactionParked struct {
-	items   []*Item     // the first run is a view of the pending queue
-	deletes []DeleteSet // sharing ranges that nothing changes
+	items      []*Item     // the first run is a view of the pending queue
+	deletes    []DeleteSet // sharing ranges that nothing changes
+	newDeletes bool        // whether a commit note needs to report a change to the pending delete set
 	// left is what a drain took out of the queue after the park, so the
 	// structs still parked are found without a pass over the queue; a merge
 	// runs before the transaction's one park and cannot take them.
@@ -123,10 +124,13 @@ func (t *Transaction) noteParked(run []*Item) {
 	p.items = append(p.items, run...)
 }
 
-// noteParkedDeletes records ds, which this transaction parked.
+// noteParkedDeletes records ds before it is merged into the pending deletes.
 func (t *Transaction) noteParkedDeletes(ds DeleteSet) {
 	p := t.parkRecord()
 	p.deletes = append(p.deletes, ds)
+	if !p.newDeletes && t.doc.commitNote != nil {
+		p.newDeletes = ds.extends(t.doc.store.pendingDs)
+	}
 }
 
 // changesDoc reports whether t deleted something or added structs, the
@@ -259,6 +263,7 @@ func (t *Transaction) assertLive(method string) {
 func (t *Transaction) GetText(name string) *YText {
 	checkUTF8("Transaction.GetText", "name", name)
 	t.assertLive("GetText")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getTextLocked(name)
 }
 
@@ -268,6 +273,7 @@ func (t *Transaction) GetText(name string) *YText {
 func (t *Transaction) GetMap(name string) *YMap {
 	checkUTF8("Transaction.GetMap", "name", name)
 	t.assertLive("GetMap")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getMapLocked(name)
 }
 
@@ -277,6 +283,7 @@ func (t *Transaction) GetMap(name string) *YMap {
 func (t *Transaction) GetArray(name string) *YArray {
 	checkUTF8("Transaction.GetArray", "name", name)
 	t.assertLive("GetArray")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getArrayLocked(name)
 }
 
@@ -286,6 +293,7 @@ func (t *Transaction) GetArray(name string) *YArray {
 func (t *Transaction) GetXmlFragment(name string) *YXmlFragment {
 	checkUTF8("Transaction.GetXmlFragment", "name", name)
 	t.assertLive("GetXmlFragment")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getXmlFragmentLocked(name)
 }
 

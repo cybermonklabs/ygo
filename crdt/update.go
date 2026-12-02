@@ -406,6 +406,10 @@ func DecodeStateVectorV1(data []byte) (StateVector, error) {
 // encodeV1Locked encodes the structs of doc newer than sv, and ds, as a V1
 // update. Called with the document lock held.
 func encodeV1Locked(doc *Doc, sv StateVector, ds DeleteSet) []byte {
+	return encodeV1LockedWithDeletes(doc, sv, ds, nil)
+}
+
+func encodeV1LockedWithDeletes(doc *Doc, sv StateVector, ds DeleteSet, projection *speculativeDeletes) []byte {
 	type clientGroup struct {
 		client     ClientID
 		items      []*Item
@@ -437,6 +441,9 @@ func encodeV1Locked(doc *Doc, sv StateVector, ds DeleteSet) []byte {
 				offset := uint64(0)
 				if i == 0 && g.startClock > item.ID.Clock {
 					offset = g.startClock - item.ID.Clock
+				}
+				if projection != nil && projection.encode(enc, item, offset) {
+					continue
 				}
 				encodeItem(enc, item, offset)
 			}
@@ -877,7 +884,7 @@ func drainAfterApply(txn *Transaction, err error) (retErr error) {
 	// the update's: refusing the update would roll the drop back too and put
 	// the struct back in the queue, so every later update that fills its gap
 	// would be refused. The update stands, and the struct stays dropped.
-	if retErr == nil && txn.applyJournal() == nil {
+	if retErr == nil && (txn.applyJournal() == nil || txn.isSpeculative() && !txn.doc.scanBounded()) {
 		retErr = drainErr
 	}
 	return retErr
