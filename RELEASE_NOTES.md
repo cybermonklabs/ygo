@@ -33,6 +33,11 @@ queue. An error returns no update. A panic continues after restoration.
 Speculation never changes the document's client ID, calls an observer, logs
 an update, makes a commit note, or runs garbage collection.
 
+Apply bounds judge the prior updates without garbage collection between
+them. A prior can exceed a bound here even if `ApplyUpdate` would accept it
+after collecting. `Speculate` returns the bound's error and restores the
+original state.
+
 Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
 `TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,
 `TestSpeculateLeavesTheDocumentByteIdentical`, and

@@ -627,6 +627,11 @@ func parkAgain(s *StructStore, found *pendingUpdate) *pendingUpdate {
 		return nil
 	}
 	items := found.heldItems()
+	// A later park may empty or compact slots in place. The speculative
+	// journal must be able to restore found with its original slots.
+	if found.dead == 0 {
+		items = slices.Clone(items)
+	}
 	for _, item := range items {
 		item.Left, item.Right, item.MovedBy = nil, nil, nil
 	}

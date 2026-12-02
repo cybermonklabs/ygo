@@ -424,3 +424,85 @@ func TestSpeculateRefusesReattachingASubdocFromAPrior(t *testing.T) {
 	requireByteForByte(t, doc, before)
 	require.Equal(t, ds, DeleteSetFromDoc(doc))
 }
+
+func TestSpeculateRestoresParkedQueueAfterRefusedDrainAndMerge(t *testing.T) {
+	check := func(_ any, view *ApplyView) error {
+		if view.Drained() {
+			return errors.New("refuse the drain")
+		}
+		return nil
+	}
+	priors := [][]byte{gcStructUpdate(13, 0, 5), gcStructUpdate(12, 8, 5)}
+	for _, tc := range []struct {
+		name   string
+		parked int
+		dead   int
+	}{
+		{name: "merge compacts the queue", parked: 2, dead: 0},
+		{name: "merge leaves an empty slot", parked: 3, dead: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := New(WithClientID(1), WithApplyCheck(check))
+			require.NoError(t, doc.ApplyUpdate(gcStructUpdate(12, 10, 2)))
+			require.NoError(t, doc.ApplyUpdate(gcStructUpdate(13, 5, 1)))
+			if tc.parked == 3 {
+				require.NoError(t, doc.ApplyUpdate(gcStructUpdate(14, 5, 1)))
+			}
+			require.Equal(t, tc.parked, doc.PendingStats().Items)
+			before, ds := byteStateOf(doc), DeleteSetFromDoc(doc)
+
+			// The first prior fills client 13's gap but its drain is refused.
+			// The second parks a range that replaces client 12's old slot.
+			got, err := doc.Speculate(speculativeClient, priors, func(txn *Transaction) error {
+				queue := txn.doc.store.pending
+				require.Equal(t, tc.parked, queue.heldStructs())
+				require.Equal(t, tc.dead, queue.dead)
+				require.Equal(t, ID{Client: 12, Clock: 8}, queue.items[len(queue.items)-1].ID)
+				txn.GetText("t").Insert(txn, 0, "x", nil)
+				return nil
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, got)
+			// This also checks that the restored queue can be encoded in V1
+			// and V2, including when the temporary queue had an empty slot.
+			requireByteForByte(t, doc, before)
+			require.Equal(t, ds, DeleteSetFromDoc(doc))
+		})
+	}
+}
+
+func TestSpeculateChecksSplitBudgetWithoutGarbageCollectionBetweenPriors(t *testing.T) {
+	const writer ClientID = 5
+	oneSplit := WithApplyBudget(func(any) ApplyBudget {
+		return ApplyBudget{Decoded: -1, Structs: -1, Bytes: -1, Split: 1}
+	})
+	doc := New(WithClientID(writer), WithGC(true), oneSplit)
+	doc.Transact(func(txn *Transaction) {
+		text := NewTextPrelim()
+		txn.GetMap("m").Set(txn, "nested", text)
+		text.Insert(txn, 0, "abcd", nil)
+	})
+	// Clock 0 holds the nested type. Both ends of the second delete fall
+	// inside its child text run at clocks 1 through 4.
+	first := clockDeleteUpdate(writer, 0, 1)
+	second := clockDeleteUpdate(writer, 2, 1)
+	live := doc.Clone(WithClientID(6), WithGC(true), oneSplit)
+	require.NoError(t, live.ApplyUpdate(first))
+	require.True(t, live.store.Find(ID{Client: writer, Clock: 1}).isGCOrphan())
+	require.NoError(t, live.ApplyUpdate(second))
+
+	before, ds := byteStateOf(doc), DeleteSetFromDoc(doc)
+	called := false
+	got, err := doc.Speculate(speculativeClient, [][]byte{first, second}, func(*Transaction) error {
+		called = true
+		return nil
+	})
+	require.Nil(t, got)
+	require.False(t, called)
+	require.ErrorIs(t, err, ErrApplyBudget)
+	var refused *RefusedUpdateError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, 2, refused.Split)
+	requireByteForByte(t, doc, before)
+	require.Equal(t, ds, DeleteSetFromDoc(doc))
+}

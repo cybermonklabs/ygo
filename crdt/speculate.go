@@ -18,7 +18,10 @@ import (
 // document, as in Transact. Speculate always restores the original state,
 // including on an error from an apply or fn. A panic in fn continues after
 // restoration. No step fires observers, writes an update log or commit note,
-// or runs garbage collection.
+// or runs garbage collection. Apply bounds judge each prior without garbage
+// collection between priors. They can refuse a prior that ApplyUpdate would
+// accept after collecting. Speculate returns the bound's error and restores
+// the original state.
 func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) error) ([]byte, error) {
 	if client > maxClient {
 		panic(fmt.Sprintf("crdt: Speculate(%d): a client ID must be at most 2^55-1", client))

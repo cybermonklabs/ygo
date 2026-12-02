@@ -28,6 +28,10 @@ does not use the new APIs behaves as before.
   back its drain of parked data. It restores the document on success, error,
   or panic, including its clocks, deletions, and pending queue. It runs no
   observers, update logs, commit notes, or garbage collection.
+  Apply bounds judge prior updates without garbage collection between them.
+  A prior can exceed a bound here even if `ApplyUpdate` would accept it
+  after collecting. `Speculate` returns the bound's error and restores the
+  document.
 
 Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
 `TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,
