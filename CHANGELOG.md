@@ -14,8 +14,9 @@ does not use the new APIs behaves as before.
 
 - **`crdt.Doc.View`** — reads one version of the live document under a read
   lock. The view can clone the document, encode its full V1 state, and read
-  its state vector without taking a second lock. Reads panic after the
-  callback returns.
+  its state vector without taking a second lock. Read the view only on the
+  callback's goroutine. A read after the callback returns panics on any
+  goroutine. A read already running on another goroutine is not protected.
 - **`crdt.WithCommitNote`, `Doc.SetCommitNote`, and `LoggedUpdate.Note`** —
   run a callback once under the write lock for each changed commit. This
   includes updates that only park data, updates that drain parked data, and
@@ -23,9 +24,10 @@ does not use the new APIs behaves as before.
   Each open update log receives the same note for that commit.
 - **`crdt.Doc.Speculate`** — applies prior V1 updates in order, then returns
   only the local transaction's V1 delta for the requested client ID. It
-  restores the document on success, error, or panic, including its clocks,
-  deletions, and pending queue. It runs no observers, update logs, commit
-  notes, or garbage collection.
+  keeps a prior update that a bounded apply accepts even if the apply rolls
+  back its drain of parked data. It restores the document on success, error,
+  or panic, including its clocks, deletions, and pending queue. It runs no
+  observers, update logs, commit notes, or garbage collection.
 
 Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
 `TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,

@@ -1,8 +1,12 @@
 package crdt
 
 // View calls fn with a read-only view while holding the document's read lock.
-// Use the view only during fn. Do not call methods that take the document's
-// lock from fn, even for reading: a waiting writer blocks a second read lock.
+// Like a Transaction, use the view only on the goroutine running fn. A read
+// after fn returns panics, including on another goroutine. A read already
+// running on another goroutine when fn returns is not protected.
+//
+// Do not call methods that take the document's lock from fn, even for
+// reading: a waiting writer blocks a second read lock.
 func (d *Doc) View(fn func(*ApplyView)) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()

@@ -3,6 +3,7 @@ package crdt
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 // ErrApplyCheck is why a document with an apply check (WithApplyCheck)
@@ -29,8 +30,10 @@ var errApplyCheckPanicked = errors.New("crdt: the document's apply check panicke
 
 // ApplyView reads a document while an apply check, View callback, or commit
 // note holds the document's lock. Its reads take no lock and fill no cache.
-// Use the view only during that callback. A read after the callback returns,
-// or a read of a different document's type, panics.
+// Like a Transaction, use the view only on the goroutine running its
+// callback. A read after the callback returns panics, including on another
+// goroutine. A read already running on another goroutine when the callback
+// returns is not protected. A read of a different document's type panics.
 //
 // Resolve shared type handles before the callback, or obtain them from a view
 // read. A view never creates a root. Use a view method or a type method that
@@ -42,19 +45,24 @@ type ApplyView struct {
 // Copies of the public view share its lifetime.
 type applyViewState struct {
 	view  ApplyView
-	doc   *Doc
-	txn   *Transaction
+	doc   atomic.Pointer[Doc]
+	txn   atomic.Pointer[Transaction]
 	drain bool
 }
 
 func newApplyView(doc *Doc, txn *Transaction, drain bool) *ApplyView {
-	state := &applyViewState{doc: doc, txn: txn, drain: drain}
+	state := &applyViewState{drain: drain}
+	state.doc.Store(doc)
+	if txn != nil {
+		state.txn.Store(txn)
+	}
 	state.view.state = state
 	return &state.view
 }
 
 func (s *applyViewState) expire() {
-	s.doc, s.txn = nil, nil
+	s.txn.Store(nil)
+	s.doc.Store(nil)
 }
 
 // Drained is whether the check is judging what the apply's drain of the
@@ -70,7 +78,8 @@ func (s *applyViewState) expire() {
 // the drain alone while the update stands (ErrApplyCheckDrain).
 // Drained is false outside an apply check.
 func (v *ApplyView) Drained() bool {
-	return v.live().drain
+	v.liveDoc()
+	return v.state.drain
 }
 
 // ChangedTypes is the types the apply has changed so far, as
@@ -79,7 +88,8 @@ func (v *ApplyView) Drained() bool {
 // drain changed.
 // It returns nil in Doc.View, which is not tied to a transaction.
 func (v *ApplyView) ChangedTypes() []SharedType {
-	if txn := v.live().txn; txn != nil {
+	v.liveDoc()
+	if txn := v.state.txn.Load(); txn != nil {
 		return txn.ChangedTypes()
 	}
 	return nil
@@ -143,28 +153,30 @@ func (v *ApplyView) XMLAttributes(element *YXmlElement) map[string]any {
 
 // Clone copies the document as Doc.Clone does, without taking its lock again.
 func (v *ApplyView) Clone(opts ...DocOption) *Doc {
-	return v.live().doc.cloneLocked(New(opts...))
+	return v.liveDoc().cloneLocked(New(opts...))
 }
 
 // EncodeStateAsUpdateV1 encodes the full document, including parked updates.
 func (v *ApplyView) EncodeStateAsUpdateV1() []byte {
-	return encodeStateAsUpdateV1Locked(v.live().doc, nil)
+	return encodeStateAsUpdateV1Locked(v.liveDoc(), nil)
 }
 
 // StateVector returns a copy of the document's state vector.
 func (v *ApplyView) StateVector() StateVector {
-	return v.live().doc.store.StateVector()
+	return v.liveDoc().store.StateVector()
 }
 
-func (v *ApplyView) live() *applyViewState {
-	if v.state == nil || v.state.doc == nil {
-		panic("crdt: ApplyView read after the apply check or view callback it was made for returned")
+func (v *ApplyView) liveDoc() *Doc {
+	if v.state != nil {
+		if doc := v.state.doc.Load(); doc != nil {
+			return doc
+		}
 	}
-	return v.state
+	panic("crdt: ApplyView read after the apply check or view callback it was made for returned")
 }
 
 func (v *ApplyView) reads(t *abstractType) {
-	if state := v.live(); t.doc != state.doc {
+	if doc := v.liveDoc(); t.doc != doc {
 		panic("crdt: ApplyView reads only the document it was made for")
 	}
 }

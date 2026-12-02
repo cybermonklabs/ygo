@@ -310,3 +310,117 @@ func TestSpeculateWritesWhatACloneWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestSpeculateKeepsAPriorWhenItsDrainExceedsTheScanBound(t *testing.T) {
+	base := New(WithClientID(4))
+	base.Transact(func(txn *Transaction) { txn.GetText("t").Insert(txn, 0, "L", nil) })
+	state := base.EncodeStateAsUpdate()
+	peer := New(WithClientID(3))
+	require.NoError(t, peer.ApplyUpdate(state))
+	fill := captureLocalUpdate(peer, func(txn *Transaction) { txn.GetMap("m").Set(txn, "k", "fill") })
+	parked := captureLocalUpdate(peer, func(txn *Transaction) { txn.GetText("t").Insert(txn, 1, "P", nil) })
+
+	const scanLimit = 10
+	doc := New(WithClientID(1), WithMaxIntegrateScan(scanLimit))
+	require.NoError(t, doc.ApplyUpdate(state))
+	// Alternate authors so that Clone does not squash the run the drain scans.
+	for i := range 30 {
+		doc.setClientID(ClientID(1 + i%2))
+		doc.Transact(func(txn *Transaction) {
+			text := txn.GetText("t")
+			text.Insert(txn, text.Len(), "k", nil)
+		})
+	}
+	require.NoError(t, doc.ApplyUpdate(parked))
+	clone := doc.Clone(WithClientID(speculativeClient), WithMaxIntegrateScan(scanLimit))
+	requireSpeculateAfterRefusedDrain(t, doc, clone, fill, 1, nil, func(txn *Transaction) {
+		m := txn.GetMap("m")
+		value, ok := m.getLocked("k")
+		require.True(t, ok)
+		require.Equal(t, "fill", value)
+		m.Set(txn, "k", "local")
+	})
+}
+
+func TestSpeculateKeepsAPriorWhenItsDrainExceedsTheSplitBudget(t *testing.T) {
+	doc := budgetDoc(t, "hello world")
+	require.NoError(t, doc.ApplyUpdate(parkedRunAndSplitter()))
+	noSplits := func(any) ApplyBudget {
+		return ApplyBudget{Decoded: -1, Structs: -1, Bytes: -1, Split: 0}
+	}
+	doc.SetApplyBudget(noSplits)
+	clone := doc.Clone(WithClientID(speculativeClient), WithApplyBudget(noSplits))
+	fill := gapStringUpdate(0, "A", nil)
+	requireSpeculateAfterRefusedDrain(t, doc, clone, fill, 2, nil, appendSpeculativeText)
+}
+
+func TestSpeculateKeepsAPriorWhenTheApplyCheckRefusesItsDrain(t *testing.T) {
+	doc := budgetDoc(t, "hello world")
+	// The drain deletes the gap filler and splits an existing run. Both
+	// changes must be undone before the speculative callback runs.
+	require.NoError(t, doc.ApplyUpdate(gapStringUpdate(1, "P", &ID{Client: 1, Clock: 5})))
+	require.NoError(t, doc.ApplyUpdate(clockDeleteUpdate(2, 0, 1)))
+	check := func(_ any, view *ApplyView) error {
+		if view.Drained() {
+			return errors.New("refuse the drain")
+		}
+		return nil
+	}
+	doc.SetApplyCheck(check)
+	clone := doc.Clone(WithClientID(speculativeClient), WithApplyCheck(check))
+	fill := gapStringUpdate(0, "A", nil)
+	requireSpeculateAfterRefusedDrain(t, doc, clone, fill, 1, ErrApplyCheckDrain, appendSpeculativeText)
+	require.Equal(t, 1, doc.PendingStats().DeleteRanges)
+}
+
+func appendSpeculativeText(txn *Transaction) {
+	text := txn.GetText("t")
+	text.Insert(txn, text.Len(), "Z", nil)
+}
+
+func requireSpeculateAfterRefusedDrain(t *testing.T, doc, clone *Doc, fill []byte, parked int, drainErr error, edit func(*Transaction)) {
+	t.Helper()
+	before, ds := byteStateOf(doc), DeleteSetFromDoc(doc)
+	require.Equal(t, parked, doc.PendingStats().Items)
+	require.ErrorIs(t, clone.ApplyUpdate(fill), drainErr)
+	require.Equal(t, parked, clone.PendingStats().Items)
+	want := captureLocalUpdate(clone, edit)
+	got, err := doc.Speculate(speculativeClient, [][]byte{fill}, func(txn *Transaction) error {
+		require.Equal(t, parked, txn.doc.store.pending.heldStructs())
+		edit(txn)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, got)
+	requireByteForByte(t, doc, before)
+	require.Equal(t, ds, DeleteSetFromDoc(doc))
+}
+
+func TestSpeculateRefusesReattachingASubdocFromAPrior(t *testing.T) {
+	peer := New(WithClientID(12))
+	prior := captureLocalUpdate(peer, func(txn *Transaction) {
+		txn.GetMap("m").Set(txn, "sub", New(WithGUID("g1")))
+	})
+	edit := func(txn *Transaction) {
+		m := txn.GetMap("m")
+		sub, ok := m.getLocked("sub")
+		require.True(t, ok)
+		m.Set(txn, "again", sub)
+	}
+
+	doc := New(WithClientID(1))
+	clone := doc.Clone(WithClientID(speculativeClient))
+	require.NoError(t, clone.ApplyUpdate(prior))
+	require.PanicsWithValue(t, ErrSubdocAlreadyIntegrated, func() { clone.Transact(edit) })
+
+	before, ds := byteStateOf(doc), DeleteSetFromDoc(doc)
+	require.PanicsWithValue(t, ErrSubdocAlreadyIntegrated, func() {
+		_, _ = doc.Speculate(speculativeClient, [][]byte{prior}, func(txn *Transaction) error {
+			edit(txn)
+			return nil
+		})
+	})
+	requireByteForByte(t, doc, before)
+	require.Equal(t, ds, DeleteSetFromDoc(doc))
+}

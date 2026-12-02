@@ -8,7 +8,9 @@ changes, and a document that does not use them behaves as before.
 `Doc.View` holds the read lock for the callback. Use its `ApplyView` to read
 text, maps, arrays, and XML without taking another lock. The view can also
 clone the document, encode its full V1 state, or return its state vector
-while a writer waits. The view panics on any read after the callback returns.
+while a writer waits. Read the view only on the callback's goroutine. A read
+after the callback returns panics on any goroutine. A read already running on
+another goroutine when the callback returns is not protected.
 
 ### Attach a note to a commit
 
@@ -24,10 +26,12 @@ update log stores the callback's result as `LoggedUpdate.Note`.
 `Doc.Speculate` temporarily applies the given prior V1 updates in order under
 the write lock. It then runs a local transaction using the given client ID
 and encodes only that transaction's V1 update. It uses a journal, not a copy
-of the document, to restore the original state and pending queue. An error
-returns no update. A panic continues after restoration. Speculation never
-changes the document's client ID, calls an observer, logs an update, makes a
-commit note, or runs garbage collection.
+of the document. If a bounded apply accepts a prior update but rolls back its
+drain of parked data, the local transaction sees the accepted update without
+the drain's changes. The journal restores the original state and pending
+queue. An error returns no update. A panic continues after restoration.
+Speculation never changes the document's client ID, calls an observer, logs
+an update, makes a commit note, or runs garbage collection.
 
 Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
 `TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,

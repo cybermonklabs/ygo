@@ -11,6 +11,8 @@ import (
 // Speculate applies prior V1 updates in order, then calls fn as a local
 // transaction authored by client. It returns only fn's incremental V1 update,
 // or nil if fn changed nothing. The document's client ID does not change.
+// If a bounded apply accepts a prior update but rolls back its drain of
+// parked data, fn sees the accepted update without the drain's changes.
 //
 // Speculate holds the write lock for the entire operation. Use txn to edit the
 // document, as in Transact. Speculate always restores the original state,
@@ -38,6 +40,7 @@ func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) e
 			last = j.speculation.prev
 		}
 	}()
+	var subdocs map[*Doc]struct{}
 	begin := func(local bool) *Transaction {
 		d.store.parked = nil
 		txn := &Transaction{
@@ -49,7 +52,7 @@ func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) e
 			ctx:         context.Background(),
 		}
 		j := newApplyJournal(txn, txn.beforeState)
-		j.speculation = &speculativeJournal{prev: last}
+		j.speculation = &speculativeJournal{prev: last, subdocs: &subdocs}
 		txn.beginBoundedApply().journal = j
 		last = txn
 		return txn
@@ -61,7 +64,7 @@ func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) e
 		if p := checkPanicOf(txn); p != nil {
 			panic(p)
 		}
-		if err != nil {
+		if err != nil && err != txn.boundedApply.drainRefused {
 			return nil, err
 		}
 		finishTransactionLocked(txn)
@@ -99,7 +102,7 @@ type speculativeJournal struct {
 	splits   []splitUndo
 	roots    map[string]*rawType
 	attached map[*abstractType]func()
-	subdocs  map[*Doc]struct{}
+	subdocs  *map[*Doc]struct{} // shared by all journals in one Speculate call
 }
 
 func (txn *Transaction) isSpeculative() bool {
@@ -107,8 +110,8 @@ func (txn *Transaction) isSpeculative() bool {
 	return j != nil && j.speculation != nil
 }
 
-// On speculation the drain and its update always roll back together. Keep the
-// first value of each key or format flag changed across the two phases.
+// Keep the first value of each key or format flag across the update and a
+// drain that was not rolled back separately.
 func (j *applyJournal) keepDrainChanges(point *applyPoint) {
 	j.start.mapPrev = keepFirst(j.start.mapPrev, point.mapPrev)
 	j.start.fmtPrev = keepFirst(j.start.fmtPrev, point.fmtPrev)
@@ -239,13 +242,13 @@ func (s *speculativeJournal) checkSubdocAttach(d *Doc) {
 	d.linkMu.Lock()
 	linked := d.item != nil || d.detached
 	d.linkMu.Unlock()
-	if _, used := s.subdocs[d]; linked || used {
+	if _, used := (*s.subdocs)[d]; linked || used {
 		panic(ErrSubdocAlreadyIntegrated)
 	}
-	if s.subdocs == nil {
-		s.subdocs = make(map[*Doc]struct{})
+	if *s.subdocs == nil {
+		*s.subdocs = make(map[*Doc]struct{})
 	}
-	s.subdocs[d] = struct{}{}
+	(*s.subdocs)[d] = struct{}{}
 }
 
 func (s *speculativeJournal) restore(d *Doc) {

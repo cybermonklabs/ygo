@@ -387,9 +387,6 @@ func endRemoteApply(txn *Transaction, err error) error {
 	if j == nil {
 		return err
 	}
-	if j.speculation != nil && state.drainRefused != nil {
-		return state.drainRefused
-	}
 	if err == nil {
 		noteApplyReport(txn, j)
 		// The update stands; a drain the apply check refused was taken back
@@ -515,10 +512,9 @@ func drainParked(txn *Transaction, drain func()) {
 	defer func() {
 		r := recover()
 		j.at = &j.start
-		if j.speculation != nil {
-			// Speculation takes back the entire sequence on a failed drain.
-			// On success it still needs the drain's changes to take them back
-			// when the callback is done.
+		if j.speculation != nil && (r == nil || !txn.doc.scanBounded()) {
+			// The final rollback needs the drain's changes when it
+			// succeeds, or when an unbounded apply reports its panic.
 			j.keepDrainChanges(&point)
 			if r != nil {
 				panic(r)
@@ -530,6 +526,7 @@ func drainParked(txn *Transaction, drain func()) {
 			return
 		}
 		j.rollBackTo(txn, &point)
+		j.drain = nil
 		for item, as := range j.parkedAs {
 			*item = as
 		}
@@ -849,7 +846,9 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 
 	j.restoreFormatting(point)
 
-	if j.speculation != nil {
+	// A refused drain leaves transient splits for the normal merge pass,
+	// just as in a live apply. Keep their undo records for the final rollback.
+	if j.speculation != nil && point == &j.start {
 		j.speculation.restoreSplits(s, touched)
 	}
 	for parent := range touched {

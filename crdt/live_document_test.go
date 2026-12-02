@@ -81,6 +81,29 @@ func TestViewRefusesAReadAfterItReturns(t *testing.T) {
 	})
 }
 
+func TestViewRefusesAGoroutineReadAfterItReturns(t *testing.T) {
+	doc := New()
+	text := doc.GetText("text")
+	views := make(chan ApplyView)
+	returned := make(chan struct{})
+	panicked := make(chan any)
+	go func() {
+		view := <-views
+		// Probe liveness without reading document data. This check is not
+		// ordered against expiry and may panic if the callback has returned.
+		func() {
+			defer func() { _ = recover() }()
+			view.Drained()
+		}()
+		<-returned
+		defer func() { panicked <- recover() }()
+		view.TextString(text)
+	}()
+	doc.View(func(view *ApplyView) { views <- *view })
+	close(returned)
+	require.Contains(t, fmt.Sprint(<-panicked), "read after")
+}
+
 func TestViewCopiesWhileAWriterWaits(t *testing.T) {
 	doc := newSpeculativeFixture()
 	text, m, xml := doc.GetText("text"), doc.GetMap("map"), doc.GetXmlFragment("xml")
