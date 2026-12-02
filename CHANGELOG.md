@@ -14,13 +14,14 @@ No wire format changes, and existing APIs behave as before.
 
 - **XML child search markers** — indexed insertion and deletion in
   `YXmlFragment` and `YXmlElement` reuse nearby positions instead of starting
-  at the first item. Attributes do not count toward child positions.
+  at the first item. Attributes do not count toward child positions. Local and
+  remote attribute writes preserve cached child positions.
 - **`EachChild` on `YXmlFragment` and `YXmlElement`** — visits live children in
   `Children()` order without allocating a slice. Return false to stop early.
 
 Tests: `TestXmlChildMarkersMatchTheColdWalk`,
-`TestXmlChildIterationAllocatesNoSlice`, and
-`TestScatteredXmlReplacementsAreLinear`.
+`TestXmlChildIterationAllocatesNoSlice`, `TestScatteredXmlReplacementsAreLinear`,
+and `TestXmlAttributeUpdatesKeepChildMarkers`.
 
 ## [1.55.1-sami.11] — 2026-11-24
 

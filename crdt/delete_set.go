@@ -319,7 +319,8 @@ func (ds *DeleteSet) applyToPartial(txn *Transaction) DeleteSet {
 				// cold walk). Without this, still-live markers after the tombstone
 				// would keep an index that is now too high and mis-resolve the next
 				// local positioned insert (#160).
-				if item.Parent != nil && item.Content.IsCountable() {
+				// Keyed XML items do not change child positions.
+				if item.Parent != nil && item.Content.IsCountable() && !item.isXMLAttribute() {
 					item.Parent.clearMarkers()
 				}
 				applied = end - r.Clock

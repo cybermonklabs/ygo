@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -73,10 +74,7 @@ func TestXmlChildMarkersMatchTheColdWalk(t *testing.T) {
 				}
 			}
 
-			got, want := EncodeStateAsUpdateV1(warmDoc, nil), EncodeStateAsUpdateV1(coldDoc, nil)
-			if !bytes.Equal(got, want) {
-				t.Fatalf("V1 update differs with markers enabled: got %d bytes, want %d identical bytes", len(got), len(want))
-			}
+			assertSameXMLChildEncoding(t, warmDoc, coldDoc)
 		})
 	}
 }
@@ -92,6 +90,14 @@ func assertSameXMLChildItems(t *testing.T, step int, got, want []XMLNode) {
 		if gotID != wantID || reflect.TypeOf(child) != reflect.TypeOf(want[i]) {
 			t.Fatalf("step %d, child %d: got %T %v, want %T %v", step, i, child, gotID, want[i], wantID)
 		}
+	}
+}
+
+func assertSameXMLChildEncoding(t *testing.T, warm, cold *Doc) {
+	t.Helper()
+	got, want := EncodeStateAsUpdateV1(warm, nil), EncodeStateAsUpdateV1(cold, nil)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("V1 update differs with markers enabled: got %d bytes, want %d identical bytes", len(got), len(want))
 	}
 }
 
@@ -167,7 +173,6 @@ func assertXMLChildIteration(t *testing.T, each func(func(int, XMLNode) bool), c
 // excludes initial construction, marker slots, and integration or encoding.
 func TestScatteredXmlReplacementsAreLinear(t *testing.T) {
 	// Not parallel: the measurement sets a package-wide search hook.
-	const small, large = 64, 512
 	measure := func(runs int, cold bool) int {
 		doc := New(WithClientID(1))
 		root := doc.GetXmlFragment("root")
@@ -187,8 +192,92 @@ func TestScatteredXmlReplacementsAreLinear(t *testing.T) {
 		return steps
 	}
 
-	warmSmall, warmLarge := measure(small, false), measure(large, false)
-	coldSmall, coldLarge := measure(small, true), measure(large, true)
+	checkXMLReplacementWork(t, func(runs int) (int, int) {
+		return measure(runs, false), measure(runs, true)
+	})
+}
+
+func TestXmlAttributeUpdatesKeepChildMarkers(t *testing.T) {
+	// Not parallel: the measurement sets a package-wide search hook.
+	for _, name := range []string{"local", "remote"} {
+		t.Run(name, func(t *testing.T) {
+			checkXMLReplacementWork(t, func(runs int) (int, int) {
+				return measureXMLAttributeReplacements(t, runs, name == "remote")
+			})
+		})
+	}
+}
+
+func measureXMLAttributeReplacements(t *testing.T, runs int, remote bool) (warm, cold int) {
+	t.Helper()
+	build := func(disableMarkers bool) (*Doc, *YXmlElement) {
+		doc := New(WithClientID(1))
+		root := doc.GetXmlFragment("root")
+		el := NewYXmlElement("p")
+		el.disableMarkers = disableMarkers
+		doc.Transact(func(txn *Transaction) {
+			root.InsertElement(txn, 0, el)
+			el.Insert(txn, 0, xmlChildTestNodes(2*runs, 0)...)
+			el.SetAttribute(txn, "rev", "initial")
+		})
+		return doc, el
+	}
+	warmDoc, warmEl := build(false)
+	coldDoc, coldEl := build(true)
+
+	var author *Doc
+	var authorEl *YXmlElement
+	var update []byte
+	if remote {
+		author = New(WithClientID(2))
+		root := author.GetXmlFragment("root")
+		if err := author.ApplyUpdate(warmDoc.EncodeStateAsUpdate()); err != nil {
+			t.Fatal(err)
+		}
+		authorEl = root.Children()[0].(*YXmlElement)
+		author.OnUpdate(func(u []byte, _ any) { update = u })
+	}
+
+	steps := 0
+	xmlChildSearchStep = func() { steps++ }
+	defer func() { xmlChildSearchStep = nil }()
+	replace := func(doc *Doc, el *YXmlElement, index int, rev string) int {
+		before := steps
+		doc.Transact(func(txn *Transaction) {
+			el.Delete(txn, index, 1)
+			el.InsertElement(txn, index, NewYXmlElement("span"))
+			if !remote {
+				el.SetAttribute(txn, "rev", rev)
+			}
+		})
+		if remote {
+			if err := doc.ApplyUpdate(update); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, ok := el.GetAttribute("rev"); !ok || got != rev {
+			t.Fatalf("index %d: rev = %q (present: %t), want %q", index, got, ok, rev)
+		}
+		return steps - before
+	}
+	for run := range runs {
+		rev := strconv.Itoa(run)
+		if remote {
+			author.Transact(func(txn *Transaction) { authorEl.SetAttribute(txn, "rev", rev) })
+		}
+		warm += replace(warmDoc, warmEl, 2*run, rev)
+		cold += replace(coldDoc, coldEl, 2*run, rev)
+		assertSameXMLChildItems(t, run, warmEl.Children(), coldEl.Children())
+	}
+	assertSameXMLChildEncoding(t, warmDoc, coldDoc)
+	return warm, cold
+}
+
+func checkXMLReplacementWork(t *testing.T, measure func(runs int) (warm, cold int)) {
+	t.Helper()
+	const small, large = 64, 512
+	warmSmall, coldSmall := measure(small)
+	warmLarge, coldLarge := measure(large)
 	warmRatio := (float64(warmLarge) / large) / (float64(warmSmall) / small)
 	coldRatio := (float64(coldLarge) / large) / (float64(coldSmall) / small)
 	t.Logf("markers on: %d items at %d runs, %d items at %d runs (%.2fx work/run)", warmSmall, small, warmLarge, large, warmRatio)

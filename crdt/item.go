@@ -81,6 +81,20 @@ func parentSubEqual(a, b *string) bool {
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
 
+// isXMLAttribute reports whether the parent's child index skips this keyed
+// item. The array and text marker walks can count keyed items.
+func (item *Item) isXMLAttribute() bool {
+	if item.ParentSub == nil {
+		return false
+	}
+	switch item.Parent.owner.(type) {
+	case *YXmlFragment, *YXmlElement:
+		return true
+	default:
+		return false
+	}
+}
+
 // integrate inserts this item into its parent's linked list using the YATA
 // conflict-resolution algorithm. After integrate returns, Left and Right
 // reflect the item's final position. An item whose right origin is a GC struct
@@ -287,7 +301,8 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// or after the insertion point right by the inserted length while preserving
 	// markers before it — so a subsequent nearby lookup still gets a cache hit.
 	// For hintless middle insertions (remote applies, where the rendered index
-	// is not known here) we conservatively clear all markers.
+	// is not known here) we conservatively clear all markers, except for keyed
+	// XML items, which do not occupy child positions.
 	// The hint is one-shot for whichever item integrates next: a non-countable
 	// insert (ContentMove) must not leave it for a later, unrelated insert.
 	hint := item.Parent.insertHint
@@ -301,7 +316,7 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 					item.Parent.dropUncountedMarkersAt(hint)
 				}
 				item.Parent.updateMarkerChanges(hint, length)
-			} else {
+			} else if !item.isXMLAttribute() {
 				item.Parent.clearMarkers()
 			}
 		}
@@ -540,7 +555,7 @@ func (item *Item) delete(txn *Transaction) {
 		}
 		if current.Parent != nil && current.Content.IsCountable() {
 			current.Parent.length -= nativeContentLen(current.Content)
-			if !txn.Local {
+			if !txn.Local && !current.isXMLAttribute() {
 				current.Parent.clearMarkers()
 			}
 		}

@@ -9,7 +9,8 @@ There are no wire format changes, and existing APIs behave as before.
 Indexed insertion and deletion in `YXmlFragment` and `YXmlElement` start from
 a nearby search marker when one is available. This avoids scanning the child
 list from the start for each replacement. Attributes do not count toward
-child positions.
+child positions. Local and remote attribute writes preserve cached child
+positions.
 
 ### Iteration without a child slice
 
@@ -20,6 +21,8 @@ stop early.
 `TestXmlChildMarkersMatchTheColdWalk` compares children and update bytes,
 `TestXmlChildIterationAllocatesNoSlice` checks order and allocations, and
 `TestScatteredXmlReplacementsAreLinear` counts items examined during edits.
+`TestXmlAttributeUpdatesKeepChildMarkers` checks the same work bound with
+local and remote attribute writes interleaved.
 
 ## v1.55.1-sami.11
 
