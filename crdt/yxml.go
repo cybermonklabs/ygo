@@ -19,6 +19,10 @@ type xmlNode interface {
 	baseXMLType() *abstractType
 }
 
+// XMLNode is a node returned by YXmlFragment.Children and visited by
+// YXmlFragment.EachChild. The concrete type identifies the kind of node.
+type XMLNode = xmlNode
+
 type xmlRenderFrameKind uint8
 
 const (
@@ -207,7 +211,7 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 		f.prelimChildren = buf
 		return
 	}
-	left, offset := leftChildAt(t, index)
+	left, offset, index := leftChildAt(t, index)
 	if offset > 0 {
 		splitItem(txn, left, uint64(offset))
 	}
@@ -251,8 +255,10 @@ func (f *YXmlFragment) Insert(txn *Transaction, index int, nodes ...xmlNode) {
 			Content:     NewContentType(at),
 		}
 		at.item = item
+		t.insertHint = index
 		item.integrate(txn, 0)
 		left = item
+		index++
 	}
 }
 
@@ -353,17 +359,37 @@ func (f *YXmlFragment) Children() []xmlNode {
 		return append([]xmlNode(nil), f.prelimChildren...)
 	}
 	var result []xmlNode
-	for item := f.start; item != nil; item = item.Right {
-		if item.Deleted || item.ParentSub != nil {
-			continue
-		}
-		if ct, ok := item.Content.(*ContentType); ok {
-			if node, ok := ct.Type.owner.(xmlNode); ok {
-				result = append(result, node)
+	f.EachChild(func(_ int, node XMLNode) bool {
+		result = append(result, node)
+		return true
+	})
+	return result
+}
+
+// EachChild calls fn for each child in the same order as Children, with
+// zero-based indices. It stops when fn returns false and does not build
+// a child slice. YXmlElement also provides EachChild.
+//
+// Like Children, EachChild does not take the document lock. It can be called
+// inside a transaction. The caller must prevent concurrent document writes,
+// and the callback must not modify the child list.
+func (f *YXmlFragment) EachChild(fn func(index int, child XMLNode) bool) {
+	if f.detached() {
+		for i, node := range f.prelimChildren {
+			if !fn(i, node) {
+				return
 			}
 		}
+		return
 	}
-	return result
+	item := f.start
+	for index := 0; ; index++ {
+		node, next := nextXMLChild(item)
+		if node == nil || !fn(index, node) {
+			return
+		}
+		item = next
+	}
 }
 
 // ToXML returns the XML serialisation of this fragment's children concatenated.
@@ -411,9 +437,8 @@ func (f *YXmlFragment) Observe(fn func(YXmlEvent)) func() {
 // YXmlElement is an XML element: a named tag with optional attributes and
 // ordered child nodes. It embeds YXmlFragment for child management.
 //
-// Attributes are stored as map-keyed items (ParentSub = attribute name) in the
-// same abstractType as children. Children are ContentType items with
-// ParentSub = "".
+// Attributes are stored as map-keyed items (ParentSub points to the attribute
+// name). Children are ContentType items with ParentSub == nil.
 type YXmlElement struct {
 	YXmlFragment
 	NodeName   string
@@ -741,29 +766,79 @@ func readOwner(owner any) any {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-// leftChildAt is like abstractType.leftNeighbourAt but skips attribute items
-// (ParentSub != nil), counting only child nodes (ParentSub == nil).
-func leftChildAt(t *abstractType, index int) (*Item, int) {
-	if index == 0 {
-		return nil, 0
+// xmlChildSearchStep is a test hook called for each item examined by the
+// child index walks. It is nil in normal use.
+var xmlChildSearchStep func()
+
+func xmlChildSearchSpan(item *Item) (int, bool) {
+	if xmlChildSearchStep != nil {
+		xmlChildSearchStep()
 	}
-	counted := 0
-	var lastItem *Item
-	for item := t.start; item != nil; item = item.Right {
-		if !item.Deleted && item.Content.IsCountable() && item.ParentSub == nil {
-			n := nativeContentLen(item.Content)
-			if counted+n >= index {
-				offset := index - counted
-				if offset == n {
-					return item, 0
-				}
-				return item, offset
-			}
-			counted += n
-			lastItem = item
+	if item.Deleted || item.ParentSub != nil || !item.Content.IsCountable() {
+		return 0, false
+	}
+	return nativeContentLen(item.Content), true
+}
+
+// findXMLChildMarker brackets a positive child index, choosing the earlier
+// item at a boundary. Beyond the end, it returns the last countable child.
+// Unlike the array walk, it cannot count attributes or render ContentMove.
+func (t *abstractType) findXMLChildMarker(index int) (item *Item, start, width int) {
+	// The common case is a unit-width child ending at index.
+	marker := t.nearestSearchMarker(index - 1)
+	p, pos := t.start, 0
+	if marker != nil && !marker.item.Deleted {
+		p, pos = marker.item, marker.index
+		for pos >= index && p.Left != nil {
+			p = p.Left
+			n, _ := xmlChildSearchSpan(p)
+			pos -= n
 		}
 	}
-	return lastItem, 0
+
+	for ; p != nil; p = p.Right {
+		n, countable := xmlChildSearchSpan(p)
+		if !countable {
+			continue
+		}
+		item, start, width = p, pos, n
+		if pos+n >= index {
+			break
+		}
+		pos += n
+	}
+	if item != nil && !t.disableMarkers {
+		// Keep the left bracket so a delete at this index does not drop the
+		// newly cached marker. ContentType items cannot merge, and actual
+		// merges of other content already clear the parent's markers.
+		t.rememberSearchMarker(marker, item, start)
+	}
+	return
+}
+
+// leftChildAt returns the left insertion neighbour, the split offset (zero
+// if no split is needed), and the actual insertion index for marker updates.
+func leftChildAt(t *abstractType, index int) (*Item, int, int) {
+	if index == 0 {
+		return nil, 0, 0
+	}
+	if index < 0 {
+		// Preserve the attached fragment's existing negative-index behavior.
+		for item := t.start; item != nil; item = item.Right {
+			if width, countable := xmlChildSearchSpan(item); countable {
+				return item, 0, width
+			}
+		}
+		return nil, 0, 0
+	}
+	item, start, width := t.findXMLChildMarker(index)
+	if item == nil {
+		return nil, 0, 0
+	}
+	if end := start + width; index >= end {
+		return item, 0, end
+	}
+	return item, index - start, index
 }
 
 // deleteChildRange deletes length child nodes (ParentSub == nil) starting at
@@ -772,14 +847,22 @@ func deleteChildRange(t *abstractType, txn *Transaction, index, length int) {
 	if length <= 0 {
 		return
 	}
+	originalLength := length
 	counted := 0
 	item := t.start
+	if index > 0 {
+		var width int
+		item, counted, width = t.findXMLChildMarker(index)
+		if counted+width < index {
+			return
+		}
+	}
 	for item != nil && length > 0 {
-		if item.Deleted || !item.Content.IsCountable() || item.ParentSub != nil {
+		n, countable := xmlChildSearchSpan(item)
+		if !countable {
 			item = item.Right
 			continue
 		}
-		n := nativeContentLen(item.Content)
 		if counted+n <= index {
 			counted += n
 			item = item.Right
@@ -800,6 +883,9 @@ func deleteChildRange(t *abstractType, txn *Transaction, index, length int) {
 			item.delete(txn)
 			length = 0
 		}
+	}
+	if deleted := originalLength - length; deleted > 0 {
+		t.updateMarkerChanges(max(0, index), -deleted)
 	}
 }
 
