@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.42] — 2026-12-02
+
+Adds three opt-in document APIs. No wire format changes, and a document that
+does not use the new APIs behaves as before.
+
+### Added
+
+- **`crdt.Doc.View`** — reads one version of the live document under a read
+  lock. The view can clone the document, encode its full V1 state, and read
+  its state vector without taking a second lock. Reads panic after the
+  callback returns.
+- **`crdt.WithCommitNote`, `Doc.SetCommitNote`, and `LoggedUpdate.Note`** —
+  run a callback once under the write lock for each changed commit. This
+  includes updates that only park data, updates that drain parked data, and
+  format cleanup. Refused updates and no-op transactions produce no note.
+  Each open update log receives the same note for that commit.
+- **`crdt.Doc.Speculate`** — applies prior V1 updates in order, then returns
+  only the local transaction's V1 delta for the requested client ID. It
+  restores the document on success, error, or panic, including its clocks,
+  deletions, and pending queue. It runs no observers, update logs, commit
+  notes, or garbage collection.
+
+Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
+`TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,
+`TestSpeculateLeavesTheDocumentByteIdentical`, and
+`TestSpeculateWritesWhatACloneWrites`.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),

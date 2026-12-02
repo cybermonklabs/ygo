@@ -1,3 +1,39 @@
+## v1.55.1-sami.42
+
+This release adds three opt-in document APIs. There are no wire format
+changes, and a document that does not use them behaves as before.
+
+### Read one version of the live document
+
+`Doc.View` holds the read lock for the callback. Use its `ApplyView` to read
+text, maps, arrays, and XML without taking another lock. The view can also
+clone the document, encode its full V1 state, or return its state vector
+while a writer waits. The view panics on any read after the callback returns.
+
+### Attach a note to a commit
+
+`crdt.WithCommitNote` and `Doc.SetCommitNote` install a callback that reads the
+committed state under the write lock, before any observer runs. It runs once
+per changed transaction. A remote apply can park data, drain parked data, or
+do both within one transaction. Format cleanup, if it changes the document,
+is a separate commit. A refusal or a no-op produces no note. Every open
+update log stores the callback's result as `LoggedUpdate.Note`.
+
+### Encode a transaction without committing it
+
+`Doc.Speculate` temporarily applies the given prior V1 updates in order under
+the write lock. It then runs a local transaction using the given client ID
+and encodes only that transaction's V1 update. It uses a journal, not a copy
+of the document, to restore the original state and pending queue. An error
+returns no update. A panic continues after restoration. Speculation never
+changes the document's client ID, calls an observer, logs an update, makes a
+commit note, or runs garbage collection.
+
+Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
+`TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,
+`TestSpeculateLeavesTheDocumentByteIdentical`, and
+`TestSpeculateWritesWhatACloneWrites`.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete
