@@ -149,9 +149,20 @@ func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
 // follow it, once its observers have fired, to clean up the format markers it
 // left redundant, as in Yjs, with its own update and observer callbacks.
 func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
+	return ApplyUpdateV1With(doc, update, origin)
+}
+
+// ApplyUpdateV1With is ApplyUpdateV1 with options for this apply
+// (WithoutFormatCleanup, WithoutPendingRetry). With none it is ApplyUpdateV1.
+func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ...ApplyOption) error {
+	var o applyOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
+		txn.apply = o
 		applyErr = applyV1Txn(txn, update)
 	}, origin)
 	return applyErr
@@ -280,6 +291,15 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 	if s.pending == nil && len(s.pendingDs.clients) == 0 {
 		return state
 	}
+	return mergeParts(state, parkedParts(doc, sv, encode), merge)
+}
+
+// parkedParts encodes, for a receiver whose state vector is sv, each struct
+// still parked as an update of its own, and each client's parked delete
+// ranges as another, so that a merge leaves out a part that does not merge
+// alone (withParked, mergeParts).
+func parkedParts(doc *Doc, sv StateVector, encode func(map[ClientID][]*Item, DeleteSet, StateVector) []byte) [][]byte {
+	s := doc.store
 	var parts [][]byte
 	if s.pending != nil {
 		// One update per item, so one that does not merge is left out alone.
@@ -294,7 +314,7 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 		ds.clients[client] = ranges
 		parts = append(parts, encode(nil, ds, sv))
 	}
-	return mergeParts(state, parts, merge)
+	return parts
 }
 
 // mergeParts merges parts into state, leaving out each part that does not
@@ -771,8 +791,9 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 			return
 		}
 		// A bounded document rolls a failed apply back whole, so it drains
-		// only an apply that succeeded.
-		if retErr == nil || txn.applyJournal() == nil {
+		// only an apply that succeeded. An apply made WithoutPendingRetry
+		// drains nothing.
+		if !txn.apply.noPendingRetry && (retErr == nil || txn.applyJournal() == nil) {
 			retErr = drainAfterApply(txn, retErr)
 		}
 		retErr = endRemoteApply(txn, retErr)

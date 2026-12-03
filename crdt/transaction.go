@@ -90,6 +90,9 @@ type Transaction struct {
 	// refused marks a remote apply that failed before integrating, so the
 	// commit fires nothing.
 	refused bool
+	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
+	// or a Doc.Speculate prior's.
+	apply applyOptions
 }
 
 // transactionParked is what one transaction parked, which a failed apply's

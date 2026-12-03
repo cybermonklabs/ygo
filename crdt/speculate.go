@@ -22,9 +22,19 @@ import (
 // collection between priors. They can refuse a prior that ApplyUpdate would
 // accept after collecting. Speculate returns the bound's error and restores
 // the original state.
-func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) error) ([]byte, error) {
+//
+// Each ApplyOption among opts applies to every prior, as ApplyUpdateV1With
+// applies it: WithoutFormatCleanup runs no format cleanup after a prior, and
+// WithoutPendingRetry keeps what the document held parked before a prior
+// parked through it. WithEncodeStructCount reports how many structs the
+// document's full encode would write once fn's transaction has finished.
+func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) error, opts ...SpeculateOption) ([]byte, error) {
 	if client > maxClient {
 		panic(fmt.Sprintf("crdt: Speculate(%d): a client ID must be at most 2^55-1", client))
+	}
+	var o speculateOptions
+	for _, opt := range opts {
+		opt.speculate(&o)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -63,6 +73,7 @@ func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) e
 
 	for _, update := range prior {
 		txn := begin(false)
+		txn.apply = o.apply
 		err := applyV1Txn(txn, update)
 		if p := checkPanicOf(txn); p != nil {
 			panic(p)
@@ -86,6 +97,9 @@ func (d *Doc) Speculate(client ClientID, prior [][]byte, fn func(*Transaction) e
 		return nil, err
 	}
 	finishTransactionLocked(txn)
+	if o.reportStructs != nil {
+		o.reportStructs(encodeStructCountLocked(d))
+	}
 	if !txn.changesDoc() {
 		return nil, nil
 	}
