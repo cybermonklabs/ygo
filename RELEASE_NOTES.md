@@ -1,3 +1,56 @@
+## v1.55.1-sami.43
+
+This release adds reads that run inside a transaction, a struct count for
+`Doc.Speculate`, and two options for one apply of an update. There are no
+wire format changes, and a document that does not use them behaves as before.
+
+### Read the document inside a transaction
+
+`YMap.Get`, `YMap.Entries`, `Doc.StateVector` and `Doc.PendingStats` take the
+document's lock, so inside a `Transact` or `Doc.Speculate` callback they
+deadlock. The transaction now gives the same answers without a lock:
+`Transaction.MapGet`, `Transaction.MapEntries`, `Transaction.StateVector`,
+and `Transaction.PendingDeleteRanges`, the number of parked delete ranges.
+`Transaction.EncodePendingAsUpdateV1` encodes the parked structs and delete
+ranges as one update, as the full encode merges them, and returns nil when
+nothing is parked. `Transaction.EachXMLAttribute` calls a function with each
+attribute `GetAttributeValues` returns, the preliminary attributes of a
+detached element included, and builds no map. Each read panics once the
+transaction has committed.
+
+`YText.EachContentKind` calls a function with the content kind of each live
+item of a text, the value's kind for an embed, in document order. It takes no
+lock and allocates nothing, so it runs inside a transaction and inside a
+`Doc.View` callback.
+
+### Count the structs of a full encode
+
+`WithEncodeStructCount` makes `Doc.Speculate` report, after its function's
+transaction has finished and before the document is restored, how many
+structs `EncodeStateAsUpdateV1` would write: the store's structs, the parked
+ones, and a skip struct before each parked struct past a gap. An apply of
+that update compares the same count with its cap of 1<<20 structs. The count
+is made without encoding.
+
+### Apply an update without its cleanup or its retry
+
+`ApplyUpdateV1With` takes options for one apply, and `Doc.Speculate` applies
+the same options to each of its prior updates. `WithoutFormatCleanup` runs no
+format cleanup after the apply. `WithoutPendingRetry` does not retry what the
+document held parked before the apply, neither its pending structs nor its
+pending delete ranges, so they stay parked until a later apply retries them.
+With neither option, an apply and `Doc.Speculate` behave as before.
+
+Tests: `TestSpeculateReadsTheMapInsideItsFunction`,
+`TestSpeculateReadsTheStateVectorInsideItsFunction`,
+`TestElementAttributeWalkAnswersAsGetAttributeValues`,
+`TestSpeculateReportsTheStructCountItsEncodeWouldWrite`,
+`TestTextItemWalkReportsEachContentKind`,
+`TestSpeculateReadsThePendingWorkInsideItsFunction`,
+`TestSpeculateAppliesPriorsWithoutFormatCleanup`,
+`TestSpeculateLeavesAnExistingQueueParkedUnderTheOption`, and
+`TestApplyUpdateLeavesTheExistingQueueParkedUnderTheOption`.
+
 ## v1.55.1-sami.42
 
 This release adds three opt-in document APIs. There are no wire format

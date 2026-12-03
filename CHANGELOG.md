@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.43] — 2026-12-03
+
+Adds reads inside a transaction, a struct count for `Doc.Speculate`, and two
+options for one apply. No wire format changes, and a document that does not
+use the new APIs behaves as before.
+
+### Added
+
+- **`crdt.Transaction.MapGet`, `MapEntries`, `StateVector`,
+  `PendingDeleteRanges` and `EncodePendingAsUpdateV1`** — read a map, the
+  state vector and the parked work inside a `Transact` or `Doc.Speculate`
+  callback, where the locking reads deadlock. They panic once the
+  transaction has committed.
+- **`crdt.Transaction.EachXMLAttribute`** — calls a function with each
+  attribute `GetAttributeValues` returns, with no map.
+- **`crdt.YText.EachContentKind`** — calls a function with the content kind of
+  each live item of a text, with no lock and no allocation.
+- **`crdt.WithEncodeStructCount`** — a `Doc.Speculate` option that reports how
+  many structs the full V1 encode would write once the function's transaction
+  has finished, parked structs and skips included, without encoding.
+- **`crdt.ApplyUpdateV1With`, `WithoutFormatCleanup` and
+  `WithoutPendingRetry`** — options for one apply, which `Doc.Speculate` also
+  applies to its priors: no format cleanup after the apply, and no retry of
+  the structs and delete ranges parked before it.
+
+Tests: `TestSpeculateReadsTheMapInsideItsFunction`,
+`TestSpeculateReadsTheStateVectorInsideItsFunction`,
+`TestElementAttributeWalkAnswersAsGetAttributeValues`,
+`TestSpeculateReportsTheStructCountItsEncodeWouldWrite`,
+`TestTextItemWalkReportsEachContentKind`,
+`TestSpeculateReadsThePendingWorkInsideItsFunction`,
+`TestSpeculateAppliesPriorsWithoutFormatCleanup`,
+`TestSpeculateLeavesAnExistingQueueParkedUnderTheOption`, and
+`TestApplyUpdateLeavesTheExistingQueueParkedUnderTheOption`.
+
 ## [1.55.1-sami.42] — 2026-12-02
 
 Adds three opt-in document APIs. No wire format changes, and a document that
