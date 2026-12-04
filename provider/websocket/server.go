@@ -1088,6 +1088,27 @@ type Server struct {
 	// must be idempotent against repeated transitions.
 	OnFirstPeer func(ctx context.Context, room string)
 
+	// OnPeerJoin, if non-nil, fires once for each peer after the server adds
+	// it to the room and releases the room and room-map locks. It does not
+	// fire for a request that never registers a peer. ctx is the WebSocket
+	// request context (r.Context()).
+	//
+	// The hook runs on the connection's goroutine, after OnFirstPeer if that
+	// connection triggered it. Blocking here delays this connection's sync
+	// handshake and read loop. Hooks on different connections can run concurrently.
+	OnPeerJoin func(ctx context.Context, room string)
+
+	// OnPeerLeave, if non-nil, fires once for each registered peer, including
+	// when server shutdown or room eviction disconnects it. It does not fire
+	// for a request that never registers a peer. ctx is the same WebSocket
+	// request context (r.Context()) used for OnPeerJoin and may be cancelled.
+	//
+	// The hook runs on the connection's goroutine after OnPeerJoin, immediately
+	// after the server removes the peer and releases the room and room-map
+	// locks. Blocking here delays the rest of this connection's teardown,
+	// including any last-peer persistence flush and OnLastPeer.
+	OnPeerLeave func(ctx context.Context, room string)
+
 	// OnLastPeer, if non-nil, fires when a room transitions from 1 to 0
 	// peers — i.e. the last peer just disconnected. Useful for cool-down
 	// tasks (releasing caches, closing downstream connections, scheduling
@@ -1583,14 +1604,15 @@ func NewServer() *Server {
 //
 // It waits for every ServeHTTP call in progress to return, so no hook that
 // ServeHTTP calls (Authorize or AuthFunc, OnLoadDocument, OnFirstPeer,
-// OnTokenAuth, OnPeerUpdate, OnStateless, OnLastPeer, OnUnloadDocument) is
-// still running when it returns nil. A ServeHTTP call that begins after that
-// wait is not covered, so stop accepting connections first. A hook that never
-// returns holds Shutdown until ctx expires, and Shutdown then returns
-// ctx.Err(). So does a relay RoomActivated or RoomDeactivated call that a
-// connection started before Shutdown began and that waits on the relay
-// context, which Shutdown cancels only after this wait. A hook that calls
-// Shutdown waits for its own connection, so it must pass a ctx that expires.
+// OnPeerJoin, OnTokenAuth, OnPeerUpdate, OnStateless, OnPeerLeave, OnLastPeer,
+// OnUnloadDocument) is still running when it returns nil. A ServeHTTP call
+// that begins after that wait is not covered, so stop accepting connections
+// first. A hook that never returns holds Shutdown until ctx expires, and
+// Shutdown then returns ctx.Err(). So does a relay RoomActivated or
+// RoomDeactivated call that a connection started before Shutdown began and
+// that waits on the relay context, which Shutdown cancels only after this
+// wait. A hook that calls Shutdown waits for its own connection, so it must
+// pass a ctx that expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 
@@ -2299,6 +2321,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleDisconnect()
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
+
+	if hook := s.OnPeerJoin; hook != nil {
+		s.safeHook("OnPeerJoin", func() { hook(p.ctx, name) })
+	}
 
 	// Close the WebSocket when the embedder cancels the request context, or on
 	// Shutdown (shutdownCh). This unblocks the read loop below. net/http does

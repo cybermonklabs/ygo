@@ -595,6 +595,10 @@ func (p *peer) handleDisconnect() {
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
 
+		if hook := p.server.OnPeerLeave; hook != nil {
+			p.server.safeHook("OnPeerLeave", func() { hook(p.ctx, p.roomName) })
+		}
+
 		// Release semaphore slots now that the peer has left. These run
 		// regardless of the eviction decision below.
 		if rm.peerSem != nil {
