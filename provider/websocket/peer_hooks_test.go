@@ -34,6 +34,13 @@ func peerHookRequestID(ctx context.Context) string {
 	return id
 }
 
+// The leave hook receives the request context and the join hook one derived
+// from it, so match the request ID both carry. Each test request has its own.
+func peerHookServes(p *peer, ctx context.Context) bool {
+	id := peerHookRequestID(ctx)
+	return id != "" && peerHookRequestID(p.ctx) == id
+}
+
 // Take the same locks as the peer add/remove path. TryLock reports a lock
 // held by the caller without hanging its connection or the test cleanup.
 func peerHookMembership(t *testing.T, srv *Server, ctx context.Context, name string) (count int, present bool) {
@@ -54,7 +61,7 @@ func peerHookMembership(t *testing.T, srv *Server, ctx context.Context, name str
 	}
 	defer rm.mu.Unlock()
 	for p := range rm.peers {
-		if p.ctx == ctx {
+		if peerHookServes(p, ctx) {
 			return len(rm.peers), true
 		}
 	}
@@ -62,7 +69,7 @@ func peerHookMembership(t *testing.T, srv *Server, ctx context.Context, name str
 }
 
 // peerHookPeer returns the peer registered in the named room for the request
-// context ctx, or nil.
+// that ctx belongs to, or nil.
 func peerHookPeer(srv *Server, ctx context.Context, name string) *peer {
 	srv.rmu.RLock()
 	rm := srv.rooms[name]
@@ -73,7 +80,7 @@ func peerHookPeer(srv *Server, ctx context.Context, name string) *peer {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	for p := range rm.peers {
-		if p.ctx == ctx {
+		if peerHookServes(p, ctx) {
 			return p
 		}
 	}
@@ -193,6 +200,57 @@ func TestOnPeerJoinMayCloseItsRoom(t *testing.T) {
 	// Shutdown also waits for the connection's handler to return.
 	shutdownPeerHookServer(t, srv)
 	require.EqualValues(t, 1, joins.Load())
+	require.EqualValues(t, 1, leaves.Load())
+}
+
+func TestOnPeerJoinContextEndsWithTheConnection(t *testing.T) {
+	srv := NewServer()
+	// The join hook reports through channels and atomics, not t: a join hook
+	// that never returns must not use t after the test fails.
+	joining := make(chan context.Context, 1)
+	joinEnded := make(chan string, 1)
+	var joinReturned atomic.Bool
+	srv.OnPeerJoin = func(ctx context.Context, _ string) {
+		defer joinReturned.Store(true)
+		joining <- ctx
+		<-ctx.Done()
+		joinEnded <- peerHookRequestID(ctx)
+	}
+	left := make(chan string, 1)
+	var leaves atomic.Int32
+	srv.OnPeerLeave = func(ctx context.Context, name string) {
+		leaves.Add(1)
+		assert.Equal(t, "room", name)
+		assert.True(t, joinReturned.Load(), "OnPeerLeave ran before OnPeerJoin returned")
+		assert.NoError(t, ctx.Err(), "the end of the connection cancelled the leave hook's context")
+		select {
+		case left <- peerHookRequestID(ctx):
+		default:
+			t.Error("unexpected extra OnPeerLeave call")
+		}
+	}
+	ts := httptest.NewServer(withPeerHookRequestContext(srv))
+	t.Cleanup(ts.Close)
+
+	conn := dialRoomInternal(t, ts, "room?peer=waiter")
+	ctx := waitPeerHookValue(t, joining, "OnPeerJoin")
+	drainHandshakeFrames(t, conn)
+	require.NotNil(t, peerHookPeer(srv, ctx, "room"), "joining peer is not registered")
+	select {
+	case <-joinEnded:
+		t.Fatal("the join hook's context ended while the connection was open")
+	default:
+	}
+
+	require.NoError(t, conn.Close())
+	require.Equal(t, "waiter", waitPeerHookValue(t, joinEnded, "the join hook's context to end with the connection"),
+		"the join hook's context lost the request's values")
+	require.Equal(t, "waiter", waitPeerHookValue(t, left, "OnPeerLeave after OnPeerJoin returned"))
+	require.Nil(t, peerHookPeer(srv, ctx, "room"), "the peer is still in the room")
+	// Shutdown also waits for the connection's handler to return, and the
+	// teardown evicts the room only after OnPeerLeave.
+	shutdownPeerHookServer(t, srv)
+	require.Nil(t, srv.GetDoc("room"), "the room should be evicted once the peer leaves")
 	require.EqualValues(t, 1, leaves.Load())
 }
 

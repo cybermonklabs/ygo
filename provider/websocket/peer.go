@@ -55,6 +55,9 @@ type peer struct {
 	// joinDone is closed when the Server.OnPeerJoin call for this peer
 	// returns; nil when no join hook runs.
 	joinDone chan struct{}
+	// cancelJoin cancels the context the Server.OnPeerJoin call for this peer
+	// receives; nil when no join hook runs.
+	cancelJoin context.CancelFunc
 
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
@@ -587,8 +590,10 @@ func (p *peer) handleDisconnect() {
 		// The join hook runs on its own goroutine and may still be running,
 		// for instance inside a CloseRoom that waits for this read loop. The
 		// peer stays in the room until the hook returns, so OnPeerLeave below
-		// never precedes it.
+		// never precedes it. The connection has ended, so cancel the hook's
+		// context first: a hook that waits on it returns now.
 		if p.joinDone != nil {
+			p.cancelJoin()
 			<-p.joinDone
 		}
 
