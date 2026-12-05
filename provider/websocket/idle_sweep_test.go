@@ -156,7 +156,6 @@ func TestUnit_ManualIdleSweep_OnlyTheSweepEvictsOverTheCap(t *testing.T) {
 	require.False(t, secondIdle.IsZero(), "second room must carry an idle stamp")
 	require.True(t, firstIdle.Before(secondIdle), "first room must go idle before second room")
 
-	// Two idle rooms over a cap of one, and nothing evicted: no sweeper started.
 	require.Empty(t, unloadedNames(), "no room may be evicted before SweepIdleRooms runs")
 	require.False(t, s.sweeperStarted.Load(), "the background sweeper must not start while ManualIdleSweep is set")
 

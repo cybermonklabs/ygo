@@ -3,7 +3,8 @@
 This fork release retains the complete
 [v1.55.1-sami.11 release](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11)
 and adds one method and one field to `provider/websocket`. There are no wire
-format changes, and a server that sets neither behaves exactly as before.
+format changes, and a server that neither calls the method nor sets the field
+behaves exactly as before.
 
 ### Run an idle-room sweep at a chosen instant
 

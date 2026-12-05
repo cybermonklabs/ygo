@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Fork release on [1.55.1-sami.11](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11),
 adding one `provider/websocket` method and one field. No wire format changes,
-and a server that sets neither behaves exactly as before.
+and a server that neither calls the method nor sets the field behaves exactly
+as before.
 
 ### Added
 
