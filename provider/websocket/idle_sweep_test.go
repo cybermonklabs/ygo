@@ -50,13 +50,18 @@ func newUnloadSignal(s *Server) (waitUnloaded func(t *testing.T, name string, d 
 // SweepIdleRooms runs one pass at the instant it is given. With an hour's
 // timeout, an empty room is kept by a pass at the zero instant, before its idle
 // time ends, and evicted by a pass at 9999-01-01, after it ends; a room a peer
-// holds is kept by both. No instant comes from a clock.
+// holds is kept by both. No instant comes from a clock. The background sweeper
+// never starts during the test, so no ticker sweep runs.
 func TestIdleSweep_SweepIdleRoomsSweepsAtTheInstantItIsGiven(t *testing.T) {
 	s := NewServerWithPersistence(&idleRecordAdapter{})
-	// The background ticker runs every 30 s, but no room can be idle for an
-	// hour by the wall clock during this test, so no tick can evict a room.
 	s.RoomIdleTimeout = time.Hour
 	s.MaxResidentRooms = 0
+	// The test alone chooses when a sweep runs. With the background sweeper
+	// started, a tick would sweep at the wall clock's time whenever the test ran
+	// long enough, and no interval rules that out, because a test run can have
+	// no deadline. Consuming sweeperOnce first keeps the sweeper from starting,
+	// so no ticker exists during the test and Shutdown joins none.
+	s.sweeperOnce.Do(func() {})
 
 	var mu sync.Mutex
 	var unloaded []string
@@ -79,6 +84,7 @@ func TestIdleSweep_SweepIdleRoomsSweepsAtTheInstantItIsGiven(t *testing.T) {
 
 	held := dialWS(t, ts, "held")
 	drainWS(t, held, crdt.New(crdt.WithClientID(2)))
+	require.False(t, s.sweeperStarted.Load(), "the background sweeper must not start during this test")
 
 	before := time.Time{}
 	after := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
