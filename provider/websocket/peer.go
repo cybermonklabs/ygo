@@ -52,6 +52,9 @@ type peer struct {
 	// ctx is the request context ServeHTTP served this connection on, which
 	// Server.OnTokenAuthContext receives.
 	ctx context.Context
+	// joinDone is closed when the Server.OnPeerJoin call for this peer
+	// returns; nil when no join hook runs.
+	joinDone chan struct{}
 
 	// disconnectOnce runs handleDisconnect's teardown once when callers race,
 	// such as closeConn() waking the read loop during a ctx-cancel teardown.
@@ -580,6 +583,14 @@ func (p *peer) handleDisconnect() {
 		// the connection in the teardown path. The writer will see the closed
 		// channel and exit cleanly.
 		<-p.writerDone
+
+		// The join hook runs on its own goroutine and may still be running,
+		// for instance inside a CloseRoom that waits for this read loop. The
+		// peer stays in the room until the hook returns, so OnPeerLeave below
+		// never precedes it.
+		if p.joinDone != nil {
+			<-p.joinDone
+		}
 
 		rm := p.room
 

@@ -61,6 +61,25 @@ func peerHookMembership(t *testing.T, srv *Server, ctx context.Context, name str
 	return len(rm.peers), false
 }
 
+// peerHookPeer returns the peer registered in the named room for the request
+// context ctx, or nil.
+func peerHookPeer(srv *Server, ctx context.Context, name string) *peer {
+	srv.rmu.RLock()
+	rm := srv.rooms[name]
+	srv.rmu.RUnlock()
+	if rm == nil {
+		return nil
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	for p := range rm.peers {
+		if p.ctx == ctx {
+			return p
+		}
+	}
+	return nil
+}
+
 func waitPeerHookValue[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 	select {
@@ -80,18 +99,25 @@ func shutdownPeerHookServer(t *testing.T, srv *Server) {
 	require.NoError(t, srv.Shutdown(ctx))
 }
 
+// requirePeerHookSocketClosed reads past any frame the server queued before
+// it closed the socket.
 func requirePeerHookSocketClosed(t *testing.T, conn *gws.Conn) {
 	t.Helper()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-	_, _, err := conn.ReadMessage()
-	var closed *gws.CloseError
-	require.ErrorAs(t, err, &closed, "expected the server to close the socket")
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			var closed *gws.CloseError
+			require.ErrorAs(t, err, &closed, "expected the server to close the socket")
+			return
+		}
+	}
 }
 
 func TestOnPeerJoinRunsOnceThePeerIsInTheRoom(t *testing.T) {
 	t.Run("registered peers survive hook panic", func(t *testing.T) {
 		srv := NewServer()
 		var calls atomic.Int32
+		joined := make(chan context.Context, 2)
 		srv.OnPeerJoin = func(ctx context.Context, name string) {
 			call := calls.Add(1)
 			assert.Equal(t, "room", name)
@@ -103,6 +129,7 @@ func TestOnPeerJoinRunsOnceThePeerIsInTheRoom(t *testing.T) {
 			count, present := peerHookMembership(t, srv, ctx, name)
 			assert.True(t, present, "joining peer is not registered")
 			assert.Equal(t, int(call), count)
+			joined <- ctx
 			panic("join hook panic")
 		}
 		ts := httptest.NewServer(withPeerHookRequestContext(srv))
@@ -110,10 +137,16 @@ func TestOnPeerJoinRunsOnceThePeerIsInTheRoom(t *testing.T) {
 
 		for i, id := range []string{"first", "second"} {
 			conn := dialRoomInternal(t, ts, "room?peer="+id)
+			// The hook runs beside the handshake. The client sends nothing until
+			// the hook has checked the locks and the panic has been recovered.
+			ctx := waitPeerHookValue(t, joined, "OnPeerJoin")
+			require.EqualValues(t, i+1, calls.Load())
+			p := peerHookPeer(srv, ctx, "room")
+			require.NotNil(t, p, "joining peer is not registered")
+			waitPeerHookValue(t, p.joinDone, "the join hook panic to be recovered")
 			// Receiving the server's sync reply proves this connection survived
 			// the panic, not just that the HTTP upgrade completed.
 			drainHandshakeFrames(t, conn)
-			require.EqualValues(t, i+1, calls.Load())
 		}
 		shutdownPeerHookServer(t, srv)
 		require.EqualValues(t, 2, calls.Load())
@@ -124,6 +157,43 @@ func TestOnPeerJoinRunsOnceThePeerIsInTheRoom(t *testing.T) {
 			srv.OnPeerJoin = hook
 		})
 	})
+}
+
+func TestOnPeerJoinMayCloseItsRoom(t *testing.T) {
+	srv := NewServer()
+	var joins, leaves atomic.Int32
+	var joinReturned atomic.Bool
+	closed := make(chan error, 1)
+	srv.OnPeerJoin = func(_ context.Context, name string) {
+		joins.Add(1)
+		// CloseRoom waits for this peer's read loop to exit.
+		err := srv.CloseRoom(name, true)
+		joinReturned.Store(true)
+		closed <- err
+	}
+	left := make(chan string, 1)
+	srv.OnPeerLeave = func(ctx context.Context, name string) {
+		leaves.Add(1)
+		assert.Equal(t, "room", name)
+		assert.True(t, joinReturned.Load(), "OnPeerLeave ran before OnPeerJoin returned")
+		select {
+		case left <- peerHookRequestID(ctx):
+		default:
+			t.Error("unexpected extra OnPeerLeave call")
+		}
+	}
+	ts := httptest.NewServer(withPeerHookRequestContext(srv))
+	t.Cleanup(ts.Close)
+
+	conn := dialRoomInternal(t, ts, "room?peer=closer")
+	require.NoError(t, waitPeerHookValue(t, closed, "the join hook's CloseRoom to return"))
+	require.Nil(t, srv.GetDoc("room"), "CloseRoom left the room resident")
+	requirePeerHookSocketClosed(t, conn)
+	require.Equal(t, "closer", waitPeerHookValue(t, left, "OnPeerLeave for the closed peer"))
+	// Shutdown also waits for the connection's handler to return.
+	shutdownPeerHookServer(t, srv)
+	require.EqualValues(t, 1, joins.Load())
+	require.EqualValues(t, 1, leaves.Load())
 }
 
 func TestOnPeerLeaveRunsOnceThePeerIsRemoved(t *testing.T) {
@@ -220,6 +290,55 @@ func TestOnPeerLeaveRunsOnceThePeerIsRemoved(t *testing.T) {
 		require.Nil(t, srv.GetDoc("room"))
 		requirePeerHookSocketClosed(t, conn)
 		// CloseRoom closes the socket; Shutdown also waits for its handler.
+		shutdownPeerHookServer(t, srv)
+		require.EqualValues(t, 1, calls.Load())
+	})
+
+	t.Run("after the join hook returns", func(t *testing.T) {
+		srv := NewServer()
+		joined := make(chan context.Context, 1)
+		release := make(chan struct{})
+		releaseJoin := sync.OnceFunc(func() { close(release) })
+		defer releaseJoin()
+		var joinReturned atomic.Bool
+		srv.OnPeerJoin = func(ctx context.Context, _ string) {
+			joined <- ctx
+			<-release
+			joinReturned.Store(true)
+		}
+		left := make(chan string, 1)
+		var calls atomic.Int32
+		srv.OnPeerLeave = func(ctx context.Context, name string) {
+			calls.Add(1)
+			assert.Equal(t, "room", name)
+			assert.True(t, joinReturned.Load(), "OnPeerLeave ran before OnPeerJoin returned")
+			select {
+			case left <- peerHookRequestID(ctx):
+			default:
+				t.Error("unexpected extra OnPeerLeave call")
+			}
+		}
+		ts := httptest.NewServer(withPeerHookRequestContext(srv))
+		t.Cleanup(ts.Close)
+
+		conn := dialRoomInternal(t, ts, "room?peer=blocked")
+		ctx := waitPeerHookValue(t, joined, "OnPeerJoin")
+		p := peerHookPeer(srv, ctx, "room")
+		require.NotNil(t, p, "joining peer is not registered")
+		require.NoError(t, conn.Close())
+		waitPeerHookValue(t, p.done, "the read loop to exit")
+		// Give a teardown that ignored the running join hook time to call
+		// OnPeerLeave.
+		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-left:
+			t.Fatal("OnPeerLeave ran while OnPeerJoin was still running")
+		default:
+		}
+		require.Same(t, p, peerHookPeer(srv, ctx, "room"), "the peer left the room while OnPeerJoin was still running")
+
+		releaseJoin()
+		require.Equal(t, "blocked", waitPeerHookValue(t, left, "OnPeerLeave after OnPeerJoin returned"))
 		shutdownPeerHookServer(t, srv)
 		require.EqualValues(t, 1, calls.Load())
 	})
