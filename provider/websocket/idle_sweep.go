@@ -11,12 +11,16 @@ import (
 const defaultIdleSweepCap = 30 * time.Second
 
 // ensureIdleSweeper starts the single per-Server idle-room sweeper goroutine the
-// first time it is called while RoomIdleTimeout > 0. It is a cheap sync.Once
-// fast-path on every subsequent call and a complete no-op in eager-evict mode
-// (RoomIdleTimeout == 0), so calling it on every room creation is safe. The
+// first time it is called while RoomIdleTimeout > 0 and ManualIdleSweep is
+// false. It is a cheap sync.Once fast-path on every subsequent call and a
+// complete no-op in eager-evict mode (RoomIdleTimeout == 0) or while
+// ManualIdleSweep is true, so calling it on every room creation is safe. The
 // goroutine runs until Shutdown closes s.shutdownCh, then closes s.sweeperDone.
 func (s *Server) ensureIdleSweeper() {
 	if s.RoomIdleTimeout <= 0 {
+		return
+	}
+	if s.ManualIdleSweep {
 		return
 	}
 	s.sweeperOnce.Do(func() {
