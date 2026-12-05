@@ -52,7 +52,7 @@ func newUnloadSignal(s *Server) (waitUnloaded func(t *testing.T, name string, d 
 // time ends, and evicted by a pass at 9999-01-01, after it ends; a room a peer
 // holds is kept by both. No instant comes from a clock. The background sweeper
 // never starts during the test, so no ticker sweep runs.
-func TestIdleSweep_SweepIdleRoomsSweepsAtTheInstantItIsGiven(t *testing.T) {
+func TestUnit_SweepIdleRooms_SweepsAtTheInstantItIsGiven(t *testing.T) {
 	s := NewServerWithPersistence(&idleRecordAdapter{})
 	s.RoomIdleTimeout = time.Hour
 	s.MaxResidentRooms = 0
