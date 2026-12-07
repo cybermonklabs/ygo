@@ -477,10 +477,12 @@ type ApplyReport struct {
 // refuses a remote update carrying a subdocument or a move. The counts are
 // the journal's, and the journal is what an apply can be taken back to, so
 // a document that only watches is bounded like one that refuses. report
-// runs under the document's lock, so it must not call the document; a panic
-// it raises refuses nothing, the apply having committed, and reaches the
-// caller of the apply once the transaction has committed, as a panic from
-// anything else under Transact does.
+// runs under the document's lock, so it must not change the document or call
+// a method that takes the lock; a read that takes no lock, such as
+// YText.EachTextItem, is safe there. A panic it raises refuses nothing, the
+// apply having committed, and reaches the caller of the apply once the
+// transaction has committed, as a panic from anything else under Transact
+// does.
 func WithApplyReport(report func(origin any, report ApplyReport)) DocOption {
 	return func(d *Doc) { d.applyReport = report }
 }

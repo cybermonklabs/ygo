@@ -61,6 +61,7 @@ fixtures:
 	node testutil/gen_fixtures_multivalue.js
 	node testutil/gen_fixtures_applydelta.js
 	node testutil/gen_fixtures_textformat.js
+	node testutil/gen_fixtures_textitems.js
 	node testutil/gen_fixtures_dupgroups.js
 	node testutil/gen_fixtures_interleaved.js
 	node testutil/gen_fixtures_truncated_ds.js

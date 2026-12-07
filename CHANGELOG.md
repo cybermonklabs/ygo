@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.14] — 2026-12-07
+
+Adds one read-only `crdt` method. No wire format changes, and no existing
+method, option or default changes.
+
+### Added
+
+- **`crdt`: `YText.EachTextItem` and `TextItem`** — a walk of the items in a
+  text's sequence, in document order, tombstones, formatting markers and
+  embedded shared types included. Each `TextItem` gives the item's ID, the
+  origins it was inserted between, the UTF-16 index where it starts in the
+  sequence, its clock length (`Content.Len`), whether it is deleted, and its
+  content. A formatting marker holds one clock and adds nothing to the
+  index. The text's map attributes, such as those a Yjs peer sets with
+  `setAttribute` on a `Y.Text` or a `Y.XmlText`, are not in the sequence: as
+  in Yjs, the walk skips them and they add nothing to the index. The content
+  is the document's own value, which a later change to the document can
+  change in place, so a caller copies what it keeps past the next change.
+  `YXmlText` has the method through its embedded `YText`. The walk takes no
+  lock, so it runs inside a `Transact` callback or on a document no other
+  goroutine writes, and a walk that only reads allocates nothing. One walk
+  gives the ID at every position of the sequence, where
+  `CreateRelativePositionFromIndex` walks the text once per position.
+  Existing YText length and position operations can count live map
+  attributes, so their offsets can disagree with the index.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),

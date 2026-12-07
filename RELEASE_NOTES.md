@@ -1,3 +1,45 @@
+## v1.55.1-legion.14
+
+This release adds one read-only `crdt` method. There are no wire format
+changes, and no existing method, option or default changes.
+
+### The items of a text, in document order
+
+`YText.EachTextItem` calls a function with each item of a text's sequence in
+document order, tombstones and formatting markers included, until the
+function returns false. Each `TextItem` carries the item's `ID`, the `Origin`
+and `OriginRight` it was inserted between, the UTF-16 `Index` where it
+starts in the sequence, its clock length `Len`, `Deleted`, and its
+`Content`. The Yjs text API produces a `*ContentString`, a `*ContentEmbed`,
+a `*ContentFormat` marker, a `*ContentType` for an embedded shared type, or
+the `*ContentDeleted` the garbage collector leaves for a tombstone. Other
+content kinds from peer updates are reported unchanged. Live countable
+content advances `Index`. Formatting markers and tombstones do not.
+`YXmlText` has the method through its embedded `YText`.
+
+A text's map attributes, such as those a Yjs peer sets with `setAttribute`
+on a `Y.Text` or a `Y.XmlText`, are not part of its sequence. As in Yjs, the
+walk does not visit them, and they add nothing to any `Index`. Existing
+YText length and position operations can count live map attributes, so
+their offsets can disagree with `Index`.
+
+`Content` is the document's own value, not a copy. A later change to the
+document can change it in place: an insert inside a text run, for example,
+splits the run and shortens its `*ContentString`. A caller copies what it
+keeps past the next change.
+
+An editor binding can map every position of a text's sequence to the ID of
+the character there in one walk, where `CreateRelativePositionFromIndex`
+walks the text once for each position, and can read each item's origins and
+where each tombstone sits in the text, which no other public reader returns.
+
+Unlike `ToString` and `ToDelta`, `EachTextItem` takes no lock, so it runs
+inside a `Transact` callback and inside a `WithApplyReport` callback.
+Anywhere else it is safe only on a document no other goroutine writes, such
+as a private copy one goroutine applies updates to. The function must not
+change the document or call a method that takes its lock. A walk that only
+reads allocates nothing.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete
