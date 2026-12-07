@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value: Yjs's XML text `ab` with `lang=en` had length 3, and `Insert(1, "X")`
   gave `Xab` here and `lang=X` in Yjs. Inserts, deletes, formatting,
   `ApplyDelta`, observer deltas, relative positions, the rollback of a refused
-  update, and the format cleanup now step over attributes as
+  update, undo and redo, and the format cleanup now step over attributes as
   Yjs does. No wire format or API changes.
 - **An observer delta keeps a format change next to an unchanged marker.** A
   retain that ran across a pre-existing format marker closing a change lost

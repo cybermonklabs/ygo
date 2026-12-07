@@ -30,8 +30,20 @@ import (
 // xmlKeyedEditor is the client the Yjs editor of every script writes as.
 const xmlKeyedEditor = ClientID(5)
 
+// The random script of the fixtures: the generator draws it from this seed
+// and runs this many steps.
+const (
+	xmlKeyedRandomSeed  = 20261207
+	xmlKeyedRandomSteps = 48
+)
+
 type xmlKeyedFixtures struct {
 	Scripts []xmlKeyedScript `json:"scripts"`
+	Random  struct {
+		Seed   int64          `json:"seed"`
+		Steps  int            `json:"steps"`
+		Script xmlKeyedScript `json:"script"`
+	} `json:"random"`
 }
 
 type xmlKeyedScript struct {
@@ -1215,4 +1227,55 @@ func xmlKeyedNoOps(events [][]any) bool {
 		}
 	}
 	return true
+}
+
+// Undo and redo of a delete next to an attribute, and of the whole XML text
+// node whose attribute ygo lists after its text, restore on sequence
+// neighbours alone, as Yjs does. An XML element's restored child skips the
+// element's attribute ahead of it too.
+func TestConformance_YXmlText_KeyedEntryUndoRedo(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	runXmlKeyedScripts(t, fx.scripts(t, "undo_delete_after_attribute", "undo_unlinked_node")...)
+
+	t.Run("xml_element_child", func(t *testing.T) {
+		doc := New(WithClientID(1), WithGC(false))
+		frag := doc.GetXmlFragment("x")
+		el := NewYXmlElement("p")
+		doc.Transact(func(txn *Transaction) { frag.Insert(txn, 0, el) })
+		doc.Transact(func(txn *Transaction) { el.InsertElement(txn, 0, NewYXmlElement("b")) })
+		doc.Transact(func(txn *Transaction) { el.SetAttribute(txn, "class", "c") })
+		if el.start == nil || el.start.ParentSub == nil || el.start.Right == nil || el.start.Right.ParentSub != nil {
+			t.Fatal("the element's list is not the attribute, then the child")
+		}
+		um := NewUndoManager(doc, []SharedType{frag})
+		defer um.Destroy()
+		doc.Transact(func(txn *Transaction) { el.Delete(txn, 0, 1) })
+		if !um.Undo() {
+			t.Fatal("the delete was not undone")
+		}
+		if got := el.Len(); got != 1 {
+			t.Fatalf("the element has %d children, want 1", got)
+		}
+		if v, ok := el.GetAttribute("class"); !ok || v != "c" {
+			t.Fatalf("class is (%q, %v), want \"c\"", v, ok)
+		}
+		requireXmlKeyedOrigins(t, doc, "after the undo")
+	})
+}
+
+// A fixed-seed, fixed-length mix on an XML text whose attributes, a nested
+// shared type among them, sit ahead of its text in ygo's list: the editor
+// inserts (plain and with attributes), deletes and formats at the start, the
+// end and between characters, and sets and removes attributes; a peer sets
+// and removes attributes, the empty key included, and types plain text.
+// Every step must pass every check of the curated scripts.
+func TestConformance_YXmlText_KeyedEntryDifferential(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	rnd := fx.Random
+	if rnd.Seed != xmlKeyedRandomSeed || rnd.Steps != xmlKeyedRandomSteps || len(rnd.Script.Steps) != xmlKeyedRandomSteps {
+		t.Fatalf("random script: seed %d, %d steps recorded of %d, want seed %d with %d steps",
+			rnd.Seed, len(rnd.Script.Steps), rnd.Steps, xmlKeyedRandomSeed, xmlKeyedRandomSteps)
+	}
+	t.Logf("random script: seed %d, %d steps", rnd.Seed, rnd.Steps)
+	runXmlKeyedScripts(t, rnd.Script)
 }

@@ -11,7 +11,7 @@ same list as the text and counted them as characters: Yjs's XML text `ab`
 with `lang=en` had length 3 here, `Insert(1, "X")` gave `Xab`, and a Yjs peer
 read the inserted character as the new value of `lang`. `Len`, inserts,
 deletes, formatting, `ApplyDelta`, observer deltas, relative positions, the
-rollback of a refused update, and the format cleanup now step
+rollback of a refused update, undo and redo, and the format cleanup now step
 over attributes as Yjs does, so the same insert gives `aXb` on both sides and
 `lang` stays `en`.
 
