@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.44] — 2026-12-07
+
+Fixes an update lost from a peer that leaves while the server writes to it. No
+API or wire format changes.
+
+### Fixed
+
+- **`provider/websocket`: an update a peer sends just before it leaves is
+  applied even when a write to the peer fails first.** A browser that closes a
+  page, or navigates away from it, sends its last frames and a close frame
+  (1001), then drops its connection without waiting for the server's close.
+  When the room wrote to that peer before reading those frames, the write
+  failed with a broken pipe, and the server closed the connection and dropped
+  every frame it had not yet read, the page's last edit among them. A failed
+  write now stops the server writing to the peer: what is queued for it is
+  dropped and nothing more is queued, but the connection stays open, and the
+  server goes on reading and applying what the peer sent until the peer's close
+  frame, the end of the stream, or five seconds after the failure, the closing
+  handshake's wait; it then closes the connection and the peer leaves its room.
+  A peer that stays connected after a write to it passed `PeerWriteTimeout`
+  leaves its room up to five seconds later than before, however much it goes
+  on sending. A write that fails once the server has closed the connection, or
+  begun to close it, ends it as before. The warning a failed write logs still
+  begins with `write to peer failed`, and now reads `write to peer failed; stop
+  writing, read on until the close`.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),

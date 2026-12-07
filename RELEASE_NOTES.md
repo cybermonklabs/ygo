@@ -1,3 +1,31 @@
+## v1.55.1-sami.44
+
+This release fixes an update lost from a peer that leaves while the server
+writes to it. There are no API or wire format changes.
+
+### An edit sent just before a page closes
+
+A browser that closes a page, or navigates away from it, sends its last frames
+and a WebSocket close frame (1001, going away), then drops its connection
+without waiting for the server's close. When the room wrote to that browser
+before the server had read those frames, for example to pass on another peer's
+edit, the write failed with a broken pipe. The server then closed the
+connection and dropped every frame it had not yet read, so the page's last
+edit, already in the server's receive buffer, never reached the room.
+
+The server now stops writing to a peer whose write failed: it drops the frames
+queued for the peer and queues no more, but leaves the connection open. It goes
+on reading what the peer sent and applies it as before, and ends the
+connection on the peer's close frame, at the end of the stream, or five seconds
+after the failure, whichever comes first; the peer then leaves its room. The
+five seconds are the closing handshake's wait (v1.55.1-sami.15), and they hold
+however much the peer goes on sending, so a peer that stays connected after a
+write to it passed `PeerWriteTimeout` leaves its room up to five seconds later
+than before. A write that fails once the server has closed the connection, or
+begun to close it, ends it as before. The warning a failed write logs still
+begins with `write to peer failed`, and now reads `write to peer failed; stop
+writing, read on until the close`.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"time"
 
 	"github.com/reearth/ygo/persistence"
 )
@@ -124,3 +125,9 @@ func PeerQueuedBytes(s *Server, room string) (bytes int64, peers int) {
 // close frame. Test-only: a test of a peer that is still reading when the wait
 // ends must read nothing for longer than this.
 const CloseHandshakeTimeout = closeHandshakeTimeout
+
+// SetFailedWriteReadWait replaces how long the server goes on reading a peer
+// after a write to it failed, closeHandshakeTimeout unless replaced. Test-only:
+// a test that such a peer leaves its room waits for it to leave on its own
+// deadline, and a short wait keeps the server's five seconds out of the test.
+func SetFailedWriteReadWait(s *Server, d time.Duration) { s.readWaitAfterFailedWrite = d }
