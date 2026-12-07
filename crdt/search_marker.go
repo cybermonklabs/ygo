@@ -323,13 +323,17 @@ func (t *abstractType) updateMarkerChanges(index, delta int) {
 	}
 }
 
-// dropUncountedMarkersAt drops markers on non-countable items at rendered
-// index: one there may sit on either side of an item inserted after a
-// non-countable neighbour, so updateMarkerChanges cannot tell whether to
-// shift it.
+// dropUncountedMarkersAt drops the markers at rendered index on items
+// renderedStep gives no position (format markers, map entries, moved-away or
+// deleted items): one there may sit on either side of an item inserted after
+// such a neighbour, so updateMarkerChanges cannot tell whether to shift it.
 func (t *abstractType) dropUncountedMarkersAt(index int) {
 	for i := len(t.markers) - 1; i >= 0; i-- {
-		if m := t.markers[i]; m.index == index && m.item != nil && !m.item.Content.IsCountable() {
+		m := t.markers[i]
+		if m.index != index || m.item == nil {
+			continue
+		}
+		if countable, _, _ := t.renderedStep(m.item); !countable {
 			t.markers = append(t.markers[:i], t.markers[i+1:]...)
 		}
 	}

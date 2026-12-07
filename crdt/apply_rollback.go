@@ -776,7 +776,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 					cd.Doc.reattachSubdoc(x, d)
 				}
 				if x.Parent != nil {
-					if x.Content.IsCountable() {
+					if x.countsInLength() {
 						x.Parent.length += nativeContentLen(x.Content)
 					}
 					touched[x.Parent] = struct{}{}
@@ -845,7 +845,7 @@ func unlinkItem(x *Item, touched map[*abstractType]struct{}) {
 	if x.Right != nil {
 		x.Right.Left = x.Left
 	}
-	if !x.Deleted && x.Content.IsCountable() {
+	if !x.Deleted && x.countsInLength() {
 		p.length -= nativeContentLen(x.Content)
 	}
 	x.Left, x.Right = nil, nil

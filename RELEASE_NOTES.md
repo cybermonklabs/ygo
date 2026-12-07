@@ -1,7 +1,7 @@
 ## v1.55.1-legion.14
 
-This release fixes text positions next to an attribute. There are no wire
-format or API changes.
+This release fixes text next to an attribute and one case of a text's
+observer delta. There are no wire format or API changes.
 
 ### Fixed: text positions next to an attribute
 
@@ -10,8 +10,16 @@ Yjs keeps the attributes of a `Y.XmlText` or `Y.Text` (set with
 same list as the text and counted them as characters: Yjs's XML text `ab`
 with `lang=en` had length 3 here, `Insert(1, "X")` gave `Xab`, and a Yjs peer
 read the inserted character as the new value of `lang`. `Len`, inserts,
-formatting and `ApplyDelta`'s insert and format steps now skip attributes as
-Yjs does, so the same insert gives `aXb` on both sides and `lang` stays `en`.
+deletes, formatting, `ApplyDelta`, observer deltas, relative positions, the
+rollback of a refused update, and the format cleanup now step
+over attributes as Yjs does, so the same insert gives `aXb` on both sides and
+`lang` stays `en`.
+
+### Fixed: an observer delta keeps a format change next to an unchanged marker
+
+A retain in an observer delta that ran across a pre-existing format marker
+closing a change lost the attributes of that change. The retain now ends at
+the marker, as in Yjs.
 
 ## v1.55.1-sami.11
 

@@ -81,8 +81,8 @@ func parentSubEqual(a, b *string) bool {
 // its parent's: a countable item of the parent's sequence. A map entry
 // (ParentSub non-nil, the empty key included) shares the parent's linked list
 // but, as in Yjs, is no part of its sequence, so it is never a length unit.
-// integrate and delete read this, so increments and decrements use the same
-// definition of a sequence item.
+// integrate, delete and a rollback's restore and unlink all read this, so the
+// counter's increments and decrements cannot disagree.
 func (item *Item) countsInLength() bool {
 	return item.ParentSub == nil && item.Content.IsCountable()
 }

@@ -11,12 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A text attribute is no longer a text position.** A `YXmlText` or
   `YText` holding an attribute a Yjs peer set (`setAttribute`, the empty key
-  included) counted it in `Len` and in every index, and could anchor a new
+  included) counted it in `Len` and in every index, reported a shared-type
+  attribute value as inserted text in observer deltas, and could anchor a new
   character on an attribute, which a Yjs peer then read as the attribute's new
   value: Yjs's XML text `ab` with `lang=en` had length 3, and `Insert(1, "X")`
-  gave `Xab` here and `lang=X` in Yjs. Inserts, formatting and `ApplyDelta`'s
-  insert and format steps now skip attributes as Yjs does. No wire format or
-  API changes.
+  gave `Xab` here and `lang=X` in Yjs. Inserts, deletes, formatting,
+  `ApplyDelta`, observer deltas, relative positions, the rollback of a refused
+  update, and the format cleanup now step over attributes as
+  Yjs does. No wire format or API changes.
+- **An observer delta keeps a format change next to an unchanged marker.** A
+  retain that ran across a pre-existing format marker closing a change lost
+  that change's attributes; it now ends at the marker, as Yjs's does.
 
 ## [1.55.1-sami.11] — 2026-11-24
 

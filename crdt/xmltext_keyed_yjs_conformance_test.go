@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -930,4 +931,288 @@ func TestConformance_YXmlText_KeyedEntryEdgeOrigins(t *testing.T) {
 		"edges_empty_key_first",
 		"edges_first_apply_delta",
 	)...)
+}
+
+// Edits made in ygo and in Yjs, plain and formatted, across UTF-16
+// surrogate pairs, read the same on both sides, including the format
+// cleanup after a peer's concurrent format across an attribute.
+func TestConformance_YXmlText_KeyedEntryEditAndReplay(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	runXmlKeyedScripts(t, fx.scripts(t,
+		"edit_plain",
+		"edit_plain_attrs",
+		"edit_formatted",
+		"edit_utf16",
+		"edit_peer",
+		"edit_concurrent_format_cleanup",
+	)...)
+}
+
+// An attribute removed and set again, the empty key too, by a peer or by
+// the editor, leaves the text, its length and the next insert as Yjs has
+// them.
+func TestConformance_YXmlText_KeyedEntryDeletion(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	runXmlKeyedScripts(t, fx.scripts(t, "deletion_peer", "deletion_editor")...)
+}
+
+// A remote update that sets attributes, replacing one, and inserts text is
+// refused under a budget after its structs integrated, and rolled back. The
+// rollback's restore of the replaced value and its unlink of what the update
+// set keep the length counter's rule, so the text keeps Yjs's length, every
+// attribute its value, and the next insert lands where Yjs's does.
+func TestUnit_YXmlText_KeyedEntryRollback(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	sc := fx.scripts(t, "rollback_refused")[0]
+	r := newXmlKeyedReplay(t, sc)
+	at := &xmlKeyedNode(r.doc, sc.Kind).abstractType
+	lang := at.itemMap["lang"]
+	if lang == nil {
+		t.Fatal("the base has no lang attribute")
+	}
+	pre := sc.BaseView
+	refusals, inserts := 0, 0
+	for i, st := range sc.Steps {
+		where := fmt.Sprintf("step %d (%s)", i, st.Op.K)
+		if st.Op.K == "refuse" {
+			refusals++
+			// The control: applied, the update changes the attributes.
+			twin := New(WithClientID(xmlKeyedEditor))
+			if err := ApplyUpdateV1(twin, EncodeStateAsUpdateV1(r.doc, nil), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := ApplyUpdateV1(twin, mustHex(t, st.Op.U), "remote"); err != nil {
+				t.Fatalf("%s: the twin refused the update: %v", where, err)
+			}
+			if reflect.DeepEqual(xmlKeyedAttrs(t, &xmlKeyedNode(twin, sc.Kind).abstractType), st.View.Attrs) {
+				t.Fatalf("%s: applied, the update changes no attribute, so it is no control", where)
+			}
+		}
+		r.step(where, pre, st)
+		pre = st.View
+		switch st.Op.K {
+		case "refuse":
+			if at.itemMap["lang"] != lang || lang.Deleted {
+				t.Fatalf("%s: lang does not hold its value from before the update", where)
+			}
+			if _, ok := at.itemMap[""]; ok {
+				t.Fatalf("%s: the refused empty key is still set", where)
+			}
+		case "ins":
+			inserts++
+		}
+	}
+	if refusals != 2 || inserts != 1 {
+		t.Fatalf("the script has %d refusals and %d inserts, want 2 and 1", refusals, inserts)
+	}
+	t.Run("yjs_reads_ygo", func(t *testing.T) { requireYjsReadsXmlKeyed(t, r.states) })
+}
+
+// A text long enough for search markers, with attributes set between its
+// edits, reads as Yjs's at every step, and its markers stay at their items'
+// rendered starts. A marker on an attribute at an insert's index is dropped
+// when the insert's left neighbour has no position either, since it may sit
+// on either side of the insert; shifted instead, it would steer a later
+// lookup past the text it counts. Random edits and attribute sets read the
+// same through markers as on a cold text.
+func TestConformance_YXmlText_KeyedEntryMarkerWalks(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	sc := fx.scripts(t, "markers_long_text")[0]
+	var states []xmlKeyedState
+	t.Run(sc.Name, func(t *testing.T) {
+		r := newXmlKeyedReplay(t, sc)
+		at := &xmlKeyedNode(r.doc, sc.Kind).abstractType
+		pre := sc.BaseView
+		used := false
+		for i, st := range sc.Steps {
+			where := fmt.Sprintf("step %d (%s)", i, st.Op.K)
+			r.step(where, pre, st)
+			pre = st.View
+			requireXmlKeyedMarkers(t, at, where)
+			used = used || len(at.markers) > 0
+		}
+		if !used {
+			t.Fatal("no step left a search marker, so markers went untested")
+		}
+		states = r.states
+	})
+	t.Run("yjs_reads_ygo", func(t *testing.T) { requireYjsReadsXmlKeyed(t, states) })
+
+	base := mustHex(t, fx.scripts(t, "no_length_insert_interior")[0].Base)
+	t.Run("attribute_marker_beside_insert", func(t *testing.T) {
+		doc := New(WithClientID(xmlKeyedEditor), WithGC(false))
+		if err := ApplyUpdateV1(doc, base, nil); err != nil {
+			t.Fatal(err)
+		}
+		txt := xmlKeyedNode(doc, "xml")
+		at := &txt.abstractType
+		lang := at.itemMap["lang"]
+		// The list becomes "0", lang, "a" (deleted), "b".
+		doc.Transact(func(txn *Transaction) { txt.Insert(txn, 0, "0", nil) })
+		doc.Transact(func(txn *Transaction) { txt.Delete(txn, 1, 1) })
+		if got := txt.ToString(); got != "0b" || at.start.Right != lang {
+			t.Fatalf("text %q with %v after its first item, want \"0b\" with lang", got, at.start.Right)
+		}
+		at.clearMarkers()
+		at.markPosition(lang, 1) // lang follows "0": its rendered start is 1
+		requireXmlKeyedMarkers(t, at, "before the insert")
+		// Its left neighbour is the deleted "a", so lang's marker may sit on
+		// either side of the insert.
+		doc.Transact(func(txn *Transaction) { txt.Insert(txn, 1, "Z", nil) })
+		requireXmlKeyedMarkers(t, at, "after the insert")
+		doc.Transact(func(txn *Transaction) { txt.Insert(txn, 3, "Y", nil) })
+		requireXmlKeyedMarkers(t, at, "after the insert at the end")
+		if got := txt.ToString(); got != "0ZbY" {
+			t.Fatalf("text %q, want %q", got, "0ZbY")
+		}
+		requireXmlKeyedOrigins(t, doc, "after the inserts")
+	})
+
+	t.Run("random_against_cold", func(t *testing.T) {
+		words := []string{"x", "yz", "w"}
+		keys := []string{"lang", "", "meta"}
+		used := false
+		for seed := range uint64(raceSeeds(100)) {
+			hot := New(WithClientID(xmlKeyedEditor), WithGC(false))
+			cold := New(WithClientID(xmlKeyedEditor), WithGC(false))
+			for _, d := range []*Doc{hot, cold} {
+				if err := ApplyUpdateV1(d, base, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			xmlKeyedNode(cold, "xml").disableMarkers = true
+			model := "ab"
+			r := rand.New(rand.NewPCG(seed, 0))
+			for step := range 50 {
+				where := fmt.Sprintf("seed %d step %d", seed, step)
+				n := len(model)
+				op, i, l := r.IntN(6), r.IntN(n+1), 1+r.IntN(3)
+				s, key := words[r.IntN(len(words))], keys[r.IntN(len(keys))]
+				if op == 1 && n == 0 {
+					op = 0
+				}
+				if op == 1 {
+					i = min(i, n-1)
+					l = min(l, n-i)
+				}
+				for _, d := range []*Doc{hot, cold} {
+					txt := xmlKeyedNode(d, "xml")
+					at := &txt.abstractType
+					d.Transact(func(txn *Transaction) {
+						switch op {
+						case 0:
+							txt.Insert(txn, i, s, nil)
+						case 1:
+							txt.Delete(txn, i, l)
+						case 2:
+							txt.Insert(txn, i, s, Attributes{"bold": true})
+						case 3:
+							txt.Format(txn, i, l, Attributes{"bold": nil})
+						case 4:
+							setXmlKeyedContent(txn, at, key, NewContentAny(s))
+						default:
+							setXmlKeyedContent(txn, at, key, NewContentType(&NewMapPrelim().abstractType))
+						}
+					})
+				}
+				switch op {
+				case 0, 2:
+					model = model[:i] + s + model[i:]
+				case 1:
+					model = model[:i] + model[i+l:]
+				}
+				for _, d := range []*Doc{hot, cold} {
+					txt := xmlKeyedNode(d, "xml")
+					if got := txt.ToString(); got != model {
+						t.Fatalf("%s: text %q, want %q", where, got, model)
+					}
+					if got := txt.Len(); got != len(model) {
+						t.Fatalf("%s: length %d, want %d", where, got, len(model))
+					}
+				}
+				hotText := xmlKeyedNode(hot, "xml")
+				if got, want := hotText.ToDelta(), xmlKeyedNode(cold, "xml").ToDelta(); !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s: through markers %v, cold %v", where, got, want)
+				}
+				requireXmlKeyedMarkers(t, &hotText.abstractType, where)
+				used = used || len(hotText.markers) > 0
+			}
+			requireXmlKeyedOrigins(t, hot, fmt.Sprintf("seed %d", seed))
+		}
+		if !used {
+			t.Fatal("no edit left a search marker, so markers went untested")
+		}
+	})
+}
+
+// requireXmlKeyedMarkers requires every search marker of at to hold its
+// item's rendered start, the invariant every marker lookup trusts.
+func requireXmlKeyedMarkers(t *testing.T, at *abstractType, where string) {
+	t.Helper()
+	for _, m := range at.markers {
+		idx := 0
+		for it := at.start; it != nil && it != m.item; it = it.Right {
+			if countable, n, _ := at.renderedStep(it); countable {
+				idx += n
+			}
+		}
+		if idx != m.index {
+			t.Fatalf("%s: marker on %T at %d, rendered at %d", where, m.item.Content, m.index, idx)
+		}
+	}
+}
+
+// A relative position at each index of a text with attributes encodes in
+// ygo as in Yjs, and Yjs's resolves in ygo to the index Yjs gives it.
+func TestConformance_YXmlText_KeyedEntryRelativePosition(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	runXmlKeyedScripts(t, fx.scripts(t, "relpos_xml", "relpos_text_root")...)
+}
+
+// An attribute whose value is a nested shared type, set, replaced and
+// removed by a peer or by the editor, changes no text: the observer's delta
+// holds no insert, delete or retain for it, as Yjs's holds none. A retain
+// ends at a marker that closes a change, as Yjs's does.
+func TestConformance_YXmlText_KeyedEntryObserverDelta(t *testing.T) {
+	fx := loadXmlKeyedFixtures(t)
+	scripts := fx.scripts(t, "delta_peer_nested", "delta_editor_nested", "delta_concurrent_delete_then_format")
+	runXmlKeyedScripts(t, scripts...)
+	for _, sc := range scripts[:2] {
+		t.Run(sc.Name+"/attribute_only_steps", func(t *testing.T) {
+			r := newXmlKeyedReplay(t, sc)
+			pre := sc.BaseView
+			checked := 0
+			for i, st := range sc.Steps {
+				where := fmt.Sprintf("step %d (%s)", i, st.Op.K)
+				got := r.step(where, pre, st)
+				pre = st.View
+				if len(st.Events) == 0 || !xmlKeyedNoOps(st.Events) {
+					continue
+				}
+				// Yjs's observer saw the step and no op in it.
+				checked++
+				if len(got) != len(st.Events) {
+					t.Errorf("%s: ygo's observer fired %d times, Yjs's %d", where, len(got), len(st.Events))
+				}
+				for _, d := range got {
+					if len(d) != 0 {
+						t.Errorf("%s: ygo's observer delta %v for a step that changes only an attribute", where, d)
+					}
+				}
+			}
+			if checked == 0 {
+				t.Fatal("no step changes only an attribute")
+			}
+		})
+	}
+}
+
+// xmlKeyedNoOps reports whether every delta in events is empty.
+func xmlKeyedNoOps(events [][]any) bool {
+	for _, d := range events {
+		if len(d) != 0 {
+			return false
+		}
+	}
+	return true
 }

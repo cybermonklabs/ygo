@@ -289,6 +289,11 @@ const emptyKey = (t) => {
 	t.insert(0, 'ab')
 	t.setAttribute('', 'e')
 }
+const formatted = (t) => {
+	t.insert(0, 'abcd')
+	t.format(1, 2, B)
+	t.setAttribute('lang', 'en')
+}
 
 const scripts = [
 	// TestConformance_YXmlText_KeyedEntryTakesNoLength: the reported case.
@@ -308,6 +313,119 @@ const scripts = [
 	// applyDelta starts its cursor at index 0, ahead of the attribute.
 	script('edges_first_apply_delta', 'xml', lang, [
 		delta([{ insert: 'Z' }]), delta([{ retain: 3 }, { insert: 'Y', attributes: B }]), delta([{ retain: 1 }, { insert: 'M' }]),
+	]),
+
+	// TestConformance_YXmlText_KeyedEntryEditAndReplay: the editor's edits,
+	// a peer's edits, and the cleanup after a peer's format.
+	script('edit_plain', 'xml', lang, [
+		ins(0, 'Z'), ins(end, 'Y'), ins(2, 'M'), del(0, 1), del(last, 1), del(0, end), ins(0, 'N'), ins(end, 'E'),
+	]),
+	script('edit_plain_attrs', 'xml', lang, [
+		ins(0, 'Z', B), ins(end, 'Y', B), ins(2, 'M', { italic: true }), fmt(0, 1, { bold: null }), del(1, 2),
+	]),
+	script('edit_formatted', 'xml', formatted, [
+		ins(0, 'Z'), ins(0, 'Y', { italic: true }), ins(end, 'E'), ins(end, 'F', B), ins(4, 'M'),
+		fmt(0, 3, B), fmt(1, 2, { bold: null }), del(0, 2), del(last, 1), ins(0, 'G', B),
+	]),
+	// A surrogate pair is two UTF-16 units; the edits land on either side.
+	script('edit_utf16', 'xml', (t) => {
+		t.insert(0, 'a😀b')
+		t.setAttribute('lang', 'en')
+	}, [ins(1, 'X'), ins(4, 'Y'), ins(0, '😀'), fmt(2, 4, B), del(4, 2), ins(end, '😀'), del(0, 2)]),
+	script('edit_peer', 'xml', lang, [
+		remote((t) => t.insert(1, 'P')), ins(0, 'Z'), remote((t) => t.delete(0, 1)), remote((t) => t.format(0, 2, B)),
+		ins(end, 'Y'), remote((t) => t.insert(t.length, 'Q', { italic: true })), del(1, 1),
+	]),
+	// The editor and a peer that has not seen it bold the whole text, and
+	// the peer then sets an attribute, which ygo's list holds ahead of both
+	// markers: the cleanup after the peer's update must delete the marker
+	// Yjs deletes, across the attribute.
+	script('edit_concurrent_format_cleanup', 'xml', (t) => t.insert(0, 'ab'), [
+		fmt(0, 2, B),
+		concurrent((t) => {
+			t.format(0, 2, B)
+			t.setAttribute('lang', 'en')
+		}),
+		ins(1, 'X'), ins(0, 'Z'), del(last, 1),
+	]),
+
+	// TestConformance_YXmlText_KeyedEntryDeletion: an attribute removed and
+	// set again, the empty key too, by a peer and by the editor.
+	script('deletion_peer', 'xml', lang, [
+		remote(peerSet('lang', 'fr')), ins(1, 'X'), remote(peerSet('', 'e')), ins(0, 'Z'),
+		remote(peerRemove('lang')), remote(peerSet('lang', 'de')), ins(end, 'Y'), remote(peerRemove('')),
+		del(0, 2), remote(peerSet('', 'f')), ins(0, 'Q', B), del(last, 1),
+	]),
+	script('deletion_editor', 'xml', (t) => {
+		t.insert(0, 'ab')
+		t.setAttribute('lang', 'en')
+		t.setAttribute('', 'e')
+	}, [
+		unset('lang'), ins(1, 'X'), set('lang', 'de'), ins(0, 'Z'), unset(''), ins(end, 'Y'), set('', 'g'),
+		del(0, 2), set('lang', 'fr'), ins(1, 'W', B),
+	]),
+
+	// TestUnit_YXmlText_KeyedEntryRollback: updates the Go editor refuses
+	// under a budget of one struct; its rollback takes out what they set and
+	// gives back the value they replaced.
+	script('rollback_refused', 'xml', lang, [
+		refuse(1, (t) => {
+			t.setAttribute('lang', 'fr')
+			t.setAttribute('', 'e')
+		}),
+		ins(1, 'X'),
+		refuse(1, (t) => {
+			t.insert(1, 'Q')
+			t.setAttribute('', 'e')
+		}),
+		del(0, 1),
+	]),
+
+	// TestConformance_YXmlText_KeyedEntryMarkerWalks: a text long enough for
+	// search markers, with attributes set between the edits.
+	script('markers_long_text', 'xml', (t) => {
+		t.insert(0, 'abcdefghij'.repeat(6))
+		t.setAttribute('lang', 'en')
+	}, [
+		ins(30, 'X'), ins(31, 'Y'), ins(45, 'Z'), remote(peerSet('', 'e')), ins(10, 'W'), del(20, 3), ins(21, 'V'),
+		fmt(5, 10, B), ins(12, 'U'), remote(peerMap('meta', 'v')), del(40, 5), ins(41, 'T'), fmt(30, 6, { bold: null }),
+		ins(0, 'S'), ins(end, 'R'), del(last, 1), remote(peerSet('lang', 'fr')), ins(50, 'Q'), del(2, 2), ins(3, 'P'),
+	]),
+
+	// TestConformance_YXmlText_KeyedEntryRelativePosition: a root Y.Text with
+	// two attributes, and an XML text.
+	script('relpos_text_root', 'text', (t) => {
+		t.insert(0, 'ab')
+		t.setAttribute('lang', 'en')
+		t.setAttribute('', 'e')
+	}, [
+		relposOp, ins(1, 'X'), relposOp, remote(peerSet('lang', 'fr')), del(0, 1), relposOp, ins(0, 'Z', B), relposOp,
+	]),
+	script('relpos_xml', 'xml', lang, [relposOp, ins(0, 'Z'), relposOp, ins(end, 'Y'), relposOp]),
+
+	// TestConformance_YXmlText_KeyedEntryObserverDelta: a shared type as an
+	// attribute value, set, replaced and removed by a peer and by the editor,
+	// changes no text, so the observer's delta holds no op for it.
+	script('delta_peer_nested', 'xml', lang, [
+		remote(peerMap('meta', 'v')), remote((t) => t.insert(1, 'P')), ins(1, 'X'), remote(peerMap('meta', 'w')),
+		del(0, 2), remote(peerRemove('meta')), ins(end, 'Y'),
+	]),
+	script('delta_editor_nested', 'xml', lang, [
+		setMap('meta', 'v'), ins(1, 'X'), setMap('meta', 'w'), del(0, 1), unset('meta'), ins(end, 'Y'), set('lang', 'fr'),
+	]),
+	// A peer that has not seen the editor bold X deletes it, and the cleanup
+	// keeps only the marker that ends the bold, which now restates the
+	// plain text around it. The editor then bolds the character before it:
+	// that marker closes the new bold, and the observer's retain must not run
+	// across it.
+	script('delta_concurrent_delete_then_format', 'xml', (t) => {
+		t.insert(0, 'aXb')
+		t.setAttribute('lang', 'en')
+	}, [
+		fmt(1, 1, B),
+		concurrent((t) => t.delete(1, 1)),
+		fmt(0, 1, B),
+		ins(end, 'c'),
 	]),
 ]
 

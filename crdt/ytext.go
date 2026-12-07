@@ -148,6 +148,11 @@ func (txt *YText) computeDelta(txn *Transaction) []Delta {
 	}
 
 	for item := txt.start; item != nil; item = item.Right {
+		if item.ParentSub != nil {
+			// An attribute is no text: Yjs reports a changed one in the
+			// event's keys, never as an insert, delete or retain.
+			continue
+		}
 		beforeClock := txn.beforeState.Clock(item.ID.Client)
 		isNew := item.ID.Clock >= beforeClock
 
@@ -252,6 +257,13 @@ func (txt *YText) computeDelta(txn *Transaction) []Delta {
 				}
 			} else if !item.Deleted {
 				// Unchanged pre-existing marker: advance both maps in sync.
+				// Text before it keeps any change of its key that this
+				// transaction made, and text after it has none, so a retain
+				// pending across it is emitted first: computed after the
+				// marker, its diff would drop that change.
+				if !attrEqual(currentAttrs[c.Key], oldAttrs[c.Key]) {
+					flushRetain()
+				}
 				if c.Val == nil {
 					delete(currentAttrs, c.Key)
 					delete(oldAttrs, c.Key)
@@ -413,9 +425,9 @@ func (txt *YText) Delete(txn *Transaction, index, length int) {
 		if offset > 0 {
 			splitItem(txn, left, uint64(offset))
 		}
-		pos = itemTextPos{left: left, right: left.Right, index: index}
+		pos = itemTextPos{left: left, right: nextSequenceItem(left.Right), index: index}
 	} else {
-		pos.right = t.firstLiveFromStart()
+		pos.right = nextSequenceItem(t.firstLiveFromStart())
 	}
 	t.deleteText(txn, &pos, length, nil)
 }
@@ -646,9 +658,11 @@ func (s *attrState) apply(cf *ContentFormat) {
 // ItemTextListPosition. cur holds the formatting state in effect at the cursor
 // (i.e. just before right). It backs the Yjs-faithful formatText algorithm.
 //
-// The insert/format cursors built by findTextPos and ApplyDelta keep left and
-// right on the sequence, never on an attribute in the shared list. Their steps
-// use nextSequenceItem, so origins read from those cursors are not attributes.
+// left and right are items of the text's sequence, or nil: right is the first
+// sequence item after left (after the start for a nil left). An attribute
+// shares the list but is no part of Yjs's ItemTextListPosition, so every
+// cursor built or stepped here skips it (nextSequenceItem), and an origin read
+// off the cursor is never an attribute.
 type itemTextPos struct {
 	left  *Item
 	right *Item
