@@ -121,16 +121,16 @@ func TestUnit_Peer_WriteToConn_FailedWriteKeepsReading(t *testing.T) {
 	assert.False(t, p.inputClosed.Load(), "the read loop must handle what the peer already sent")
 	assert.Empty(t, p.writeCh, "what was queued is dropped")
 	p.wmu.Lock()
-	writeFailed := p.writeFailed
+	queueClosed := p.queueClosed
 	p.wmu.Unlock()
-	assert.True(t, writeFailed, "nothing more is queued for the peer")
+	assert.True(t, queueClosed, "nothing more is queued for the peer")
 
 	deadline, closed := nc.state()
 	assert.False(t, closed, "the connection stays open for the read loop")
 	wait := p.server.failedWriteReadWait()
 	require.Equal(t, closeHandshakeTimeout, wait, "the wait is the closing handshake's")
 	assert.WithinRange(t, deadline, before.Add(wait), after.Add(wait), "the read loop ends within the wait")
-	assert.Equal(t, deadline.UnixNano(), p.readDeadline.Load(), "the read loop keeps this deadline (setReadLoopDeadline)")
+	assert.Equal(t, deadline.UnixNano(), p.failedWriteDeadline.Load(), "the read loop keeps this deadline (setReadLoopDeadline)")
 	assert.Contains(t, logs.String(), `level=WARN msg="write to peer failed`)
 }
 

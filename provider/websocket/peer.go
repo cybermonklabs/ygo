@@ -43,17 +43,16 @@ type peer struct {
 	// needsResync is set (under wmu) when a broadcast is dropped because writeCh
 	// was full under SlowPeerResync. runWriter clears it and sends a full-state
 	// resync once the queue drains, so the peer converges without a reconnect.
-	needsResync       bool
-	queueClosed       bool          // set under wmu when the frame cap or byte budget closes the peer; later frames are dropped unlogged
-	writeFailed       bool          // set under wmu when a write to the peer failed while the read loop took its input; later frames are dropped (see writeToConn)
-	closeCode         int           // #104: WS close code queued via enqueueClose or sent for a cancel cause (0 = none); see closingLocked
-	closeReason       string        // #104: WS close reason accompanying closeCode
-	limiter           *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
-	readOnly          bool          // sync updates and awareness do not change the room; awareness gets an empty response
-	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
-	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on. A failed write does not set it (see writeToConn)
-	closeSent         atomic.Bool   // a close frame was written to the peer; see lingerClose
-	readDeadline      atomic.Int64  // the read deadline a failed write set, in Unix nanoseconds (0 = none); the read loop keeps it (see setReadLoopDeadline)
+	needsResync         bool
+	queueClosed         bool          // set under wmu when the frame cap or byte budget closes the peer, or a write to it fails while the read loop takes its input (stopWriting); later frames are dropped unlogged
+	closeCode           int           // #104: WS close code queued via enqueueClose or sent for a cancel cause (0 = none); see closingLocked
+	closeReason         string        // #104: WS close reason accompanying closeCode
+	limiter             *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
+	readOnly            bool          // sync updates and awareness do not change the room; awareness gets an empty response
+	hocuspocusFraming   bool          // #104: docName-prefixed framing for this connection
+	inputClosed         atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on. A failed write does not set it (see writeToConn)
+	closeSent           atomic.Bool   // a close frame was written to the peer; see lingerClose
+	failedWriteDeadline atomic.Int64  // the read deadline a failed write set, in Unix nanoseconds (0 = none); the read loop keeps it (see setReadLoopDeadline)
 	// ctx is the request context ServeHTTP served this connection on, which
 	// Server.OnTokenAuthContext receives.
 	ctx context.Context
@@ -1027,9 +1026,9 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 		// Guard against sending to a closed channel: check p.closed under
 		// wmu before attempting the channel send. handleDisconnect sets closed
 		// under wmu before closing writeCh, so this is race-free. A closing
-		// peer, or one whose write failed (writeFailed), is skipped too.
+		// peer is skipped too (closingLocked).
 		other.wmu.Lock()
-		if other.closed || other.queueClosed || other.closingLocked() || other.writeFailed {
+		if other.closed || other.queueClosed || other.closingLocked() {
 			other.wmu.Unlock()
 			continue
 		}
@@ -1057,11 +1056,11 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 
 // write enqueues a raw binary message for delivery to this peer via the
 // per-peer writer goroutine. H2: skips the write if the peer has already
-// been marked closed, is closing (closingLocked), or its write failed
-// (writeFailed). If the queue is full the peer is disconnected: a dropped
-// handshake reply (sendSync / sendAwareness) leaves the remote peer hung
-// waiting for a response it will never receive. Closing the connection
-// forces a reconnect-and-resync, matching the broadcast contract.
+// been marked closed, or is closing (closingLocked). If the queue is
+// full the peer is disconnected: a dropped handshake reply (sendSync /
+// sendAwareness) leaves the remote peer hung waiting for a response it will
+// never receive. Closing the connection forces a reconnect-and-resync,
+// matching the broadcast contract.
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
@@ -1072,7 +1071,7 @@ func (p *peer) write(data []byte) {
 // writeLocked is write with wmu held, leaving handshake frames outside the
 // byte budget.
 func (p *peer) writeLocked(data []byte, handshake bool) {
-	if p.closed || p.queueClosed || p.closingLocked() || p.writeFailed {
+	if p.closed || p.queueClosed || p.closingLocked() {
 		return
 	}
 	if full := p.enqueueLocked(data, "direct send", handshake); full {
@@ -1213,20 +1212,20 @@ func (p *peer) writeToConn(data []byte) bool {
 // stopWriting ends the writer's work for a peer whose write failed with err
 // while the read loop still takes its input, and gives the read loop
 // failedWriteReadWait at most to finish. Nothing more is queued for the peer
-// (writeFailed), and what is queued is dropped until handleDisconnect closes
+// (queueClosed), and what is queued is dropped until handleDisconnect closes
 // writeCh, as after a close frame (see writeToConn). The read deadline is
 // stored before it is set, so the read loop keeps it (setReadLoopDeadline),
 // and is set on the net.Conn, whose methods any goroutine may call, since
 // gorilla leaves its own SetReadDeadline to the read loop. The warning is
 // logged once the deadline is in place. A deadline that cannot be set closes
-// the connection, as a failed write did before.
+// the connection.
 func (p *peer) stopWriting(err error) {
 	p.wmu.Lock()
-	p.writeFailed = true
+	p.queueClosed = true
 	p.wmu.Unlock()
 	wait := p.server.failedWriteReadWait()
 	deadline := time.Now().Add(wait)
-	p.readDeadline.Store(deadline.UnixNano())
+	p.failedWriteDeadline.Store(deadline.UnixNano())
 	if derr := p.conn.NetConn().SetReadDeadline(deadline); derr != nil {
 		p.server.log().Warn("write to peer failed; closing", "room", p.roomName, "err", err)
 		p.closeConn()
@@ -1251,7 +1250,7 @@ func (p *peer) setReadLoopDeadline(t time.Time) error {
 	if err := p.conn.SetReadDeadline(t); err != nil {
 		return err
 	}
-	if d := p.readDeadline.Load(); d != 0 {
+	if d := p.failedWriteDeadline.Load(); d != 0 {
 		return p.conn.SetReadDeadline(time.Unix(0, d))
 	}
 	return nil

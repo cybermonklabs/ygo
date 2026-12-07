@@ -50,8 +50,10 @@ func (s *Server) safeHook(name string, fn func()) {
 
 // defaultPeerWriteTimeout is the deadline on one WebSocket write when
 // Server.PeerWriteTimeout is not set. A peer that stops reading is detected
-// and disconnected within this window, so a slow reader cannot block the
-// broadcast loop for every other peer.
+// within this window and nothing more is written to it, so a slow reader
+// cannot block the broadcast loop for every other peer. A peer that stays
+// connected can keep its place in its room until the later read deadline a
+// failed write sets (failedWriteReadWait).
 const defaultPeerWriteTimeout = 10 * time.Second
 
 // defaultCloseFrameTimeout is the deadline on the close frame sent for a

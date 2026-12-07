@@ -68,7 +68,7 @@ func TestInteg_WriterExit_ALeavingPeersLastUpdateIsAppliedAfterAFailedWrite(t *t
 	sendSync(t, leaving, ygsync.EncodeUpdate(last))
 	require.NoError(t, leaving.WriteControl(gws.CloseMessage,
 		gws.FormatCloseMessage(gws.CloseGoingAway, ""), time.Now().Add(closeReadWait)))
-	require.NoError(t, leaving.UnderlyingConn().Close())
+	require.NoError(t, leaving.NetConn().Close())
 
 	// The staying peer's edits are broadcast to the leaving one until a write
 	// to it fails: the first can still go out, to a connection the peer has
