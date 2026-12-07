@@ -1,3 +1,18 @@
+## v1.55.1-legion.14
+
+This release fixes text positions next to an attribute. There are no wire
+format or API changes.
+
+### Fixed: text positions next to an attribute
+
+Yjs keeps the attributes of a `Y.XmlText` or `Y.Text` (set with
+`setAttribute`, the empty key included) out of the text. ygo holds them in the
+same list as the text and counted them as characters: Yjs's XML text `ab`
+with `lang=en` had length 3 here, `Insert(1, "X")` gave `Xab`, and a Yjs peer
+read the inserted character as the new value of `lang`. `Len`, inserts,
+formatting and `ApplyDelta`'s insert and format steps now skip attributes as
+Yjs does, so the same insert gives `aXb` on both sides and `lang` stays `en`.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

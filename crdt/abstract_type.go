@@ -53,7 +53,7 @@ type abstractType struct {
 	doc     *Doc
 	start   *Item
 	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
-	length  int              // logical length (non-deleted, countable items only)
+	length  int              // logical length: live items that countsInLength, so never a map entry
 	item    *Item            // the Item containing this type when nested
 	owner   sharedType       // back-pointer to the concrete wrapper
 	name    string           // root type name; used during V1 update encoding

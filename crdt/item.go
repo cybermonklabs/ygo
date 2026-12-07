@@ -77,6 +77,27 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// countsInLength reports whether item, while it is live, adds its length to
+// its parent's: a countable item of the parent's sequence. A map entry
+// (ParentSub non-nil, the empty key included) shares the parent's linked list
+// but, as in Yjs, is no part of its sequence, so it is never a length unit.
+// integrate and delete read this, so increments and decrements use the same
+// definition of a sequence item.
+func (item *Item) countsInLength() bool {
+	return item.ParentSub == nil && item.Content.IsCountable()
+}
+
+// nextSequenceItem returns item, or the first item right of it, that belongs
+// to its parent's sequence (ParentSub nil), or nil. Yjs keeps map entries out
+// of the sequence list, so a text cursor, neighbour or origin read off the
+// shared list must step over them.
+func nextSequenceItem(item *Item) *Item {
+	for item != nil && item.ParentSub != nil {
+		item = item.Right
+	}
+	return item
+}
+
 // strPtr returns a pointer to a copy of s — used when setting a map key so the
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
@@ -89,7 +110,7 @@ func strPtr(s string) *string { return &s }
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset uint64) {
-	if item.Parent != nil && !item.Deleted && item.Content.IsCountable() &&
+	if item.Parent != nil && !item.Deleted && item.countsInLength() &&
 		item.Content.Len()-offset > uint64(int(^uint(0)>>1)-item.Parent.length) {
 		panic("crdt: content length exceeds native positions")
 	}
@@ -290,15 +311,21 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// is not known here) we conservatively clear all markers.
 	// The hint is one-shot for whichever item integrates next: a non-countable
 	// insert (ContentMove) must not leave it for a later, unrelated insert.
+	// A map entry has no position, so it changes neither length nor markers.
 	hint := item.Parent.insertHint
 	item.Parent.insertHint = 0
-	if !item.Deleted && item.Content.IsCountable() {
+	if !item.Deleted && item.countsInLength() {
 		length := nativeContentLen(item.Content)
 		item.Parent.length += length
 		if item.Right != nil {
 			if hint > 0 {
-				if l := item.Left; l != nil && (l.Deleted || !l.Content.IsCountable()) {
-					item.Parent.dropUncountedMarkersAt(hint)
+				// A marker at hint on an item renderedStep gives no position may
+				// sit on either side of this item when its left neighbour has no
+				// position either (dropUncountedMarkersAt).
+				if l := item.Left; l != nil {
+					if countable, _, _ := item.Parent.renderedStep(l); !countable {
+						item.Parent.dropUncountedMarkersAt(hint)
+					}
 				}
 				item.Parent.updateMarkerChanges(hint, length)
 			} else {
@@ -538,7 +565,7 @@ func (item *Item) delete(txn *Transaction) {
 			noteFormatting(txn, current.Parent)
 			current.Parent.fmtGen++
 		}
-		if current.Parent != nil && current.Content.IsCountable() {
+		if current.Parent != nil && current.countsInLength() {
 			current.Parent.length -= nativeContentLen(current.Content)
 			if !txn.Local {
 				current.Parent.clearMarkers()

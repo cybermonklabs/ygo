@@ -453,7 +453,7 @@ func (t *abstractType) deleteText(txn *Transaction, pos *itemTextPos, length int
 				keptContent = true
 			}
 		}
-		pos.left, pos.right = item, item.Right
+		pos.left, pos.right = item, nextSequenceItem(item.Right)
 	}
 	if t.hasFormatting && start != nil {
 		cleanupDeleteGap(txn, start, pos.right, firstLive, cur)
@@ -645,6 +645,10 @@ func (s *attrState) apply(cf *ContentFormat) {
 // itemTextPos is a cursor into a YText's item list, mirroring Yjs JS's
 // ItemTextListPosition. cur holds the formatting state in effect at the cursor
 // (i.e. just before right). It backs the Yjs-faithful formatText algorithm.
+//
+// The insert/format cursors built by findTextPos and ApplyDelta keep left and
+// right on the sequence, never on an attribute in the shared list. Their steps
+// use nextSequenceItem, so origins read from those cursors are not attributes.
 type itemTextPos struct {
 	left  *Item
 	right *Item
@@ -666,7 +670,7 @@ func (p *itemTextPos) forward() {
 		p.index += nativeContentLen(p.right.Content)
 	}
 	p.left = p.right
-	p.right = p.right.Right
+	p.right = nextSequenceItem(p.right.Right)
 }
 
 // advance moves the cursor forward by exactly n countable units from wherever
@@ -694,7 +698,7 @@ func (p *itemTextPos) advance(txn *Transaction, n int) {
 			count -= itemLen
 		}
 		p.left = p.right
-		p.right = p.right.Right
+		p.right = nextSequenceItem(p.right.Right)
 	}
 }
 
@@ -717,6 +721,8 @@ func updateAttr(attrs Attributes, cf *ContentFormat) {
 // (a convergence divergence, the text-path mirror of the array Push fix). left
 // is the live neighbour from leftNeighbourAt (nil = document head); the returned
 // anchor is the last adjacent tombstone (or the original left when none).
+// Attributes in between are stepped over and never become the anchor: Yjs's
+// cursor never meets them.
 //
 // In formatted text it also skips live markers that restate the attributes in
 // effect at left, as minimizeAttributeChanges does with an inheriting insert's
@@ -730,7 +736,7 @@ func (t *abstractType) skipDeletedForTextAnchor(left *Item) (*Item, *attrState) 
 	if left != nil {
 		next = left.Right
 	}
-	for next != nil {
+	for next = nextSequenceItem(next); next != nil; next = nextSequenceItem(next.Right) {
 		if !next.Deleted {
 			if !t.hasFormatting {
 				break
@@ -748,7 +754,6 @@ func (t *abstractType) skipDeletedForTextAnchor(left *Item) (*Item, *attrState) 
 			}
 		}
 		left = next
-		next = next.Right
 	}
 	return left, attrs
 }
@@ -820,7 +825,7 @@ func (t *abstractType) findTextPos(txn *Transaction, index int) *itemTextPos {
 	// runs its loop for count<=0 and returns right=t.start unconditionally).
 	if !t.disableMarkers && !t.hasFormatting {
 		if index <= 0 {
-			return &itemTextPos{right: t.start}
+			return &itemTextPos{right: nextSequenceItem(t.start)}
 		}
 		left, offset := t.leftNeighbourAt(index)
 		if offset > 0 {
@@ -832,9 +837,9 @@ func (t *abstractType) findTextPos(txn *Transaction, index int) *itemTextPos {
 		}
 		pos := &itemTextPos{left: left, index: pidx}
 		if left != nil {
-			pos.right = left.Right
+			pos.right = nextSequenceItem(left.Right)
 		} else {
-			pos.right = t.start
+			pos.right = nextSequenceItem(t.start)
 		}
 		return pos
 	}
@@ -845,10 +850,10 @@ func (t *abstractType) findTextPos(txn *Transaction, index int) *itemTextPos {
 			if offset > 0 {
 				splitItem(txn, left, uint64(offset))
 			}
-			return &itemTextPos{left: left, right: left.Right, index: index, cur: cur}
+			return &itemTextPos{left: left, right: nextSequenceItem(left.Right), index: index, cur: cur}
 		}
 	}
-	pos := &itemTextPos{right: t.start}
+	pos := &itemTextPos{right: nextSequenceItem(t.start)}
 	pos.advance(txn, index)
 	return pos
 }
@@ -953,6 +958,8 @@ func (t *abstractType) insertText(txn *Transaction, pos *itemTextPos, content Co
 	negated := t.insertAttributes(txn, pos, keys, attrs)
 
 	origin, _ := itemOrigins(pos.left, t)
+	// pos.right is the first sequence item after pos.left (see itemTextPos),
+	// never an attribute.
 	var originRight *ID
 	if pos.right != nil {
 		id := pos.right.ID
@@ -985,8 +992,11 @@ func (t *abstractType) insertText(txn *Transaction, pos *itemTextPos, content Co
 
 // itemOrigins returns the origin and originRight IDs for a new item to be
 // inserted immediately after left. Handles ContentFormat items (Len == 0)
-// correctly: their origin clock equals their own ID clock.
+// correctly: their origin clock equals their own ID clock. originRight is the
+// first sequence item after left, as Yjs's cursor gives it: an attribute in
+// between would make a Yjs peer read the new item as a value of that key.
 func itemOrigins(left *Item, t *abstractType) (origin, originRight *ID) {
+	right := t.start
 	if left != nil {
 		n := left.Content.Len()
 		var clock uint64
@@ -996,12 +1006,10 @@ func itemOrigins(left *Item, t *abstractType) (origin, originRight *ID) {
 			clock = left.ID.Clock
 		}
 		origin = &ID{Client: left.ID.Client, Clock: clock}
-		if left.Right != nil {
-			id := left.Right.ID
-			originRight = &id
-		}
-	} else if t.start != nil {
-		id := t.start.ID
+		right = left.Right
+	}
+	if right = nextSequenceItem(right); right != nil {
+		id := right.ID
 		originRight = &id
 	}
 	return
@@ -1201,7 +1209,7 @@ func (txt *YText) ApplyDelta(txn *Transaction, delta []Delta) {
 	// pos starts at index 0 — equivalent to t.findTextPos(txn, 0), just
 	// without that call's marker-lookup machinery for a position we already
 	// know statically.
-	pos := &itemTextPos{right: t.start}
+	pos := &itemTextPos{right: nextSequenceItem(t.start)}
 	for _, d := range delta {
 		switch d.Op {
 		case DeltaOpInsert:

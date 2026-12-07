@@ -320,7 +320,7 @@ func cleanupYTextFormatting(txn *Transaction, t *abstractType) {
 	startAttrs := fmtAttrs{}
 	cur := fmtAttrs{}
 	for end := t.start; end != nil; end = end.Right {
-		if end.Deleted {
+		if end.Deleted || end.ParentSub != nil {
 			continue
 		}
 		if cf, ok := end.Content.(*ContentFormat); ok {

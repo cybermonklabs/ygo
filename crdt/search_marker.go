@@ -35,6 +35,10 @@ type searchMarker struct {
 //
 // Move-rendering model (identical to yarray.go's cold walks):
 //   - deleted item → contributes nothing.
+//   - a map entry (ParentSub non-nil, the empty key included) → contributes
+//     nothing: it shares the type's linked list, but Yjs keeps it in the
+//     type's map, out of the sequence, so it is no position, length unit or
+//     marker anchor (an attribute of a text or XML element).
 //   - a ContentMove that is the current WINNER for its target (target resolvable,
 //     target.MovedBy == this move, target live) → renders the target's values at
 //     this position; contributes target.Content.Len(), renderAt = target. A
@@ -46,9 +50,10 @@ type searchMarker struct {
 //   - otherwise → contributes Content.Len(), renderAt nil.
 //
 // YText has no moves and never sets MovedBy, so the move branches are inert for
-// text: the function collapses to "deleted/non-countable → 0, else Content.Len()".
+// text: the function collapses to "deleted/map entry/non-countable → 0, else
+// Content.Len()".
 func (t *abstractType) renderedStep(item *Item) (countable bool, n int, renderAt *Item) {
-	if item == nil || item.Deleted {
+	if item == nil || item.Deleted || item.ParentSub != nil {
 		return false, 0, nil
 	}
 	if cm, ok := item.Content.(*ContentMove); ok {

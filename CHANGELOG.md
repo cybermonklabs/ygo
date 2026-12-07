@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.14] — 2026-12-07
+
+### Fixed
+
+- **A text attribute is no longer a text position.** A `YXmlText` or
+  `YText` holding an attribute a Yjs peer set (`setAttribute`, the empty key
+  included) counted it in `Len` and in every index, and could anchor a new
+  character on an attribute, which a Yjs peer then read as the attribute's new
+  value: Yjs's XML text `ab` with `lang=en` had length 3, and `Insert(1, "X")`
+  gave `Xab` here and `lang=X` in Yjs. Inserts, formatting and `ApplyDelta`'s
+  insert and format steps now skip attributes as Yjs does. No wire format or
+  API changes.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),
