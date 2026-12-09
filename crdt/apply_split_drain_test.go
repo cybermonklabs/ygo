@@ -409,6 +409,7 @@ func TestUnit_ApplyBudget_ARefusedSplitInADrainParksTheItemBackWhole(t *testing.
 				if got := doc.GetText("t").ToString(); got != base+"A" {
 					t.Fatalf("the document reads %q, want the run it found and the fill's own character", got)
 				}
+				requireDrainLinksSound(t, doc)
 			})
 
 			t.Run("the apply's own split", func(t *testing.T) {
@@ -441,6 +442,7 @@ func TestUnit_ApplyBudget_ARefusedSplitInADrainParksTheItemBackWhole(t *testing.
 				if got := parkedShape(legal); got != legalQueue {
 					t.Fatalf("the taken-back drain left the queue as\n%s\nwant\n%s", got, legalQueue)
 				}
+				requireDrainLinksSound(t, legal)
 
 				forbidden := guardedParked(t, base)
 				forbidden.SetAllowedRoots(onlyText)
