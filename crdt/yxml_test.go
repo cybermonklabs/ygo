@@ -259,6 +259,62 @@ func TestUnit_YXmlElement_Observe(t *testing.T) {
 	assert.Equal(t, 1, calls)
 }
 
+func TestUnit_YXmlElement_Observe_KeysChanged(t *testing.T) {
+	type edit = func(*Transaction, *YXmlElement)
+	child := func(txn *Transaction, e *YXmlElement) { e.InsertText(txn, 0, NewYXmlText()) }
+	attribute := func(key string) edit {
+		return func(txn *Transaction, e *YXmlElement) { e.SetAttribute(txn, key, "x") }
+	}
+	class, id, level, blockID := attribute("class"), attribute("id"), attribute("level"), attribute("blockId")
+	for _, tc := range []struct {
+		name  string
+		edits []edit
+		want  map[string]struct{}
+	}{
+		{"a child", []edit{child}, map[string]struct{}{"": {}}},
+		{"a child, then an attribute", []edit{child, class}, map[string]struct{}{"": {}, "class": {}}},
+		{"an attribute, then a child", []edit{class, child}, map[string]struct{}{"": {}, "class": {}}},
+		{"four distinct keys with repeats", []edit{child, class, id, level, class, child}, map[string]struct{}{"": {}, "class": {}, "id": {}, "level": {}}},
+		{"five distinct keys with repeats", []edit{child, class, id, level, class, blockID, class, blockID, child}, map[string]struct{}{"": {}, "class": {}, "id": {}, "level": {}, "blockId": {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := newTestDoc(1)
+			frag := doc.GetXmlFragment("root")
+			elem := NewYXmlElement("div")
+			doc.Transact(func(txn *Transaction) { frag.Insert(txn, 0, elem) })
+			var events []YXmlEvent
+			elem.Observe(func(e YXmlEvent) { events = append(events, e) })
+
+			doc.Transact(func(txn *Transaction) {
+				for _, apply := range tc.edits {
+					apply(txn, elem)
+				}
+			})
+
+			require.Len(t, events, 1)
+			assert.Equal(t, tc.want, events[0].KeysChanged)
+		})
+	}
+	t.Run("one element's attribute is not another element's change", func(t *testing.T) {
+		doc := newTestDoc(1)
+		frag := doc.GetXmlFragment("root")
+		first, second := NewYXmlElement("div"), NewYXmlElement("div")
+		doc.Transact(func(txn *Transaction) { frag.Insert(txn, 0, first, second) })
+		var firstKeys, secondKeys map[string]struct{}
+		first.Observe(func(event YXmlEvent) { firstKeys = event.KeysChanged })
+		second.Observe(func(event YXmlEvent) { secondKeys = event.KeysChanged })
+
+		doc.Transact(func(txn *Transaction) {
+			first.InsertText(txn, 0, NewYXmlText())
+			first.SetAttribute(txn, "class", "first")
+			second.InsertText(txn, 0, NewYXmlText())
+		})
+
+		assert.Equal(t, map[string]struct{}{"": {}, "class": {}}, firstKeys)
+		assert.Equal(t, map[string]struct{}{"": {}}, secondKeys)
+	})
+}
+
 // ── YXmlElement.ToXML ─────────────────────────────────────────────────────────
 
 func TestUnit_YXmlElement_ToXML_Empty(t *testing.T) {
