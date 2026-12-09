@@ -603,6 +603,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	// Same panic recovery as applyV1Txn — guard against crafted V2 updates
 	// that force a Splice on non-splittable content types.
 	applying := false
+	defer txn.endJudgedOrigin()
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = recoveredApplyErr(r)
@@ -627,6 +628,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 		retErr = endRemoteApply(txn, retErr)
 	}()
+	txn.selectJudgedOrigin()
 
 	dec, err := newV2Decoder(update)
 	if err != nil {
@@ -814,7 +816,9 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		return err
 	}
 
-	return nil
+	// The document's apply check judges what the update left, before the
+	// drain, as in the V1 apply (checkApply).
+	return checkApply(txn)
 }
 
 func decodeItemV2(dec *v2Decoder, doc *Doc, client ClientID, clock uint64, info byte) (*Item, uint64, error) {
@@ -1083,21 +1087,18 @@ func decodeTypeContentV2(dec *v2Decoder, doc *Doc, typeRef byte) (*abstractType,
 	case 0: // YArray
 		arr := &YArray{}
 		arr.doc = doc
-		arr.itemMap = make(map[string]*Item)
 		arr.owner = arr
 		return &arr.abstractType, nil
 
 	case 1: // YMap
 		m := &YMap{}
 		m.doc = doc
-		m.itemMap = make(map[string]*Item)
 		m.owner = m
 		return &m.abstractType, nil
 
 	case 2: // YText
 		txt := &YText{}
 		txt.doc = doc
-		txt.itemMap = make(map[string]*Item)
 		txt.owner = txt
 		return &txt.abstractType, nil
 
@@ -1113,7 +1114,6 @@ func decodeTypeContentV2(dec *v2Decoder, doc *Doc, typeRef byte) (*abstractType,
 	case 4: // YXmlFragment
 		frag := &YXmlFragment{}
 		frag.doc = doc
-		frag.itemMap = make(map[string]*Item)
 		frag.owner = frag
 		return &frag.abstractType, nil
 
