@@ -12,11 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Doc.SetJudgedOrigins`: choose remote applies that keep a rollback journal
   and run the document's bounds and apply check; other origins remain unbounded.
 - `Doc.SetGuardedParking`, `Doc.ApplyGuardedUpdateV1`, `GuardedLanding`,
-  `RefusedItemsError` and `Doc.OnGuardedRefused`: keep judged parked structs
-  out of ordinary drains and all state encodes, and judge them in a separate
-  transaction when their predecessors arrive. Refused items and their children
-  are dropped; survivors are retried once. `LoggedUpdate.Guarded` and
-  `PendingStats.Guarded` report the guarded queue separately.
+  `RefusedItemsError`, `Doc.OnGuardedRefused` and `Doc.OnGuardedCommit`: keep
+  judged parked structs out of ordinary drains and all state encodes, and judge
+  only ready dependency-closed groups in a separate transaction when their
+  predecessors arrive, preserving each parked struct's original allowed-roots
+  restrictions. Newly ready ordinary pending structs and deletions retry in a
+  separate follow-up phase after the landing's observers. Refused items and
+  their children are dropped; survivors are retried once. `LoggedUpdate.Guarded`
+  and `PendingStats.Guarded` report the guarded queue separately.
 - `ApplyView.Inserted`, `InsertedItem` and `ApplyView.Deleted`: read inserted
   items and deletion state inside the apply check, without scanning old content.
 - `CutUpdateV1` and `ClockRange`: cut client-clock ranges from a V1 update,

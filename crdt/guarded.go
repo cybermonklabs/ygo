@@ -15,8 +15,26 @@ type GuardedLanding struct {
 	// after-transaction observers run. It is nil when nothing commits.
 	// Observers must treat it as read-only. The library does not mutate it
 	// after publication and reuses the commit's OnUpdate bytes when present.
-	Update  []byte
-	parents map[ID]ID
+	Update       []byte
+	parents      map[ID]ID
+	source       *guardedQueue
+	refusedRoots []ID
+}
+
+func (l *GuardedLanding) refuseRoot(id ID) {
+	l.refusedRoots = append(l.refusedRoots, id)
+}
+
+// attachParkedRoots copies each guarded struct's original parking sender's
+// allowed-roots list onto its freshly decoded landing counterpart.
+func (l *GuardedLanding) attachParkedRoots(pending, group []*Item) {
+	for _, list := range [][]*Item{pending, group} {
+		for _, it := range list {
+			if src := l.source.find(it.ID); src != nil && len(src.parkedRoots) > 0 {
+				it.parkedRoots = src.parkedRoots
+			}
+		}
+	}
 }
 
 // RefusedItemsError identifies the items an apply check refuses. Items names
@@ -69,9 +87,46 @@ func (d *Doc) OnGuardedRefused(fn func(items []ID, cause error)) {
 	d.onGuardedRefused = fn
 }
 
+// OnGuardedCommit registers a callback that fires after every committed
+// guarded landing or post-landing ordinary pending retry that changes the
+// document, with its immutable V1 diff and transaction origin. It runs outside
+// the document lock after OnUpdate observers. Ordinary transactions neither
+// encode for nor snapshot this observer list. Returns a concurrent-safe
+// unsubscribe function.
+func (d *Doc) OnGuardedCommit(fn func(update []byte, origin any)) func() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.subIDGen++
+	id := d.subIDGen
+	d.onGuardedCommit = append(d.onGuardedCommit, updateSub{id: id, fn: fn})
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for i, s := range d.onGuardedCommit {
+			if s.id == id {
+				d.onGuardedCommit = append(d.onGuardedCommit[:i], d.onGuardedCommit[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
 // guardedRestoreOrigin marks a restore's observer phase even before the
 // document enables guarded parking for subsequent page applies.
 type guardedRestoreOrigin struct{}
+
+// guardedPendingRetryOrigin marks the separate ordinary pending retry phase
+// that follows a guarded landing which supplied clocks for ordinary pending
+// structs or deletions. It follows normal SetJudgedOrigins rules.
+type guardedPendingRetryOrigin struct{}
+
+func isGuardedCommitOrigin(origin any) bool {
+	if landing, ok := origin.(*GuardedLanding); ok && landing != nil {
+		return true
+	}
+	_, retry := origin.(guardedPendingRetryOrigin)
+	return retry
+}
 
 // ApplyGuardedUpdateV1 restores structs stored with guarded markers. It queues
 // them without applying them, then runs a judged landing for any ready content
@@ -284,16 +339,60 @@ func guardedUpdate(txn *Transaction) []byte {
 }
 
 // afterGuardedObservers waits for all overlapping observer phases, including
-// reentrant transactions, before landing. Another writer can commit meanwhile;
-// landGuarded rechecks under the lock and never overtakes its observers.
+// reentrant transactions, before running follow-up guarded phases. Another
+// writer can commit meanwhile; each follow-up rechecks under the lock and
+// never overtakes its observers.
 func (d *Doc) afterGuardedObservers() {
 	d.mu.Lock()
 	d.guardedObservers--
-	ready := d.guardedObservers == 0 && d.guarded.ready(d.store)
+	if d.guardedObservers != 0 {
+		d.mu.Unlock()
+		return
+	}
+	retryOrdinary := d.guardedDrainNeeded && d.ordinaryPendingReady()
+	if !retryOrdinary {
+		d.guardedDrainNeeded = false
+	}
+	landReady := !retryOrdinary && d.guarded.ready(d.store)
 	d.mu.Unlock()
-	if ready {
+	if retryOrdinary {
+		d.retryOrdinaryPendingAfterLanding()
+		return
+	}
+	if landReady {
 		d.landGuarded()
 	}
+}
+
+func (d *Doc) ordinaryPendingReady() bool {
+	s := d.store
+	if s.retryable() {
+		return true
+	}
+	for client := range s.pendingDsMoved {
+		if ranges := s.pendingDs.clients[client]; len(ranges) > 0 && s.NextClock(client) > ranges[0].Clock {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Doc) retryOrdinaryPendingAfterLanding() {
+	d.Transact(func(txn *Transaction) {
+		if d.guardedObservers != 1 || !d.guardedDrainNeeded {
+			return
+		}
+		d.guardedDrainNeeded = false
+		if !d.ordinaryPendingReady() {
+			return
+		}
+		txn.Local = false
+		// Empty V1 update runs the normal remote-apply drain path under
+		// SetJudgedOrigins semantics: unjudged when the selector excludes
+		// this origin (preserving moves/subdocuments), judged/checked when no
+		// selector is set or the selector returns true.
+		_ = applyV1Txn(txn, []byte{0, 0})
+	}, guardedPendingRetryOrigin{})
 }
 
 func (d *Doc) landGuarded() {
@@ -306,43 +405,182 @@ func (d *Doc) landGuarded() {
 			return
 		}
 		txn.Local = false
-		// Only guarded structs belong to this check; ordinary pending content
-		// remains for an ordinary apply's drain.
+		// Only guarded structs belong to this check; newly ready ordinary
+		// pending work is retried in its own phase after this commit's
+		// observers finish.
 		txn.apply.noPendingRetry = true
-		d.guarded = d.guarded.withoutHeld(d.store)
-		for range 2 {
-			q := d.guarded
-			if q == nil {
+		q := d.guarded.withoutHeld(d.store)
+		d.guarded = q
+		if q == nil {
+			return
+		}
+		// Allow up to one drop-and-retry for parked-root refusals plus one for
+		// apply-check RefusedItemsError (at most three apply attempts).
+		rootDropped, checkDropped := false, false
+		for range 3 {
+			ready, blocked := q.partitionReady(d.store)
+			if ready == nil {
+				d.guarded = blocked
+				if blocked != nil {
+					blocked.force = false
+					blocked.setWait(d.store)
+				}
 				return
 			}
-			d.guarded = nil
+			d.guarded = blocked
 			origin.parents = make(map[ID]ID)
-			err := applyV1Txn(txn, q.update())
+			origin.source = ready
+			origin.refusedRoots = nil
+			err := applyV1Txn(txn, ready.update())
+			origin.source = nil
 			if err == nil {
+				if d.guarded != nil {
+					d.guarded.force = false
+					d.guarded.setWait(d.store)
+				}
+				if d.ordinaryPendingReady() {
+					d.guardedDrainNeeded = true
+				}
 				return
 			}
-			var rejection *RefusedItemsError
-			if !errors.As(err, &rejection) || rejection == nil || len(rejection.Items) == 0 {
+			var dropIDs []ID
+			if len(origin.refusedRoots) > 0 && !rootDropped {
+				dropIDs = origin.refusedRoots
+				rootDropped = true
+			} else {
+				var rejection *RefusedItemsError
+				if errors.As(err, &rejection) && rejection != nil && len(rejection.Items) > 0 && !checkDropped {
+					dropIDs = rejection.Items
+					checkDropped = true
+				}
+			}
+			if len(dropIDs) == 0 {
 				d.guarded = q
 				q.force = false
 				q.setWait(d.store)
 				return
 			}
-			remaining, dropped := q.without(rejection.Items, origin.parents, d.store)
+			remaining, dropped := q.without(dropIDs, origin.parents, d.store)
 			refused = append(refused, dropped...)
 			cause = err
 			notify = d.onGuardedRefused
-			d.guarded = remaining
+			q = remaining
+			d.guarded = q
 			// A whole-apply refusal leaves no observer-visible change. The retry
 			// starts a fresh journal at exactly that same state.
 			txn.boundedApply = nil
 			txn.refused = false
 			txn.guardedNew = nil
+			if q == nil {
+				return
+			}
 		}
+		// Exhausted retries after dropping refused items: keep remaining items
+		// guarded and re-arm wait thresholds.
+		d.guarded = q
+		q.force = false
+		q.setWait(d.store)
 	}, origin)
 	if len(refused) > 0 && notify != nil {
 		notify(refused, cause)
 	}
+}
+
+// partitionReady splits q into the dependency-closed subset whose clocks and
+// cross-client references are satisfied by s plus earlier ready items in q,
+// and the remaining blocked structs. It reuses waiterQueue and the same four
+// readiness checks as updateSplitter.blocker / itemFutureDep.
+func (q *guardedQueue) partitionReady(s *StructStore) (ready, blocked *guardedQueue) {
+	if q == nil || q.count == 0 {
+		return nil, nil
+	}
+	held := make(StateVector, len(q.clients))
+	cursor := make(map[ClientID]int, len(q.clients))
+	waiting := make(map[ClientID]waiterQueue)
+	work := make([]ClientID, 0, len(q.clients))
+	for c := range q.clients {
+		held[c] = s.NextClock(c)
+		work = append(work, c)
+	}
+	knownClock := func(c ClientID) uint64 {
+		if v, ok := held[c]; ok {
+			return v
+		}
+		return s.NextClock(c)
+	}
+	blocker := func(it *Item) (ClientID, uint64, bool) {
+		if it.ID.Clock > knownClock(it.ID.Client) {
+			return it.ID.Client, it.ID.Clock, true
+		}
+		if o := it.Origin; o != nil && o.Clock >= knownClock(o.Client) {
+			return o.Client, o.Clock + 1, true
+		}
+		if o := it.OriginRight; o != nil && o.Clock >= knownClock(o.Client) {
+			return o.Client, o.Clock + 1, true
+		}
+		if p := it.parentID; p != nil && it.Parent == nil && p.Clock >= knownClock(p.Client) {
+			return p.Client, p.Clock + 1, true
+		}
+		return 0, 0, false
+	}
+	for len(work) > 0 {
+		c := work[len(work)-1]
+		work = work[:len(work)-1]
+		items := q.clients[c]
+		i := cursor[c]
+		advanced := false
+		for i < len(items) {
+			it := items[i]
+			if dep, need, waits := blocker(it); waits {
+				// A struct blocked on its own client cannot be unblocked by
+				// advancing another client; register only cross-client waits.
+				if dep != c && need > 0 {
+					wq := waiting[dep]
+					wq.push(waiter{clock: need, client: c})
+					waiting[dep] = wq
+				}
+				break
+			}
+			if end := it.ID.Clock + it.Content.Len(); end > held[c] {
+				held[c] = end
+				advanced = true
+			}
+			i++
+		}
+		cursor[c] = i
+		if advanced {
+			wq := waiting[c]
+			now := held[c]
+			for len(wq) > 0 && wq[0].clock <= now {
+				w := wq.pop()
+				work = append(work, w.client)
+			}
+			if len(wq) == 0 {
+				delete(waiting, c)
+			} else {
+				waiting[c] = wq
+			}
+		}
+	}
+	var rQ, bQ *guardedQueue
+	for c, items := range q.clients {
+		n := cursor[c]
+		if n > 0 {
+			if rQ == nil {
+				rQ = &guardedQueue{clients: make(map[ClientID][]*Item)}
+			}
+			rQ.clients[c] = items[:n]
+			rQ.count += n
+		}
+		if n < len(items) {
+			if bQ == nil {
+				bQ = &guardedQueue{clients: make(map[ClientID][]*Item)}
+			}
+			bQ.clients[c] = items[n:]
+			bQ.count += len(items) - n
+		}
+	}
+	return rQ, bQ
 }
 
 // withoutHeld retires even a guarded encoding whose old dependencies are

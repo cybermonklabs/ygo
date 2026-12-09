@@ -20,17 +20,21 @@ guarded bytes separately; PendingStats.Guarded counts them, and they share
 the ordinary pending structs' MaxPendingItems cap. Parked deletions remain
 ordinary pending deletions.
 
-After a supplying commit's observers finish, ready guarded content is
-applied in its own judged transaction with a `*GuardedLanding` origin.
+After a supplying commit's observers finish, only ready dependency-closed
+guarded content is applied in its own judged transaction with a
+`*GuardedLanding` origin, preserving each queued struct's original sender's
+allowed-roots restrictions. Any ordinary pending structs or deletions whose
+clocks the landing supplied retry in a separate follow-up phase after the
+landing's observers, following the document's `SetJudgedOrigins` rules.
 A `*RefusedItemsError` identifies refused client-clock IDs. The landing
 rolls back, removes those items and their containment descendants, and
 retries the survivors once. `Doc.OnGuardedRefused` reports dropped items
 outside the document lock. A page's immediate apply is still refused whole.
 `Doc.ApplyGuardedUpdateV1` restores stored guarded content through this
-same queue and landing.
-`GuardedLanding.Update` publishes the committed V1 diff before
-after-transaction observers run, without making an ordinary apply encode
-another update.
+same queue and landing. `GuardedLanding.Update` publishes the committed V1
+diff before after-transaction observers run, and `Doc.OnGuardedCommit`
+observes guarded landings and post-landing ordinary pending retries without
+adding observer snapshot work to ordinary transactions.
 
 `CutUpdateV1` divides an update by client-clock ranges, splitting structs at
 range boundaries. The kept update has skips in place of removed structs
@@ -43,11 +47,11 @@ observers are registered and before peers can use the room, so a commit it
 makes is persisted.
 
 Tests: `TestUnit_JudgedOrigins_*`, `TestUnit_GuardedParking_*`,
-`TestUnit_GuardedLanding_*`, `TestUnit_ApplyGuardedUpdate_*`,
-`TestUnit_ApplyView_*`, `TestUnit_CutUpdate_*`,
+`TestUnit_GuardedLanding_*`, `TestUnit_OnGuardedCommit_*`,
+`TestUnit_ApplyGuardedUpdate_*`, `TestUnit_ApplyView_*`, `TestUnit_CutUpdate_*`,
 `TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose`,
-`TestOnRoomReady_ACommitItMakesIsPersisted` and
-`TestALandingIsRelayedToEveryPeer`.
+`TestOnRoomReady_ACommitItMakesIsPersisted`, `TestALandingIsRelayedToEveryPeer`
+and `TestALandingPendingRetryIsPersistedAndRelayedToEveryPeer`.
 
 ## v1.55.1-sami.43
 

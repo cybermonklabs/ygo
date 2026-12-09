@@ -1334,6 +1334,11 @@ func notePark(txn *Transaction, item *Item) {
 		// decide later.
 		return
 	}
+	if len(item.parkedRoots) > 0 {
+		// A guarded landing re-parking an item preserves the original parking
+		// sender's root restrictions rather than replacing them with its own.
+		return
+	}
 	if t := txn.doc.tally(); t != nil && len(t.roots) > 0 {
 		item.parkedRoots = t.roots
 	}
@@ -1370,6 +1375,10 @@ func checkParkedRoot(txn *Transaction, item *Item) {
 	}
 	if t := d.tally(); t != nil {
 		t.root = name
+	}
+	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil {
+		landing.refuseRoot(item.ID)
+		return
 	}
 	panic(rootNotAllowed{})
 }

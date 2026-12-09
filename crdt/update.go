@@ -843,8 +843,10 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
+	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && landing.source != nil {
+		landing.attachParkedRoots(withinUpdatePending, group)
+	}
 	applying = true
-
 	// 2. Integrate them, a one-client update in clock order and the rest in
 	//    Yjs's order, and park what stays blocked.
 	if numClients == 1 {
@@ -873,6 +875,9 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	countDecodedRanges(txn, dsRanges)
 	if err := applyDecodedDeleteSet(txn, ds, dsErr); err != nil {
 		return err
+	}
+	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && len(landing.refusedRoots) > 0 {
+		return ErrRootNotAllowed
 	}
 
 	// 4. The document's apply check judges what the update left, before the

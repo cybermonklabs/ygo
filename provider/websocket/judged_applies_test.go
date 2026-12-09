@@ -132,3 +132,108 @@ func TestALandingIsRelayedToEveryPeer(t *testing.T) {
 		require.True(t, saw, "peer, including the predecessor sender, must receive the landing")
 	}
 }
+func TestALandingPendingRetryIsPersistedAndRelayedToEveryPeer(t *testing.T) {
+	persist := &readyPersistence{stored: make(chan []byte, 16)}
+	s := ygws.NewServerWithPersistence(persist)
+	s.PersistCoalesceWindow = -1
+	s.HocuspocusFraming = true
+	s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
+		d.SetGuardedParking(true)
+		d.SetJudgedOrigins(func(origin any) bool {
+			return origin != "trusted"
+		})
+		d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
+		return nil
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+
+	w := crdt.New(crdt.WithClientID(10), crdt.WithGC(false))
+	p := textUpdate(w, "P")
+	sv1 := w.StateVector()
+	text := w.GetText("t")
+	w.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
+	u := crdt.EncodeStateAsUpdateV1(w, sv1)
+	sv2 := w.StateVector()
+	w.Transact(func(txn *crdt.Transaction) { text.Delete(txn, 1, 1) })
+	delU := crdt.EncodeStateAsUpdateV1(w, sv2)
+
+	// Guard u and park delU as an ordinary pending delete before a second peer joins.
+	sender := hpDial(t, ts, "room", false, crdt.New())
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(u))
+	require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(delU))
+	require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
+	require.Equal(t, 1, s.GetDoc("room").PendingStats().Guarded)
+	require.Equal(t, 1, s.GetDoc("room").PendingStats().DeleteRanges)
+
+	// A second peer joins now, before P arrives: it receives the room's current
+	// state (which excludes guarded u) and must reach "P" (not "PU") once P
+	// triggers the landing + ordinary pending retry, with no further message.
+	lateReplica := crdt.New(crdt.WithGC(false))
+	late := hpDial(t, ts, "room", false, lateReplica)
+	tagsUntilPong(t, late, "room")
+
+	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(p))
+	require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
+
+	// Server doc must have applied both landing and pending delete immediately.
+	require.Equal(t, "P", s.GetDoc("room").GetText("t").ToString())
+	require.Equal(t, 0, s.GetDoc("room").PendingStats().Guarded)
+	require.Equal(t, 0, s.GetDoc("room").PendingStats().DeleteRanges)
+
+	// Late peer must receive both the landing and the retry update and converge
+	// to "P" with no further message.
+	hpSend(t, late, "room", tagPing, nil)
+	for {
+		tag, body, err := hpRead(late, "room", 2*time.Second)
+		require.NoError(t, err)
+		if tag == tagPong {
+			break
+		}
+		if tag == tagSync {
+			kind, upd, err := ygsync.ReadSyncMessage(body)
+			require.NoError(t, err)
+			if kind == ygsync.MsgUpdate {
+				require.NoError(t, crdt.ApplyUpdateV1(lateReplica, upd, nil))
+			}
+		}
+	}
+	require.Equal(t, "P", lateReplica.GetText("t").ToString())
+
+	// Sender must also receive both commits (landing + ordinary retry).
+	senderReplica := crdt.New(crdt.WithGC(false))
+	require.NoError(t, crdt.ApplyUpdateV1(senderReplica, p, nil))
+	hpSend(t, sender, "room", tagPing, nil)
+	for {
+		tag, body, err := hpRead(sender, "room", 2*time.Second)
+		require.NoError(t, err)
+		if tag == tagPong {
+			break
+		}
+		if tag == tagSync {
+			kind, upd, err := ygsync.ReadSyncMessage(body)
+			require.NoError(t, err)
+			if kind == ygsync.MsgUpdate {
+				require.NoError(t, crdt.ApplyUpdateV1(senderReplica, upd, nil))
+			}
+		}
+	}
+	require.Equal(t, "P", senderReplica.GetText("t").ToString())
+
+	// Shutdown drains persistence; replaying persisted updates reproduces "P".
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, s.Shutdown(ctx))
+	persistedDoc := crdt.New(crdt.WithGC(false))
+	for {
+		select {
+		case upd := <-persist.stored:
+			require.NoError(t, crdt.ApplyUpdateV1(persistedDoc, upd, nil))
+		default:
+			goto donePersist
+		}
+	}
+donePersist:
+	require.Equal(t, "P", persistedDoc.GetText("t").ToString())
+}
