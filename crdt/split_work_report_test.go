@@ -242,14 +242,25 @@ func TestUnit_SetSplitWorkReport_SkipsMalformedParkedContentBeforeRunning(t *tes
 	assert.Equal(t, [][]byte{{0, 0}}, updates)
 }
 
-func TestUnit_SetSplitWorkReport_PreCutMergeErrorDoesNotReport(t *testing.T) {
+// This calls addTo directly, so it shows only that addTo returns a merge
+// error without calling the split work report itself. It does not test the
+// exported contract, because no input makes SplitStateAsUpdateV1 return this
+// error: merge rereads only a struct mergeOverlapping cut; every struct it
+// can cut is one readParked read back with decodeStructsV1 from encodeItem's
+// bytes, dropping any that failed; and a cut keeps the struct's client and
+// right origin, names an origin on that client just below its new start, and
+// keeps the rest of content that already decoded once. The exported pre-cut
+// return is tested through sync.EncodeSyncStep2Split, whose step-1 decode
+// fails before it calls SplitStateAsUpdateV1
+// (TestUnit_EncodeSyncStep2Split_UnreadableStep1ReportsNoSplitWork).
+func TestUnit_SetSplitWorkReport_AddToItselfReportsNothing(t *testing.T) {
 	doc := New()
 	calls := 0
 	doc.SetSplitWorkReport(func(int) { calls++ })
 	parent := doc.GetText("t").baseType()
-	// Construct addTo's input directly: readParked would reject the invalid
-	// right origin before addTo ever sees it. Overlap makes merge cut the
-	// second struct and reread it, returning an error before a splitter runs.
+	// Construct addTo's input directly: readParked drops a struct with this
+	// invalid right origin. Overlap makes merge cut the second struct and
+	// reread it, which fails on that origin.
 	p := &parkedMerge{
 		reader: doc,
 		parked: map[ClientID][]*Item{2: {
@@ -260,7 +271,7 @@ func TestUnit_SetSplitWorkReport_PreCutMergeErrorDoesNotReport(t *testing.T) {
 	queues, err := p.addTo(nil, nil)
 	require.ErrorIs(t, err, ErrInvalidUpdate)
 	assert.Nil(t, queues)
-	assert.Zero(t, calls, "preparing parked queues does not run a splitter or emit a report")
+	assert.Zero(t, calls, "addTo itself emits no report")
 }
 
 func TestUnit_SetSplitWorkReport_ReportsAfterRunError(t *testing.T) {

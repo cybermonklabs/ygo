@@ -65,6 +65,42 @@ func TestUnit_ApplySyncMessage_EmptyMsg_ReturnsError(t *testing.T) {
 	require.ErrorIs(t, err, sync.ErrUnexpectedEOF)
 }
 
+func TestUnit_EncodeSyncStep2Split_UnreadableStep1ReportsNoSplitWork(t *testing.T) {
+	// A step-1 message that does not decode is refused before
+	// crdt.SplitStateAsUpdateV1 runs, and that call is what reports split
+	// work, so the document's callback is not called. The readable step-1 at
+	// the end shows the callback was installed all along.
+	doc := newDoc(1, "hello")
+	var reports []int
+	doc.SetSplitWorkReport(func(checks int) { reports = append(reports, checks) })
+	notStep1 := sync.EncodeUpdate(crdt.EncodeStateAsUpdateV1(doc, nil))
+
+	for _, c := range []struct {
+		name  string
+		step1 []byte
+		err   error
+	}{
+		{"empty message", []byte{}, sync.ErrUnexpectedEOF},
+		{"not a step-1", notStep1, sync.ErrUnknownMessage},
+		{"no state vector", []byte{byte(sync.MsgSyncStep1)}, sync.ErrUnexpectedEOF},
+		// The state vector claims 255 clients in two bytes.
+		{"corrupt state vector", []byte{byte(sync.MsgSyncStep1), 0x02, 0xff, 0x01}, crdt.ErrInvalidUpdate},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			msgs, err := sync.EncodeSyncStep2Split(doc, c.step1, 1<<10)
+			require.ErrorIs(t, err, c.err)
+			assert.Nil(t, msgs)
+			assert.Empty(t, reports, "an answer refused before the split reports nothing")
+		})
+	}
+
+	msgs, err := sync.EncodeSyncStep2Split(doc, sync.EncodeSyncStep1(crdt.New()), 1<<10)
+	require.NoError(t, err)
+	require.NotEmpty(t, msgs)
+	require.Len(t, reports, 1, "a readable step-1 runs the split, which reports once")
+	assert.Positive(t, reports[0])
+}
+
 // ── Integration tests ─────────────────────────────────────────────────────────
 
 func TestInteg_TwoPeer_FullHandshake(t *testing.T) {

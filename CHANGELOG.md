@@ -7,22 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.55.1-legion.19] — 2026-12-09
 
-Fork release adding one opt-in `crdt` callback that reports the work of
-`SplitStateAsUpdateV1`. No wire format changes, and a document that does not
-set it behaves exactly as before.
+Fork release adding one opt-in `crdt` callback that reports the readiness
+checks of `SplitStateAsUpdateV1`. No wire format changes, and a document that
+does not set it behaves exactly as before.
 
 ### Added
 
 - **`crdt` `Doc.SetSplitWorkReport`** — a callback that `SplitStateAsUpdateV1`
   calls once per call with the readiness checks its splitter made: one for
   each struct it placed, and one for each time a struct could not be placed
-  yet. The count depends on the document alone, not on the machine or its
-  load, so a caller can bound the split's work by it. The callback runs
-  synchronously while the document's lock is held, right after the splitter
-  runs, also when that run returns an error; an error before the splitter
-  runs reports nothing. It must not call the document's methods. Setting nil
-  clears it. `Clone` and `ContentDoc.Copy` do not copy it, and
-  `SplitUpdateV1`, which has no document, reports nothing.
+  yet. For a fixed document state, receiver state vector and byte limit, the
+  count is the same on any machine and under any load. A caller can bound the
+  splitter's readiness work by it, which is its attempts to place a struct;
+  the count does not cover the rest of the work of splitting, encoding or
+  sending the updates. The callback runs synchronously while the document's
+  lock is held, right after the splitter runs, also when that run returns an
+  error; an error before the splitter runs reports nothing. It must not call
+  the document's methods. Setting nil clears it. `Clone` and
+  `ContentDoc.Copy` do not copy it, and `SplitUpdateV1`, which has no
+  document, reports nothing.
 
 ## [1.55.1-sami.11] — 2026-11-24
 

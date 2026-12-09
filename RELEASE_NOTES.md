@@ -3,18 +3,21 @@
 This fork release adds one opt-in `crdt` callback. There are no wire format
 changes, and a document that does not set it behaves exactly as before.
 
-### Counting the work of a state split
+### Counting the readiness checks of a state split
 
 `Doc.SetSplitWorkReport` sets a callback that `SplitStateAsUpdateV1` calls
 once per call with the readiness checks its splitter made: one for each struct
-it placed, and one for each time a struct could not be placed yet. The count
-depends on the document alone, not on the machine or its load, so a test or a
-server can bound the work of cutting a state into updates by it instead of
-timing the cut. The callback runs synchronously while the document's lock is
-held, right after the splitter runs, also when that run returns an error; an
-error before the splitter runs reports nothing. The callback must not call
-methods of the document. Setting nil clears it. `Clone` and `ContentDoc.Copy`
-do not copy it, and `SplitUpdateV1`, which has no document, reports nothing.
+it placed, and one for each time a struct could not be placed yet. For a fixed
+document state, receiver state vector and byte limit, the count is the same on
+any machine and under any load, so a test or a server can bound the
+splitter's readiness work by it, which is its attempts to place a struct,
+without timing the cut. The count does not cover the rest of the work of
+cutting a state into updates, encoding them or sending them. The callback runs
+synchronously while the document's lock is held, right after the splitter
+runs, also when that run returns an error; an error before the splitter runs
+reports nothing. The callback must not call methods of the document. Setting
+nil clears it. `Clone` and `ContentDoc.Copy` do not copy it, and
+`SplitUpdateV1`, which has no document, reports nothing.
 
 ## v1.55.1-sami.11
 
