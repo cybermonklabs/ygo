@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // ── YMap ──────────────────────────────────────────────────────────────────────
@@ -117,6 +118,43 @@ func TestUnit_YMap_Observe_KeysChanged(t *testing.T) {
 	assert.NotNil(t, lastEvent)
 	assert.Contains(t, lastEvent.KeysChanged, "x")
 	assert.Contains(t, lastEvent.KeysChanged, "y")
+}
+
+func TestUnit_YMap_Observe_RegisteredDuringTheTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keys []string
+		want map[string]struct{}
+	}{
+		{"a key", []string{"k"}, map[string]struct{}{"k": {}}},
+		{"the empty key", []string{""}, map[string]struct{}{"": {}}},
+		{"four distinct keys with repeats", []string{"", "a", "b", "c", "", "a"}, map[string]struct{}{"": {}, "a": {}, "b": {}, "c": {}}},
+		{"five distinct keys with repeats", []string{"", "a", "b", "c", "", "d", "a", "d"}, map[string]struct{}{"": {}, "a": {}, "b": {}, "c": {}, "d": {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := newTestDoc(1)
+			root := doc.GetMap("root")
+			var events []YMapEvent
+			doc.Transact(func(txn *Transaction) {
+				root.Set(txn, "before", 1)
+				child := NewMapPrelim()
+				// A detached map's Observe takes no document lock.
+				child.Observe(func(e YMapEvent) { events = append(events, e) })
+				root.Set(txn, "child", child)
+				for _, key := range tc.keys {
+					child.Set(txn, key, "v")
+				}
+			})
+
+			require.Len(t, events, 1)
+			assert.Equal(t, tc.want, events[0].KeysChanged)
+			wantKeys := make(map[string]KeyChange, len(tc.want))
+			for key := range tc.want {
+				wantKeys[key] = KeyChange{Action: KeyAdded}
+			}
+			assert.Equal(t, wantKeys, events[0].Keys)
+		})
+	}
 }
 
 func TestUnit_YMap_Observe_Unsubscribe(t *testing.T) {
