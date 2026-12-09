@@ -28,4 +28,5 @@ func TestUnit_IntegrateScan_ATakenBackDrainKeepsTheParkRecordsDrainedList(t *tes
 		})
 		require.Equal(t, []*Item{earlier}, rec.left, "the taken-back drain's structs are parked again, so not listed")
 	})
+	requireDrainLinksSound(t, doc)
 }
