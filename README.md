@@ -623,6 +623,18 @@ server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
 }
 ```
 
+To keep a read-only peer's presence, also set `AwarenessWhileReadOnly`. It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as [Hocuspocus sync status](#hocuspocus-sync-status) says for a read-only connection. A read-only connection to Hocuspocus shares awareness the same way. Like a read-write peer, such a viewer can also update or remove the presence of another connection's awareness clients. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off.
+
+```go
+return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true
+```
+
+To send a peer one message with the answer to its in-band token, set `AuthenticatedStateless` in the `ConnectionConfig` that `OnTokenAuth` or `OnTokenAuthContext` returns. The server then sends one Stateless (tag 5) message carrying it right after the Authenticated message, in the same write, so no other frame the server sends the peer comes between them, and a client can read the frame after Authenticated as this message. A read-only answer sends it as a read-write one does, and a PermissionDenied never does. The `ConnectionConfig` a token answer returns replaces the connection's, so a token answer without the field sends none, and the field in `Authorize`'s answer sends nothing. With `Server.OnPeerSend` set, the two are offered as one `PeerSendAuth` message.
+
+```go
+return ygws.ConnectionConfig{ReadOnly: !isEditor(token), AuthenticatedStateless: admission(room)}, nil
+```
+
 ### Graceful shutdown
 
 `Server.Shutdown(ctx)` drains pending writes and closes peers. Adapters that implement `PersistenceAdapterContext` (v1.7.0) receive a context derived from the shutdown signal so they can abort in-flight DB calls instead of waiting for the driver's timeout.
