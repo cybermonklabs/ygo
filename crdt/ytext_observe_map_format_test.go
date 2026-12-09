@@ -86,7 +86,7 @@ func TestUnit_YText_Observe_MapValuedFormat(t *testing.T) {
 type panicOnFire struct{ abstractType }
 
 func (p *panicOnFire) baseType() *abstractType { return &p.abstractType }
-func (p *panicOnFire) prepareFire(*Transaction, map[string]struct{}) func() {
+func (p *panicOnFire) prepareFire(*Transaction, changedType) func() {
 	panic("prepareFire failed")
 }
 
@@ -99,6 +99,9 @@ func TestUnit_Transact_PanicBuildingObserverEventsReleasesLock(t *testing.T) {
 	bad.doc = doc
 	bad.owner = bad
 	m := doc.GetMap("m")
+	shallowCalls, deepCalls := 0, 0
+	m.Observe(func(YMapEvent) { shallowCalls++ })
+	m.ObserveDeep(func(*Transaction) { deepCalls++ })
 
 	var panicked any
 	func() {
@@ -118,4 +121,13 @@ func TestUnit_Transact_PanicBuildingObserverEventsReleasesLock(t *testing.T) {
 	v, ok := m.Get("k")
 	assert.True(t, ok)
 	assert.Equal(t, "v", v)
+	assert.Zero(t, shallowCalls, "the failed event construction delivered a shallow observer phase")
+	assert.Zero(t, deepCalls, "the failed event construction delivered a deep observer phase")
+
+	doc.Transact(func(txn *Transaction) { m.Set(txn, "k", "next") })
+	assert.Equal(t, 1, shallowCalls)
+	assert.Equal(t, 1, deepCalls)
+	v, ok = m.Get("k")
+	assert.True(t, ok)
+	assert.Equal(t, "next", v)
 }

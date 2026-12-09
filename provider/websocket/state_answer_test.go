@@ -232,6 +232,50 @@ func TestInteg_OnStateAnswer_ARefusalSendsNoAnswerAndClosesThePeer(t *testing.T)
 	}
 }
 
+// A refused answer never reaches EncodeSyncStep2Split, so the room's
+// document reports no split work for it; the same hook admitting the answer
+// gets exactly one report, which shows the callback is installed on the
+// document the answer reads.
+func TestInteg_OnStateAnswer_ARefusedAnswerReportsNoSplitWork(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"admitted": nil,
+		"refused":  errors.New("no room for this answer"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			reports := make(chan int, 4)
+			ts := stateAnswerRoom(t, "the room's state", func(srv *ygws.Server) {
+				srv.OnStateAnswer = func(info ygws.StateAnswerInfo) (func(), error) {
+					// The hook holds no lock of the document, so it may set it.
+					info.Doc.SetSplitWorkReport(func(checks int) { reports <- checks })
+					return nil, refusal
+				}
+			})
+
+			conn := joinAndReadStep1(t, ts)
+			hpSend(t, conn, stateAnswerRoomName, tagSync, ygsync.EncodeSyncStep1(crdt.New()))
+			if refusal == nil {
+				require.NotEmpty(t, readStateAnswer(t, conn))
+				select {
+				case checks := <-reports:
+					assert.Positive(t, checks)
+				case <-time.After(2 * time.Second):
+					t.Fatal("the admitted answer reported no split work")
+				}
+				require.Empty(t, reports, "one answer reports its split once")
+				return
+			}
+			for {
+				if _, _, err := hpRead(conn, stateAnswerRoomName, 2*time.Second); err != nil {
+					var closed *gws.CloseError
+					require.ErrorAs(t, err, &closed, "the refusal must close the connection")
+					break
+				}
+			}
+			require.Empty(t, reports, "a refused answer runs no split and reports nothing")
+		})
+	}
+}
+
 // A server with no hook answers exactly as it does today, and a hook that
 // admits the answer changes nothing about it: the same series of messages,
 // of the same types, leaving the receiver holding the same document. The
