@@ -45,7 +45,6 @@ package crdt
 func NewTextPrelim() *YText {
 	t := &YText{}
 	t.owner = t
-	t.itemMap = make(map[string]*Item)
 	return t
 }
 
@@ -53,7 +52,6 @@ func NewTextPrelim() *YText {
 func NewMapPrelim() *YMap {
 	m := &YMap{}
 	m.owner = m
-	m.itemMap = make(map[string]*Item)
 	return m
 }
 
@@ -61,7 +59,6 @@ func NewMapPrelim() *YMap {
 func NewArrayPrelim() *YArray {
 	a := &YArray{}
 	a.owner = a
-	a.itemMap = make(map[string]*Item)
 	return a
 }
 
@@ -89,7 +86,7 @@ func (a *YArray) PushType(txn *Transaction, st sharedType) {
 		return
 	}
 	t := &a.abstractType
-	claimForAttach(t, bt, "PushType")
+	claimForAttach(txn, t, bt, "PushType")
 
 	var last *Item
 	for it := t.start; it != nil; it = it.Right {
@@ -156,10 +153,11 @@ func claimForStage(t *abstractType, bt *abstractType, fn string) {
 // staging container to blow up at its own attach. The one legitimate holder
 // is t itself — a container's flushPrelim re-enters the entry points to
 // integrate its own staged children, so its claim admits and releases here.
-func claimForAttach(t *abstractType, bt *abstractType, fn string) {
+func claimForAttach(txn *Transaction, t *abstractType, bt *abstractType, fn string) {
 	if bt.stagedOn != nil && bt.stagedOn != t {
 		panic("crdt: " + fn + ": this type is staged on another container (a shared type attaches once; Delete it there first to move it)")
 	}
+	txn.keepSpeculativeType(bt)
 	bt.stagedOn = nil
 }
 
@@ -211,7 +209,7 @@ func (a *YArray) InsertType(txn *Transaction, index int, st sharedType) {
 		return
 	}
 	t := &a.abstractType
-	claimForAttach(t, bt, "InsertType")
+	claimForAttach(txn, t, bt, "InsertType")
 	left, offset := t.leftNeighbourAt(index)
 	if offset > 0 {
 		splitItem(txn, left, uint64(offset))
