@@ -756,3 +756,100 @@ func TestPersistTeardown_CloseRoomFlushesBeforeEvict(t *testing.T) {
 	require.NoError(t, crdt.ApplyUpdateV1(got, a.stores[len(a.stores)-1], nil))
 	assert.Equal(t, "persisted", got.GetText("t").ToString())
 }
+
+func TestUnit_CloseRoomWithinContext_CancelsFlushAckOnlyWhenEnabled(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default", true: "enabled"}[enabled], func(t *testing.T) {
+			a := newBlockingAdapter()
+			s := newCoalesceServer(a, newFakeClock(), time.Second, 2*time.Second)
+			s.CancelRoomCloseWaits = enabled
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			release := sync.OnceFunc(func() { close(a.release) })
+			t.Cleanup(func() {
+				release()
+				cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+				defer stop()
+				_ = s.Shutdown(cleanup)
+			})
+			done := make(chan error, 1)
+			go func() {
+				_ = s.Apply(context.Background(), "room", func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+					transact(func(txn *crdt.Transaction) { txn.GetText("t").Insert(txn, 0, "kept", nil) })
+					done <- s.CloseRoomWithinContext(ctx, "room", doc, false)
+				})
+			}()
+			within(t, a.blocked, 2*time.Second, "the on-demand flush did not enter StoreUpdate")
+			cancel()
+			if enabled {
+				require.ErrorIs(t, within(t, done, 2*time.Second, "close waited for the flush ack"), context.Canceled)
+				require.NotNil(t, s.GetDoc("room"), "cancelled close removed the room")
+				release()
+				shutdownReturnsNil(t, s, "worker could not finish an abandoned flush")
+			} else {
+				select {
+				case err := <-done:
+					t.Fatalf("default close returned before its flush: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				release()
+				require.NoError(t, within(t, done, 2*time.Second, "default close did not finish"))
+				require.Nil(t, s.GetDoc("room"))
+			}
+			data, err := a.LoadDoc("room")
+			require.NoError(t, err)
+			doc := crdt.New()
+			require.NoError(t, crdt.ApplyUpdateV1(doc, data, nil))
+			require.Equal(t, "kept", doc.GetText("t").ToString())
+		})
+	}
+}
+
+func TestUnit_CloseRoomContext_CancelRemovesOverflowWaiter(t *testing.T) {
+	a := newBlockingAdapter()
+	s := NewServerWithPersistence(a)
+	s.CancelRoomCloseWaits = true
+	s.PersistCoalesceWindow = -1
+	release := sync.OnceFunc(func() { close(a.release) })
+	t.Cleanup(func() {
+		release()
+		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		_ = s.Shutdown(cleanup)
+	})
+	rm, _, err := s.getOrCreateRoom(context.Background(), "room")
+	require.NoError(t, err)
+	s.releaseInflight(rm)
+	applyEdit(rm, "a", 0)
+	within(t, a.blocked, 2*time.Second, "the first store did not block")
+	for i := range cap(rm.persistCh) + 1 {
+		applyEdit(rm, "b", i+1)
+	}
+
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &roomWaitContext{Context: base, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- s.CloseRoomContext(ctx, "room", false) }()
+	within(t, ctx.waiting, 2*time.Second, "close did not wait on overflow and the context")
+	rm.persistMu.Lock()
+	waiting := len(rm.persistWaiters)
+	rm.persistMu.Unlock()
+	require.Equal(t, 1, waiting)
+	cancel()
+	require.ErrorIs(t, within(t, done, 2*time.Second, "close did not leave its overflow wait"), context.Canceled)
+	rm.persistMu.Lock()
+	waiting = len(rm.persistWaiters)
+	rm.persistMu.Unlock()
+	require.Zero(t, waiting, "cancelled close left a waiter behind")
+	require.Same(t, rm.doc, s.GetDoc("room"))
+
+	release()
+	go func() { done <- s.CloseRoom("room", false) }()
+	require.NoError(t, within(t, done, 5*time.Second, "legacy close did not drain the room"))
+	data, err := a.LoadDoc("room")
+	require.NoError(t, err)
+	doc := crdt.New()
+	require.NoError(t, crdt.ApplyUpdateV1(doc, data, nil))
+	require.Equal(t, cap(rm.persistCh)+2, doc.GetText("t").Len())
+}
