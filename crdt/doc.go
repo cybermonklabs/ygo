@@ -48,6 +48,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -138,10 +139,11 @@ func WithCollectionID(id string) DocOption {
 const defaultMaxPendingItems = 100_000
 
 // WithMaxPendingItems caps parked items and, separately, parked delete ranges
-// (default 100,000 when n <= 0), refusing with ErrInvalidUpdate, before any
-// change, an update that would park past either, so a peer cannot grow them
-// without bound. A struct sent again merges into the queue as Yjs merges its
-// pending update, and the cap counts what the park adds after the merge.
+// unless WithMaxPendingDeleteRanges gives those a cap of their own (default
+// 100,000 when n <= 0), refusing with ErrInvalidUpdate, before any change,
+// an update that would park past either, so a peer cannot grow them without
+// bound. A struct sent again merges into the queue as Yjs merges its pending
+// update, and the cap counts what the park adds after the merge.
 func WithMaxPendingItems(n int) DocOption {
 	return func(d *Doc) { d.maxPendingItems = n }
 }
@@ -153,6 +155,33 @@ func (d *Doc) SetMaxPendingItems(n int) {
 	defer d.mu.Unlock()
 	d.maxPendingItems = n
 }
+
+// WithMaxPendingDeleteRanges caps the parked delete ranges apart from the
+// parked structs WithMaxPendingItems caps: an update whose delete set would
+// grow them past n is refused with ErrPendingCap before anything changes,
+// and one that parks only ranges already parked - the same frame sent again
+// - is not. n <= 0 leaves them under WithMaxPendingItems's cap, as before.
+// A parked range costs a document two words in its pending deletes and, on
+// one that discards refused drains, two in the record of who parked it,
+// where a parked struct costs an item and its content, so the two caps are
+// sized apart.
+func WithMaxPendingDeleteRanges(n int) DocOption {
+	return func(d *Doc) { d.maxPendingDeleteRanges = n }
+}
+
+// SetMaxPendingDeleteRanges sets the WithMaxPendingDeleteRanges cap after
+// construction, so stored state that exceeds it can load first.
+func (d *Doc) SetMaxPendingDeleteRanges(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.maxPendingDeleteRanges = n
+}
+
+// ErrParkedDeleteRefused is why a document refuses a remote update whose
+// delete set would park a range under a client its apply budget's
+// MayParkDeletes answers false for. It wraps ErrInvalidUpdate, and ApplyUpdate
+// returns it inside a RefusedUpdateError, the update taken back whole.
+var ErrParkedDeleteRefused = fmt.Errorf("%w: it would park a deletion under a client the document does not let it", ErrInvalidUpdate)
 
 // WithMaxIntegrateScan bounds the items the conflict scans of one remote
 // update (ApplyUpdate and its V1 and V2 forms) may pass, all of its items
@@ -326,6 +355,34 @@ type ApplyBudget struct {
 	// its own terms. Passing Split in the update's own structs or delete
 	// set refuses the apply, as the other three measures do.
 	Split int
+	// MayParkDeletes, when set, judges each client a delete range of the
+	// update would park under: a range, or the part of one, past the clocks
+	// the document holds of its client. When it answers false the apply is
+	// refused with ErrParkedDeleteRefused and taken back whole, as for every
+	// refusal. It is called only when a range would park, once for each
+	// client, under the document's lock, so it must not call the document;
+	// an apply that parks nothing never calls it. Nil lets every client
+	// park, as before.
+	MayParkDeletes func(ClientID) bool
+	// Integrated, when set, is called once for the apply, after it has
+	// integrated the update and the document's apply check, if any, has
+	// passed it, and before the commit's observers run: the types'
+	// observers, OnAfterTransaction, OnUpdate and OnSubdocs. It runs on the
+	// goroutine that applies, with the document lock released, for every
+	// apply that commits, whether or not the apply changed the document; an
+	// apply whose drain of the pending queue was taken back commits, since
+	// its update stands. It is not called for an apply that is refused or
+	// rolled back, nor when a panic leaves the commit: its caller then gives
+	// back what it holds when the apply returns.
+	//
+	// It is for what the caller holds for this one apply - memory reserved
+	// for its decode, a slot of a shared pool - which it can give back here
+	// rather than when the apply returns. By now the apply's decode is
+	// garbage and the structs it integrated are the document's, while an
+	// observer can block for long after: one that hands each update to a
+	// store through a bounded queue waits while the queue is full. A panic
+	// in it is raised once the observers have run. Nil calls nothing.
+	Integrated func()
 }
 
 // WithApplyBudget bounds what each remote update may decode and add by an
@@ -374,6 +431,11 @@ type ApplyBudget struct {
 // remote update carrying a subdocument or a move. budget runs under the
 // document's lock, so it must not call the document. Local transactions are
 // never bounded.
+//
+// The budget can also carry a callback for the one apply it is returned for:
+// ApplyBudget.Integrated, called once the apply has integrated and before the
+// commit's observers, so the owner can give back what it holds for that
+// apply before an observer that may block.
 func WithApplyBudget(budget func(origin any) ApplyBudget) DocOption {
 	return func(d *Doc) { d.applyBudget = budget }
 }
@@ -389,8 +451,8 @@ func (d *Doc) SetApplyBudget(budget func(origin any) ApplyBudget) {
 
 // ApplyReport is what one remote apply that committed left the document at:
 // the totals the document stands at once the apply has committed, and the
-// apply's own deltas: the four counts ApplyBudget bounds, and the bytes the
-// apply added to the document's encoded state (WithApplyReport).
+// apply's own deltas, which are the four counts ApplyBudget bounds
+// (WithApplyReport).
 type ApplyReport struct {
 	// Structs is the structs the document holds now, those parked in the
 	// pending queue included: a total of what is there, not a sum of what
@@ -425,109 +487,6 @@ type ApplyReport struct {
 	// Decoded is the values this apply decoded, the count
 	// ApplyBudget.Decoded bounds.
 	Decoded int
-	// StateBytes is the bytes this apply's transaction added to the
-	// document's encoded state, as EncodeStateAsUpdateV1(doc, nil) measures
-	// it, so an owner that encodes a room once and from then on adds each
-	// apply's StateBytes holds the state's length, or more, without encoding
-	// again (the contract is below).
-	// Bytes is not that number: it is the content the budget charges, and a
-	// GC struct or a split half adds state with no content. Nor are the bytes
-	// an update logs, which fell short of the state where an owner summed
-	// them: 24 frames of 900 KiB, each parked behind a gap of its own client,
-	// fired no update and logged nothing while the encoded state reached
-	// 22,119,318 bytes, and a 100,000-character run with every other
-	// character deleted logged 291,366 bytes against an encoded state of
-	// 1,019,797, each delete's splits adding item headers no update carries.
-	// Measured on rooms of those shapes, the 24 frames report 22,118,664 and
-	// the deletes 725,230, each the encode's growth to the byte.
-	//
-	// It is a signed delta, below zero for an apply that leaves the state
-	// smaller: a delete's content is written as its length once the commit
-	// collects it, the commit merges split halves back, and a struct the
-	// drain drops leaves the queue. A total that could only grow would hold
-	// every deleted byte against the room for good, and refuse one that
-	// deletes as much as it writes long before its state reached the cap.
-	//
-	// It is counted where the apply makes each change, not by encoding the
-	// document, which costs 53.0 ms on a 494,309-struct room: each struct
-	// at its encoded length where it integrates or parks, with the skip and
-	// section header it adds; each split at the header and length prefix the
-	// new half adds; the delete set at the ranges it gains; the commit's
-	// merges and collection at what they take out; and a drain that lands
-	// parked structs at what landing changes, what they held parked having
-	// been counted where they parked (state_bytes.go). Measured on the test
-	// pod, a keystroke on that room applies in 4.3 µs with a report against
-	// 2.2 µs without, and in 4.0 µs with 100,000 structs parked: the first
-	// apply to find a queue reads what it holds once, 2.6 ms for those
-	// 100,000, and keeps that reading up as parks change the queue.
-	//
-	// The contract is cumulative, not per apply. EncodeStateAsUpdateV1
-	// writes the state in one of two forms: the direct encode while nothing
-	// is pending - no struct parked and no delete parked (Doc.PendingStats)
-	// - and otherwise a merge of it with the parked parts (withParked), which
-	// writes two classes of value at other lengths. An integer outside int32
-	// that a float32 holds exactly, such as 2^40, in a ContentAny value or a
-	// subdocument's meta, is a float64 of nine bytes in the direct form and
-	// a float32 of five merged. An integer in an embed or format value that
-	// a float64 rounds up to the next power of ten, such as
-	// 9999999999999999, is its digits in the direct form and a digit longer
-	// merged, where V1's JSON text is read back as a float64, as every V1
-	// decode and Yjs's JSON.parse read it; so only a document fed V2, which
-	// carries the integer itself, or written locally holds one, and none can
-	// whose writers send no embed and no format value other than a string, a
-	// boolean or null. The report counts each value at its longer form from
-	// the apply that brings it to the one that removes it. So a total that
-	// starts from an encode of a room holding neither class and adds each
-	// report's StateBytes is never below the state in either form: it runs
-	// four bytes above a merged state for each wide integer held, and a byte
-	// above a direct one for each rounding integer, at most 588 bytes above
-	// across 2,400 applies of parks, fills, overwrites, embeds and deletes
-	// (TestUnit_ApplyReport_StateBytesTotalStaysAtOrAboveTheStateInBothForms).
-	// No one apply's report equals its own growth in both forms, and it need
-	// not: a park counts the values it parks at nine bytes, which the state
-	// writes in five, and the fill that empties the queue counts nothing for
-	// the four a value the state then regains. A base encode of a room that
-	// already holds such values is short of the total's form by four bytes a
-	// wide integer if taken while anything is pending, and a byte a rounding
-	// integer if taken while nothing is; a room loaded through V1 holds no
-	// rounding integer, so its base taken while nothing is pending is exact.
-	//
-	// Where the report cannot know a part of the state it takes the most the
-	// part can add, never less, which puts the total above the state by a
-	// bounded figure in three shapes:
-	//   - a delete range added to a client holding more than 254 structs, whose
-	//     ranges the document does not count: a byte over where the varuint
-	//     counting them does not grow, as at the 1,001st range, which reports
-	//     14 against 13 (two where more than 127 ranges join a client of more
-	//     than 32,766 structs), and a byte where a client's first range joins
-	//     a delete set that could hold more than 127 clients;
-	//   - a struct appended, split or merged at clocks a parked struct also
-	//     holds, as where an update re-sends what the room holds parked:
-	//     2 x (the varuint of its client + the varuint of the clock it ends
-	//     at) a struct, 16 bytes for client 2^40 below clock 16,384, and the
-	//     parked copy's length until it leaves the queue. Across 12,000
-	//     applies of the re-sent states of
-	//     TestUnit_ApplyReport_StateBytesNeverFallsShortOfRedeliveredState,
-	//     run at 300 seeds, the most was one apply 730 bytes over its growth;
-	//   - a section of a client the queue holds structs of where what it
-	//     holds is not known exactly (after a refused apply took parks back
-	//     out, or in a drain that dropped a struct of the client): the skip,
-	//     start clock and section header a park can add, and a byte where a
-	//     varuint boundary falls within what the section's count can be.
-	// state_bytes.go names each where it is counted.
-	//
-	// It covers its own apply's transaction alone. On a document whose text
-	// root has been read with GetText - a raw root never runs it - a remote
-	// apply that leaves format markers redundant is followed by the format
-	// cleanup (WithFormatCleanup), a local transaction that commits after
-	// the report and emits its own update, and no report covers it. Measured
-	// with GC off: A deletes "abc" while B bolds its last character, and the
-	// apply that brings A's delete to a room holding B's format reports 9
-	// while the state grows by 18, the cleanup's delete of the redundant
-	// marker adding a delete-set entry of 9 bytes for B's client of
-	// 2^40 + 1. With GC on the same case reports 6 and the state grows by 6.
-	// An owner bounding state counts those commits too.
-	StateBytes int
 }
 
 // WithApplyReport reports what each remote update that commits left the
@@ -545,30 +504,29 @@ type ApplyReport struct {
 // what parked, what a drain landed, what a delete split, what the commit
 // merged back. Each of those is known here, where the apply ends.
 //
-// Structs is a total and Bytes and StateBytes deltas, and what separates
-// them is what each costs to produce. The struct total is two counters, the
-// store's structs and the pending queue's, which cost 13.4 µs to read
-// together on the rooms measured below: payable on every apply. There is no
-// counter of the bytes a document holds, and the only answer is a
-// whole-state encode, measured on the test pod at 2.96 ms for a mebibyte of
-// prose held in 10 structs, 53.0 ms for a 7,792,586-byte state of 494,309
-// structs and 52.8 ms at 600,000 structs, against the 128 ms a browser's
-// keystroke is answered in at the median. An encode per apply would spend
-// two fifths of that answer on the measurement alone, so the byte counts are
-// this apply's own: Bytes taken off the count the budget already keeps as
-// the apply integrates, and StateBytes counted as the apply changes each
-// part of the encoded state, which an owner that wants the state's length
-// adds to one encode of its own and need not encode again.
+// Structs is a total and Bytes a delta, and what separates them is what
+// each costs to produce. The struct total is two counters, the store's
+// structs and the pending queue's, which cost 13.4 µs to read together on
+// the rooms measured below: payable on every apply. There is no counter of
+// the bytes a document holds, and the only answer is a whole-state encode,
+// measured on the test pod at 2.96 ms for a mebibyte of prose held in 10
+// structs, 53.0 ms for a 7,792,586-byte state of 494,309 structs and 52.8
+// ms at 600,000 structs, against the 128 ms a browser's keystroke is
+// answered in at the median. An encode per apply would spend two fifths of
+// that answer on the measurement alone, so Bytes is this apply's own, taken
+// off the count the budget already keeps as the apply integrates, and an
+// owner that wants a byte total sums these deltas and encodes when it
+// chooses to.
 //
-// The four other deltas are exactly the counts of ApplyBudget, so this
-// report and RefusedUpdateError (endRemoteApply) carry the same four numbers
-// by two routes - for a refusal that reached the same point in the apply. A
+// The deltas are exactly the counts of ApplyBudget, so this report and
+// RefusedUpdateError (endRemoteApply) carry the same four numbers by two
+// routes - for a refusal that reached the same point in the apply. A
 // refusal earlier than that stopped counting earlier and carries what it
 // had counted by then, not what the whole update would have come to:
 // measured, an apply reporting Decoded 3 against the same update refused at
 // Decoded 1 by an allowance of one. An apply the document rolled back or
-// refused reports nothing at all - the document is as it was, its encoded
-// state included, and its tally is in the error.
+// refused reports nothing at all - the document is as it was, and its tally
+// is in the error.
 //
 // The totals are read once the commit's merges have run (squashRuns,
 // tryMergeWithLefts), so Structs is the count the next reader of the
@@ -595,6 +553,23 @@ func (d *Doc) SetApplyReport(report func(origin any, report ApplyReport)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.applyReport = report
+}
+
+// SetSplitWorkReport sets a callback that reports the readiness checks made by
+// each SplitStateAsUpdateV1 call. A nil callback clears it.
+//
+// The callback runs synchronously while d.mu is held, immediately after the
+// splitter runs, including when that run returns an error. Errors before the
+// splitter runs produce no report. The callback MUST NOT call methods or
+// setters on d: re-entry can deadlock. This setter takes the document lock.
+//
+// SplitUpdateV1 has no *Doc and emits no report. Setting this callback does not
+// make the document scanBounded or change remote applies. Clone and
+// ContentDoc.Copy do not copy it, as with the existing report callbacks.
+func (d *Doc) SetSplitWorkReport(report func(checks int)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.splitWorkReport = report
 }
 
 // WithAllowedRoots names the root types a remote update may write under on
@@ -681,6 +656,95 @@ func (d *Doc) SetRefusedContent(kinds func(origin any) []ContentKind) {
 	d.refusedContent = kinds
 }
 
+// WithApplyCheck sets a check of what each remote update leaves the document
+// holding, for an owner whose bound can only be measured on the result. An
+// update's bytes do not show what it does to a document: where each item
+// lands, and what a deleted format item leaves formatted, depend on what the
+// document already holds. So as each remote apply (ApplyUpdate and its V1 and
+// V2 forms) has integrated the update's structs and applied its delete set,
+// and before its transaction commits, the document calls check with the
+// apply's origin and a view of the document as the update left it
+// (ApplyView).
+//
+// An error from check refuses the update. The apply is rolled back whole, as
+// every refusal of a bounded document is (apply_rollback.go): the document is
+// left as it was, byte for byte, the transaction commits as one that changed
+// nothing, no observer fires, so OnUpdate relays nothing and an open update
+// log records nothing, and the apply returns a RefusedUpdateError whose Err
+// wraps both ErrApplyCheck and the check's error, so errors.Is and errors.As
+// find either.
+//
+// The drain of the pending queue that ends the apply is judged on its own.
+// What a drain lands is what earlier updates parked, under client IDs no
+// peer has to prove are its own, and the sender whose update fills their gap
+// can neither see it nor send anything smaller, so a refusal of that update
+// would let one peer have every update that fills its gap refused. When the
+// drain lands a parked struct or a parked delete, check runs again on the
+// result, and an error there takes back the drain alone, as a drain past its
+// budget is taken back: the update stands and commits, with its observers,
+// and the apply returns an error wrapping ErrApplyCheckDrain and the check's
+// error, which is no RefusedUpdateError, so the caller can tell it from a
+// refusal of the update. The parked structs are parked again as the drain
+// found them, and the queue is tried again by each apply that brings a client
+// it waits on past the clock the take-back left (parkAgain): while check
+// refuses what that drain lands, every such apply stands and returns
+// ErrApplyCheckDrain again, and pays for one more drain and one more check.
+// An owner sees it there and as a pending queue that stops falling
+// (Doc.PendingStats).
+//
+// A check that panics refuses nothing: the apply, or its drain, is taken back
+// as for an error, and the panic then reaches the caller of the apply once
+// the transaction has committed and the lock is released, as a panic from
+// anything else under Transact does. An owner that wants a panic to be a
+// refusal recovers it in check.
+//
+// check runs under the document's write lock, which the apply holds, and the
+// methods that read a type's content (ToString, ToDelta, Get, ToSlice,
+// Entries, ToJSON and the like) take that lock: called in check, they
+// deadlock, as Transact and the document's Get accessors do. check reads
+// through the view, which takes no lock, reads only this document, fills no
+// cache of it and refuses every read once check has returned, and through
+// the reads that take no lock (Len, YXmlFragment.Children,
+// YXmlElement.GetAttribute); it reads the root types whose handles it
+// resolved before the apply. It cannot write: the view holds no transaction,
+// and every write takes the transaction it writes in.
+//
+// check receives the apply's origin, as the document's other apply
+// callbacks do, so an owner can pass updates it trusts, such as its own load
+// from storage, without measuring them. It is not called for an apply that
+// changed nothing (one whose structs the document already held, or that only
+// parked), for an apply refused before it reached the check, or for a local
+// transaction.
+//
+// Cost: check runs under the document's write lock once for each remote
+// apply that changes the document, after the update integrates and before
+// the commit, and once more for an apply whose drain lands parked content.
+// What it costs is added to each such apply, and every other reader and
+// writer of the document waits for it, so it must cost in proportion to the
+// change and not to the document - ApplyView.ChangedTypes names the types
+// the apply changed - or every keystroke pays for the whole document. To
+// decide whether to call it, the library walks the store's clients, and for
+// a drain sums the transaction's delete ranges.
+//
+// A document with a check is a bounded document, as one with an apply budget
+// is: it applies every remote update whole or not at all, and refuses a
+// remote update carrying a subdocument or a move. Each apply reads the check
+// once as it begins, into the journal it keeps, so no apply runs a check
+// without the journal that takes back what the check refuses.
+func WithApplyCheck(check func(origin any, view *ApplyView) error) DocOption {
+	return func(d *Doc) { d.applyCheck = check }
+}
+
+// SetApplyCheck sets the check of WithApplyCheck on a document already made,
+// or with nil removes it, for an owner that loads trusted state first and
+// checks what arrives after it. It takes the document lock, so it waits for
+// an apply in flight, and the next apply reads the check it sets.
+func (d *Doc) SetApplyCheck(check func(origin any, view *ApplyView) error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.applyCheck = check
+}
+
 // updateSub pairs a unique subscription ID with its callback so that
 // unsubscribe closures can find and remove the right entry even when
 // callbacks are removed out-of-order.
@@ -729,16 +793,20 @@ type Doc struct {
 	detached        bool  // true once an embedded Doc is removed or destroyed
 	subdocs         map[string]*Doc
 	onSubdocs       []subdocsSub
-	maxPendingItems int  // 0 = use defaultMaxPendingItems; see WithMaxPendingItems and #46
-	noFormatCleanup bool // see WithFormatCleanup
+	maxPendingItems int // 0 = use defaultMaxPendingItems; see WithMaxPendingItems and #46
+	// maxPendingDeleteRanges is WithMaxPendingDeleteRanges's cap, 0 for none
+	// of its own.
+	maxPendingDeleteRanges int
+	noFormatCleanup        bool // see WithFormatCleanup
 	// maxIntegrateScan is the scan bound of WithMaxIntegrateScan; zero or
 	// negative for none. integrateScanBudget is the budget of
 	// WithIntegrateScanBudget, which takes the bound's place while set.
 	maxIntegrateScan    int
 	integrateScanBudget func(origin any) int
 	// applyBudget is the budget of WithApplyBudget, allowedRoots the list of
-	// WithAllowedRoots, refusedContent the kinds of WithRefusedContent and
-	// applyReport the callback of WithApplyReport, each nil for none.
+	// WithAllowedRoots, refusedContent the kinds of WithRefusedContent,
+	// applyReport the callback of WithApplyReport and applyCheck the check
+	// of WithApplyCheck, each nil for none.
 	// applying is the running tally
 	// of the remote apply on this document, between beginRemoteApply and
 	// endRemoteApply and nil at every other time: the decode counts against
@@ -749,7 +817,23 @@ type Doc struct {
 	allowedRoots   func(origin any) []string
 	refusedContent func(origin any) []ContentKind
 	applyReport    func(origin any, report ApplyReport)
+	applyCheck     func(origin any, view *ApplyView) error
 	applying       *applyTally
+	// discardRefusedDrain is SetDiscardRefusedDrain's setting, and parkedBy
+	// and parkedDsBy, kept only while it is on, the origin of the apply that
+	// parked each struct the pending queue holds, and the delete ranges the
+	// applies of each origin parked, pruned to what the pending deletes hold
+	// (recordParkedOrigins); parkedByPeak is the most entries parkedBy has
+	// held since it was made (shrinkParkedBy), and parkedDsByRanges counts
+	// parkedDsBy's ranges.
+	discardRefusedDrain bool
+	parkedBy            map[*Item]any
+	parkedByPeak        int
+	parkedDsBy          []parkedDeletesBy
+	parkedDsByRanges    int
+
+	// splitWorkReport is the callback of SetSplitWorkReport, nil for none.
+	splitWorkReport func(checks int)
 
 	store *StructStore
 	share map[string]sharedType // named root types
@@ -905,21 +989,22 @@ func (d *Doc) reattachSubdoc(item *Item, parent *Doc) {
 // scanBounded is whether d bounds what its remote updates may do, by a scan
 // bound (WithMaxIntegrateScan), a scan budget (WithIntegrateScanBudget), an
 // apply budget (WithApplyBudget), an allowed-roots list (WithAllowedRoots), a
-// set of refused content kinds (WithRefusedContent) or a report of what each
-// apply left it at (WithApplyReport), and so applies each whole or not at
-// all. Its caller holds d.mu.
+// set of refused content kinds (WithRefusedContent), a report of what each
+// apply left it at (WithApplyReport) or a check of what each apply left it
+// holding (WithApplyCheck), and so applies each whole or not at all. Its
+// caller holds d.mu.
 //
-// The budget, the list and the set are in it because their refusals are
-// rollbacks like the scan bound's: a document that refuses an apply keeps the
-// journal beginRemoteApply takes, and without it there would be nothing to
-// roll an apply back to and the refused update would stand, half integrated.
-// The report is in it because the journal is where the counts it carries are
-// kept (applyTally): a document that only watches is bounded like one that
-// refuses, which is what WithApplyReport says it is.
+// The budget, the list, the set and the check are in it because their
+// refusals are rollbacks like the scan bound's: a document that refuses an
+// apply keeps the journal beginRemoteApply takes, and without it there would
+// be nothing to roll an apply back to and the refused update would stand,
+// half integrated. The report is in it because the journal is where the
+// counts it carries are kept (applyTally): a document that only watches is
+// bounded like one that refuses, which is what WithApplyReport says it is.
 func (d *Doc) scanBounded() bool {
 	return d.integrateScanBudget != nil || d.maxIntegrateScan > 0 ||
 		d.applyBudget != nil || d.allowedRoots != nil || d.refusedContent != nil ||
-		d.applyReport != nil
+		d.applyReport != nil || d.applyCheck != nil
 }
 
 // applyScanLimit is the most items the conflict scans of a remote apply with
@@ -984,6 +1069,26 @@ func (d *Doc) maxPendingItemsLimit() int {
 		return defaultMaxPendingItems
 	}
 	return d.maxPendingItems
+}
+
+// maxPendingDeleteRangesLimit returns the effective cap on parked delete
+// ranges: WithMaxPendingDeleteRanges's, else WithMaxPendingItems's.
+func (d *Doc) maxPendingDeleteRangesLimit() int {
+	if d.maxPendingDeleteRanges > 0 {
+		return d.maxPendingDeleteRanges
+	}
+	return d.maxPendingItemsLimit()
+}
+
+// callMayParkDeletes calls an apply budget's MayParkDeletes, tagging a panic
+// it raises as callApplyBudget does; the caller holds d.mu.
+func callMayParkDeletes(may func(ClientID) bool, client ClientID) bool {
+	defer func() {
+		if r := recover(); r != nil {
+			panic(budgetCallbackPanic{"ApplyBudget.MayParkDeletes", r})
+		}
+	}()
+	return may(client)
 }
 
 // uuidV4 returns a random RFC-4122 v4 UUID string. Used as the default document
@@ -1217,12 +1322,14 @@ func (d *Doc) GetText(name string) *YText {
 //
 // Returns nil when there is nothing to fire: no observers, or a remote apply
 // rolled back (boundedApplyState.rolledBack) or refused (Transaction.refused).
-func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
+// A type whose event cannot be built is skipped, and the last such panic is
+// returned for the caller to re-raise once the other observers have fired.
+func buildPhase2(d *Doc, txn *Transaction) (phase2 func(update []byte), panicked any) {
 	// A remote apply rolled back (apply_rollback.go), or refused before it
 	// began to integrate, left the document as it was: there is nothing to
 	// tell any observer.
 	if txn.boundedApply != nil && txn.boundedApply.rolledBack || txn.refused {
-		return nil
+		return nil, nil
 	}
 	// Snapshot per-type observer closures and deep-observer chains while the
 	// write lock is held. prepareFire copies each type's observer slice and
@@ -1255,7 +1362,14 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 			continue
 		}
 		if t.owner != nil {
-			if fn := t.owner.prepareFire(txn, txn.changed[t].keys); fn != nil {
+			fn, p := prepareFireRecovered(t.owner, txn, txn.changed[t].keys)
+			if p != nil {
+				// Its observers never run, so, as in Yjs, it takes no part in
+				// the format cleanup.
+				txn.skipCleanup(t)
+				panicked = p // the last wins, as in lib0's callAll
+			}
+			if fn != nil {
 				fireFns = append(fireFns, fn)
 			}
 		}
@@ -1318,7 +1432,7 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 
 	if len(fireFns) == 0 && len(deepSnap) == 0 && len(onUpdateSnap) == 0 &&
 		len(onAfterTxnSnap) == 0 && (!hasSubdocs || len(onSubdocsSnap) == 0) {
-		return nil
+		return nil, panicked
 	}
 
 	return func(update []byte) {
@@ -1342,7 +1456,14 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 			defer d.decideFormattingCleanup(txn)
 		}
 		callAll(fireFns, func(fn func()) { fn() })
-	}
+	}, panicked
+}
+
+// prepareFireRecovered returns t's fire function, or the panic its
+// prepareFire raised, so one type's failure skips only its own observers.
+func prepareFireRecovered(t sharedType, txn *Transaction, keys map[string]struct{}) (fn func(), panicked any) {
+	defer func() { panicked = recover() }()
+	return t.prepareFire(txn, keys), nil
 }
 
 // callAll calls fn on each element of xs. When a call panics, it makes the
@@ -1396,11 +1517,14 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 	}
 	logged := len(d.updateLogs) > 0 && (changed || parked != nil)
 	var encoded []byte
-	if (changed && len(d.onUpdate) > 0) || logged {
+	if (changed && (len(d.onUpdate) > 0 || txn.outcome != nil)) || logged {
 		encoded = encodeV1Locked(d, txn.beforeState, cloneDeleteSet(txn.deleteSet))
 		if changed {
 			update = encoded
 		}
+	}
+	if txn.outcome != nil {
+		txn.outcome.Integrated = update
 	}
 	if len(d.updateLogs) > 0 {
 		d.appendUpdateLogs(logged, encoded, parked, txn.Origin)
@@ -1408,6 +1532,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 	if txn.landed != nil {
 		*txn.landed = encodeTxnV1Locked(txn)
 	}
+	recordParkedOrigins(d, txn)
 	return update
 }
 
@@ -1416,18 +1541,22 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 // so no goroutine sees a partly collected state and the observer events see
 // the content the GC removes. While a panic unwinds (panicking), a second
 // panic here is dropped; one in the GC or the encode also drops the observer
-// phase, whose update would be missing. Otherwise a panic while the events
-// are built (a type's prepareFire) is returned as built, for the caller to
-// raise once d.mu is released, with no observer phase; the GC, the encode and
-// the update logs still run, since the transaction's changes stand.
+// phase, whose update would be missing. A type's failure to build its event
+// (a panic in its prepareFire) skips only that type's observers: the commit
+// completes, every other observer fires, and the panic is returned as built,
+// for the caller to raise after the observer phase. Otherwise a panic while
+// the events are built is returned as built, for the caller to raise once
+// d.mu is released, with no observer phase; the GC, the encode and the update
+// logs still run, since the transaction's changes stand.
 func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte), update []byte, cleanup bool, built any) {
+	var firePanic any
 	func() {
 		defer func() {
 			if r := recover(); r != nil && !panicking {
 				built = r
 			}
 		}()
-		phase2 = buildPhase2(d, txn)
+		phase2, firePanic = buildPhase2(d, txn)
 	}()
 	cleanup = !panicking && built == nil && d.prepareRemoteCleanup(txn)
 	func() {
@@ -1440,6 +1569,9 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		}
 		update = collectAndEncodeLocked(d, txn)
 	}()
+	if built == nil && !panicking {
+		built = firePanic
+	}
 	return phase2, update, cleanup, built
 }
 
@@ -1497,6 +1629,13 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		}
 
 		phase2, update, cleanup, built := commitLocked(d, txn, r != nil)
+		// A panic in the document's apply check, kept while the apply or its
+		// drain was taken back, so that the transaction commits whole before
+		// the panic goes on: it is re-raised after the unlock, like a panic in
+		// fn (WithApplyCheck).
+		if checked := checkPanicOf(txn); checked != nil && r == nil {
+			r = checked
+		}
 		// The report of a remote apply that committed, after the commit's own
 		// work and under the lock the apply held, so the structs it reports are
 		// the ones the document is left holding and a panicking callback cannot
@@ -1513,9 +1652,10 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 			r = reported
 		}
 		if built != nil {
-			// A panic while the events were built (a type's prepareFire) is
-			// re-raised below, after the unlock, like a panic in fn, and no
-			// observer fires.
+			// A panic while the events were built is re-raised below, after
+			// the unlock and whatever observers fire, like a panic in fn. One
+			// in a type's prepareFire skips only that type's observers; one
+			// elsewhere in building them leaves no observer to fire.
 			r = built
 		}
 
@@ -1537,6 +1677,13 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		// mutating d.share unsynchronized. See Transaction.done.
 		txn.done = true
 		d.mu.Unlock()
+
+		// The owner's callback for a remote apply that committed, before any
+		// observer runs and with the lock released (ApplyBudget.Integrated).
+		// A panic in it is raised after the observers.
+		if r == nil {
+			r = runIntegrated(txn)
+		}
 
 		if cleanup {
 			// Runs even if an observer panics, as Yjs runs the cleanup.
@@ -1638,9 +1785,15 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 //     panic reaches the caller afterwards. If more than one panics, or fn
 //     and an observer both panic, the last panic in firing order reaches
 //     the caller, as the last throw does in Yjs.
-//   - If building the observer events panics after fn returned (a type's
-//     event preparation, under the lock), d.mu is released too, no observer
-//     fires, and that panic reaches the caller.
+//   - A type whose observer event cannot be built skips only its own
+//     observers. The transaction still commits and every other observer
+//     fires, OnUpdate included; then that panic reaches the caller, unless fn
+//     or an observer panicked too. Yjs builds a text's delta lazily, inside
+//     its observer's slot, so there an earlier observer's panic would not
+//     replace it.
+//   - If building the observer events panics elsewhere after fn returned,
+//     d.mu is released too, no observer fires, and that panic reaches the
+//     caller.
 func (d *Doc) Transact(fn func(*Transaction), origin ...any) {
 	_ = d.transactInternal(context.Background(), func(t *Transaction) error {
 		fn(t)
@@ -1692,7 +1845,7 @@ func (d *Doc) OnUpdate(fn func(update []byte, origin any)) func() {
 		defer d.mu.Unlock()
 		for i, s := range d.onUpdate {
 			if s.id == id {
-				d.onUpdate = append(d.onUpdate[:i], d.onUpdate[i+1:]...)
+				d.onUpdate = slices.Delete(d.onUpdate, i, i+1)
 				return
 			}
 		}
@@ -1716,7 +1869,7 @@ func (d *Doc) OnAfterTransaction(fn func(*Transaction)) func() {
 		defer d.mu.Unlock()
 		for i, s := range d.onAfterTxn {
 			if s.id == id {
-				d.onAfterTxn = append(d.onAfterTxn[:i], d.onAfterTxn[i+1:]...)
+				d.onAfterTxn = slices.Delete(d.onAfterTxn, i, i+1)
 				return
 			}
 		}
@@ -1737,7 +1890,7 @@ func (d *Doc) OnSubdocs(fn func(SubdocsEvent)) func() {
 		defer d.mu.Unlock()
 		for i, s := range d.onSubdocs {
 			if s.id == id {
-				d.onSubdocs = append(d.onSubdocs[:i], d.onSubdocs[i+1:]...)
+				d.onSubdocs = slices.Delete(d.onSubdocs, i, i+1)
 				return
 			}
 		}
@@ -1823,6 +1976,24 @@ func (d *Doc) StructCount() int {
 	return d.store.Count()
 }
 
+// ClientCount returns how many clients the document holds structs from: every
+// client with an item in the document, whether deleted or garbage-collected
+// since, so a client counts from the first of its writes that integrates here
+// and stays counted. It is the number of clients StateVector returns.
+//
+// A client that has only deleted is not counted, nor is a client whose every
+// struct is parked until a missing dependency arrives (PendingStats reports
+// them), and a subdocument's clients are counted by its own Doc.
+//
+// ClientCount allocates nothing and takes the same time however many clients
+// the document holds. It takes the document's read lock, and so must not be
+// called inside a Transact callback (see Transact and GetText).
+func (d *Doc) ClientCount() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.store.clients)
+}
+
 // EncodeStateAsUpdate encodes the full document state as a V1 binary update.
 func (d *Doc) EncodeStateAsUpdate() []byte {
 	return EncodeStateAsUpdateV1(d, nil)
@@ -1906,6 +2077,17 @@ type PendingStats struct {
 	// across all clients. Each range is one [clock, clock+len) span.
 	DeleteRanges int
 
+	// ContentBytes is the bytes the parked structs hold now, as
+	// ApplyBudget.Bytes counts a struct's (structBytes): its content - text
+	// and binary as they are, a value as the words it takes - and the map
+	// key it carries. A struct with neither origin carries its key from its
+	// decode on, as long as its sender made it, and one with an origin
+	// carries its origin's key once that origin is known. A caller that
+	// charges what the queue holds reads it after each apply rather than
+	// summing what each apply added, since a drain, a merge or a discard
+	// takes content out of the queue too.
+	ContentBytes int
+
 	// MissingFor lists the ClientIDs that pending items reference but
 	// haven't yet received. Sorted ascending. Read-only.
 	MissingFor []ClientID
@@ -1922,6 +2104,7 @@ func (d *Doc) PendingStats() PendingStats {
 	stats := PendingStats{}
 	if d.store.pending != nil {
 		stats.Items = d.store.pending.heldStructs()
+		stats.ContentBytes = d.store.pending.bytes
 		// missing is a StateVector (map[ClientID]uint64) — extract sorted keys
 		missing := make([]ClientID, 0, len(d.store.pending.missing))
 		for c := range d.store.pending.missing {
