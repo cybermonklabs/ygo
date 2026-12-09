@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -49,8 +50,10 @@ func (s *Server) safeHook(name string, fn func()) {
 
 // defaultPeerWriteTimeout is the deadline on one WebSocket write when
 // Server.PeerWriteTimeout is not set. A peer that stops reading is detected
-// and disconnected within this window, so a slow reader cannot block the
-// broadcast loop for every other peer.
+// within this window and nothing more is written to it, so a slow reader
+// cannot block the broadcast loop for every other peer. A peer that stays
+// connected can keep its place in its room until the later read deadline a
+// failed write sets (failedWriteReadWait).
 const defaultPeerWriteTimeout = 10 * time.Second
 
 // defaultCloseFrameTimeout is the deadline on the close frame sent for a
@@ -62,18 +65,14 @@ const defaultCloseFrameTimeout = time.Second
 // frame payload is at most 125 bytes, two of them the code.
 const maxCloseReasonBytes = 123
 
-// closeFrameFor returns the close frame a cancel cause asks for, or nil when
-// the cause names no sendable close code.
-func closeFrameFor(cause error) []byte {
+// causeClose returns the close code and reason a cancel cause asks for; ok is
+// false when the cause names no sendable close code.
+func causeClose(cause error) (code int, reason string, ok bool) {
 	var cc interface{ CloseCode() (int, string) }
 	if !errors.As(cause, &cc) {
-		return nil
+		return 0, "", false
 	}
-	code, reason, ok := sendableClose(cc.CloseCode())
-	if !ok {
-		return nil
-	}
-	return gws.FormatCloseMessage(code, reason)
+	return sendableClose(cc.CloseCode())
 }
 
 // sendableClose returns the code and reason a close frame carries for code
@@ -198,6 +197,21 @@ func (s *Server) closeFrameTimeout() time.Duration {
 		return s.CloseFrameTimeout
 	}
 	return defaultCloseFrameTimeout
+}
+
+// failedWriteReadWait is how long the read loop goes on reading a peer after
+// a write to it failed (see writeToConn). A peer that has gone left what it
+// sent, its close frame among it, to be read at once, so the wait bounds only
+// a peer that stays connected, which keeps its place in its room until then.
+// It is closeHandshakeTimeout, the time a peer sent a close frame has to
+// answer it, so a peer the server stops writing to is waited for no longer
+// than one the server closes. A test may set readWaitAfterFailedWrite to
+// replace it.
+func (s *Server) failedWriteReadWait() time.Duration {
+	if s.readWaitAfterFailedWrite > 0 {
+		return s.readWaitAfterFailedWrite
+	}
+	return closeHandshakeTimeout
 }
 
 // SlowPeerPolicy selects how the server reacts when a peer's broadcast write
@@ -817,10 +831,24 @@ func (s *Server) markIdleIfEmpty(r *room) {
 // Server.Authorize (issue #59). Additional per-connection settings can be added
 // here in a backward-compatible way.
 type ConnectionConfig struct {
-	// ReadOnly makes the peer receive broadcasts while its sync and awareness
-	// updates neither change the room nor reach other peers, and its awareness
-	// update gets an empty response.
+	// ReadOnly makes the peer receive broadcasts while its sync updates
+	// neither change the room nor reach other peers. Unless
+	// AwarenessWhileReadOnly is set, its awareness updates do not either, and
+	// each gets an empty response.
 	ReadOnly bool
+
+	// AwarenessWhileReadOnly applies only while ReadOnly is set. It applies
+	// and relays the peer's awareness updates as a read-write peer's are,
+	// under the same caps, and removes the peer's clients when it leaves, so
+	// a viewer's presence and cursor reach the room while its sync updates are
+	// still dropped and answered as ReadOnly says. Like a read-write peer, the
+	// viewer can then also update or remove the awareness state of another
+	// connection's clients. @hocuspocus/server shares a read-only
+	// connection's awareness the same way. The zero value keeps ReadOnly's
+	// behaviour. The ConnectionConfig that OnTokenAuth or OnTokenAuthContext
+	// returns replaces the connection's, so a token answer without it turns it
+	// off.
+	AwarenessWhileReadOnly bool
 }
 
 // Server is a net/http-compatible WebSocket handler.
@@ -1009,20 +1037,20 @@ type Server struct {
 
 	// OnStateAnswer, if non-nil, runs immediately before the room answers a
 	// peer's SyncStep1 with the room's whole state, and its release runs
-	// once that answer has been handed to the peer's writer. Answering
-	// decodes the room's state into a merge store before it cuts it into
-	// frames, so the answer costs the server memory in proportion to what
-	// the room holds and not to the frame it arrived in; this is where an
-	// owner weighs that cost, admits the answer, or refuses it and closes
-	// the peer. A refusal sends no answer. Nil keeps the behaviour without
-	// a hook exactly: the room answers every SyncStep1. See
-	// StateAnswerHook.
+	// once that answer has been handed to the peer's writer. The answer
+	// holds every frame of the room's state at once, so it costs the server
+	// memory in proportion to what the room holds and not to the frame it
+	// arrived in; this is where an owner weighs that cost, admits the
+	// answer, or refuses it and closes the peer. A refusal sends no answer.
+	// Nil keeps the behaviour without a hook exactly: the room answers every
+	// SyncStep1. See StateAnswerHook.
 	OnStateAnswer StateAnswerHook
 
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band
 	// Auth message (tag 2). A nil error accepts the connection and replies
-	// Authenticated (scope from the returned ConnectionConfig.ReadOnly, which
-	// replaces the one Authorize gave the connection); a non-nil error replies
+	// Authenticated (scope from the returned ConnectionConfig.ReadOnly; the
+	// returned ConnectionConfig, its AwarenessWhileReadOnly included, replaces
+	// the one Authorize gave the connection); a non-nil error replies
 	// PermissionDenied(err) and closes with WS 4401. When OnTokenAuth and
 	// OnTokenAuthContext are both nil, tag-2 frames are silently ignored
 	// (unchanged legacy behavior).
@@ -1166,9 +1194,12 @@ type Server struct {
 	// PeerWriteTimeout is the deadline on one write to a peer: each frame
 	// the writer goroutine takes off the queue (writeToConn) and the close
 	// frame a disconnect sends (sendCloseFrame). A write that passes it
-	// closes the connection, which the reader sees as 1006, with no close
-	// frame to say why. Zero (the default) uses 10 s, the deadline this
-	// server used before the field existed.
+	// ends the connection, which the reader sees as 1006, with no close
+	// frame to say why: after a frame from the queue the server writes
+	// nothing more and closes the connection once it has read what the
+	// peer already sent, five seconds later at most, and after a close
+	// frame it closes the connection at once. Zero (the default) uses 10 s,
+	// the deadline this server used before the field existed.
 	//
 	// It is a field because how slow a reader may be is the embedder's to
 	// say, and this package's constant disagrees with the embedder's own
@@ -1318,13 +1349,23 @@ type Server struct {
 	// (resolves to realClock). Tests inject a fake for deterministic debounce.
 	clock wsClock
 
+	// readWaitAfterFailedWrite replaces failedWriteReadWait when positive.
+	// Zero in production (resolves to closeHandshakeTimeout). Tests set a
+	// short one, so a peer whose write failed leaves its room without the
+	// five-second wait.
+	readWaitAfterFailedWrite time.Duration
+
 	// mergeFn merges a batch of V1 updates. nil in production (resolves to
 	// crdt.MergeUpdatesV1). Tests inject a failing merge to exercise fallback.
 	mergeFn func(...[]byte) ([]byte, error)
 
 	// MaxPendingItems caps each document's parked items and, separately, parked
-	// delete ranges (crdt.WithMaxPendingItems).
+	// delete ranges unless MaxPendingDeleteRanges is set (crdt.WithMaxPendingItems).
 	MaxPendingItems int
+	// MaxPendingDeleteRanges, when positive, caps each document's parked delete
+	// ranges apart from MaxPendingItems (crdt.WithMaxPendingDeleteRanges); it
+	// applies once the room's stored state has loaded, as MaxPendingItems does.
+	MaxPendingDeleteRanges int
 
 	// HandshakeTimeout caps how long a peer may stay connected without sending
 	// any message after the WebSocket upgrade completes. This is the first-line
@@ -1983,6 +2024,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	loadErr := s.loadRoomDoc(r, name)
 	// Cap only after the stored state is in, since it can hold more than the cap.
 	r.doc.SetMaxPendingItems(s.MaxPendingItems)
+	r.doc.SetMaxPendingDeleteRanges(s.MaxPendingDeleteRanges)
 	// #60 — fire OnLoadDocument AFTER persistence bootstrap but BEFORE the
 	// persistence worker starts, so a hook returning an error fails room creation
 	// cleanly. Runs off-lock now (#182), so a slow hook no longer stalls other
@@ -2128,7 +2170,10 @@ func (s *Server) failRoomLoad(r *room, name string, loadErr error) {
 // CloseCode() (int, string), directly or wrapped, ServeHTTP first sends the
 // peer a close frame with that code and reason, so an embedder can end one
 // session with an application close code (4000–4999) such as "session
-// revoked". Only 1000 and 3000–4999 are sent; the reason is truncated to 123
+// revoked", and waits up to five seconds for the peer's own close frame
+// before it closes the socket (RFC 6455's closing handshake), since a socket
+// closed while the peer is still sending is reset and the peer then loses the
+// frame. Only 1000 and 3000–4999 are sent; the reason is truncated to 123
 // bytes and invalid UTF-8 is dropped from it. The peer's input is ignored from
 // the cancel on. Any other cause, or an unsendable code, closes the socket
 // without a close frame, as before.
@@ -2139,7 +2184,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Authorize (issue #59) takes precedence over AuthFunc when both are set: it
 	// both accepts/rejects and reports per-connection config (read-only). AuthFunc
 	// grants read-write. Rejecting either way is a 401 before the upgrade.
-	var readOnly bool
+	var readOnly, awarenessWhileRO bool
 	switch {
 	case s.Authorize != nil:
 		cfg, ok := s.Authorize(r)
@@ -2147,7 +2192,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		readOnly = cfg.ReadOnly
+		readOnly, awarenessWhileRO = cfg.ReadOnly, cfg.AwarenessWhileReadOnly
 	case s.AuthFunc != nil:
 		if !s.AuthFunc(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -2236,6 +2281,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeBudget:       s.PeerWriteQueueBytes,
 		limiter:           s.newPeerLimiter(),
 		readOnly:          readOnly,
+		awarenessWhileRO:  awarenessWhileRO,
 		hocuspocusFraming: s.HocuspocusFraming,
 		ctx:               r.Context(),
 	}
@@ -2294,9 +2340,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// point, a TOCTOU loss returned without cleanup, leaking runWriter (#33).
 	go p.runWriter()
 
+	// answered is whether the read loop ended on the peer's close frame, which
+	// completes a closing handshake the server began.
+	answered := false
 	defer func() {
 		close(p.done) // H1: unblock the context-watcher goroutine
 		p.handleDisconnect()
+		if p.closeSent.Load() && !answered {
+			// The peer may still be reading what came before the close frame.
+			p.lingerClose()
+			return
+		}
 		_ = ws.Close() // close errors during teardown are expected; not logged
 	}()
 
@@ -2307,12 +2361,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		select {
 		case <-ctx.Done():
-			// A cause naming a close code is sent to the peer before the socket
-			// closes. The read loop drops input meanwhile, since WriteControl can
-			// wait on a writer stuck on a peer that has stopped reading.
-			if frame := closeFrameFor(context.Cause(ctx)); frame != nil {
-				p.inputClosed.Store(true)
-				_ = ws.WriteControl(gws.CloseMessage, frame, time.Now().Add(s.closeFrameTimeout()))
+			// A cause naming a close code is sent to the peer, with the closing
+			// handshake, and the read loop's teardown then ends the connection
+			// (closeForCause).
+			if code, reason, ok := causeClose(context.Cause(ctx)); ok && p.closeForCause(code, reason) {
+				return
 			}
 			p.closeConn()
 		case <-s.shutdownCh:
@@ -2341,25 +2394,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// indefinitely. After the first successful ReadMessage we clear the
 	// deadline; downstream slow-peer protection is handled by the writeCh
 	// disconnect-on-overflow path (see #19) and gorilla/websocket's pong
-	// handling. See #47.
-	if err := ws.SetReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+	// handling. See #47. Neither deadline replaces the one a failed write
+	// sets, which ends the loop of a peer the server no longer writes to
+	// (setReadLoopDeadline).
+	if err := p.setReadLoopDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
 		return
 	}
 	firstMessage := true
 	for {
-		_, data, err := ws.ReadMessage()
+		_, msg, err := ws.NextReader()
 		if err != nil {
+			var closed *gws.CloseError
+			answered = errors.As(err, &closed)
 			break
 		}
 		if p.inputClosed.Load() {
-			// Continue, not break, so the deferred teardown neither drops the
-			// queued close frame nor races the one being sent.
+			// The peer's input is dropped from a close on, as it is read,
+			// through io.Discard's small pooled buffer: until the peer's close
+			// frame ends the loop, a peer could otherwise make the server hold
+			// a frame as large as MaxMessageBytes for nothing. Continue, not
+			// break, so the deferred teardown neither drops the queued close
+			// frame nor races the one being sent.
+			if _, err := io.Copy(io.Discard, msg); err != nil {
+				break
+			}
 			continue
+		}
+		data, err := io.ReadAll(msg)
+		if err != nil {
+			break
 		}
 		if firstMessage {
 			// Clear the handshake deadline; subsequent reads can take as long
 			// as the WebSocket protocol's own pong-timeout machinery allows.
-			if err := ws.SetReadDeadline(time.Time{}); err != nil {
+			if err := p.setReadLoopDeadline(time.Time{}); err != nil {
 				return
 			}
 			firstMessage = false
