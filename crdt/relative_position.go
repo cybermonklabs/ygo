@@ -86,9 +86,11 @@ func CreateRelativePositionFromIndex(t sharedType, index int, assoc int) Relativ
 		index--
 	}
 
+	// The walk counts the sequence alone: an attribute shares the list but
+	// holds no position, as in Yjs, whose sequence list does not hold it.
 	remaining := index
 	for item := at.start; item != nil; item = item.Right {
-		if item.Deleted || !item.Content.IsCountable() {
+		if item.Deleted || !item.countsInLength() {
 			continue
 		}
 		n := nativeContentLen(item.Content)
@@ -98,8 +100,9 @@ func CreateRelativePositionFromIndex(t sharedType, index int, assoc int) Relativ
 			return RelativePosition{Item: &id, Assoc: assoc}
 		}
 		remaining -= n
-		// For assoc < 0 at the last item: anchor to that item's last clock.
-		if item.Right == nil && assoc < 0 {
+		// For assoc < 0 at the last sequence item: anchor to that item's last
+		// clock.
+		if assoc < 0 && nextSequenceItem(item.Right) == nil {
 			lastClock := item.ID.Clock + item.Content.Len() - 1
 			return RelativePosition{Item: &ID{Client: item.ID.Client, Clock: lastClock}, Assoc: assoc}
 		}
@@ -170,14 +173,15 @@ func ToAbsolutePosition(doc *Doc, rp RelativePosition) (AbsolutePosition, bool) 
 		diff = int(offset)
 	}
 
-	// Count all non-deleted countable items that come before anchor_item in the
-	// linked list. These contribute to the absolute index.
+	// Count all non-deleted countable sequence items that come before
+	// anchor_item in the linked list. These contribute to the absolute index;
+	// an attribute does not.
 	index := 0
 	for cur := at.start; cur != nil; cur = cur.Right {
 		if cur == item {
 			break
 		}
-		if !cur.Deleted && cur.Content.IsCountable() {
+		if !cur.Deleted && cur.countsInLength() {
 			index += nativeContentLen(cur.Content)
 		}
 	}

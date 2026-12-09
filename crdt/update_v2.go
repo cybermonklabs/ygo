@@ -603,6 +603,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	// Same panic recovery as applyV1Txn — guard against crafted V2 updates
 	// that force a Splice on non-splittable content types.
 	applying := false
+	defer txn.endJudgedOrigin()
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = recoveredApplyErr(r)
@@ -627,6 +628,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 		retErr = endRemoteApply(txn, retErr)
 	}()
+	txn.selectJudgedOrigin()
 
 	dec, err := newV2Decoder(update)
 	if err != nil {
@@ -814,7 +816,9 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		return err
 	}
 
-	return nil
+	// The document's apply check judges what the update left, before the
+	// drain, as in the V1 apply (checkApply).
+	return checkApply(txn)
 }
 
 func decodeItemV2(dec *v2Decoder, doc *Doc, client ClientID, clock uint64, info byte) (*Item, uint64, error) {
