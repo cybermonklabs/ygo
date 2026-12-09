@@ -408,17 +408,18 @@ func (d *Doc) ordinaryPendingReady() bool {
 // nothing, and not a phase of the landing's apply. The landing's check and
 // its ApplyView.Inserted are shown the guarded structs alone, and what an
 // unjudged origin parked (a move, a subdocument) never enters the landing's
-// journal, whose rollback cannot take either back. SetJudgedOrigins judges
-// the drain as guardedPendingRetryOrigin and not as the landing. A selector
-// that leaves that origin out gives the drain the unbounded path. With no
-// selector, or one that selects it, the drain keeps a journal of its own and
-// the document's check judges it (ApplyView.Drained); a refusal takes the
-// drain back while the landing stands (ErrApplyCheckDrain). The error of this
-// apply is the drain's and never the landing's, so the caller drops no
-// guarded item for it and tries no landing again. Nor is it anyone else's: a
-// landing runs after another commit's observers, with no caller to return an
-// error to, and what a refused drain kept parked is drained again by the next
-// apply that fills a gap, as after any apply whose drain was refused.
+// journal. SetJudgedOrigins judges the drain as guardedPendingRetryOrigin and
+// not as the landing. A selector that leaves that origin out gives the drain
+// the unbounded path. With no selector, or one that selects it, the drain
+// keeps a journal of its own and the document's check judges it
+// (ApplyView.Drained); a refusal takes the drain back while the landing
+// stands (ErrApplyCheckDrain), moves and subdocuments it landed included, to
+// what the landing left (drainParked). The error of this apply is the drain's
+// and never the landing's, so the caller drops no guarded item for it and
+// tries no landing again. Nor is it anyone else's: a landing runs after
+// another commit's observers, with no caller to return an error to, and what
+// a refused drain kept parked is drained again by the next apply that fills a
+// gap, as after any apply whose drain was refused.
 //
 // The commit reads the landing's apply state, which is kept across the drain
 // and takes from the drain's what the commit owes it (keepDrain). A landing

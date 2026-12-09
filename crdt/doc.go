@@ -891,6 +891,19 @@ func (d *Doc) detachSubdoc(item *Item) {
 	}
 }
 
+// unlinkSubdoc gives d, the subdocument of item, a parked holder a drain taken
+// back had landed, the links it had as it waited: none, and not detached
+// (drainParked). The drain attached d to item, and detached it again when it
+// also deleted item; either is undone, so the drain that lands item later
+// attaches d once (attachSubdoc). Links d has to another holder stay.
+func (d *Doc) unlinkSubdoc(item *Item) {
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
+	if d.item == item || d.item == nil && d.detached {
+		d.item, d.parent, d.detached = nil, nil, false
+	}
+}
+
 // reattachSubdoc puts back the links detachSubdoc dropped, where the apply
 // that deleted item is rolled back whole and item is alive again
 // (applyJournal.rollBackTo). Without it a refused update leaves the

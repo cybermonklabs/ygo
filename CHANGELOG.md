@@ -31,6 +31,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   persistence and relay observers are registered, before the room is published
   as ready.
 
+### Fixed
+
+- A judged drain that a check, a scan bound or a budget takes back now gives
+  back what it changed outside the document's lists. The targets of the moves
+  it landed are held again by the moves that held them when the drain began.
+  The subdocuments it attached or detached are linked, registered and
+  reported as before the drain, and a parked holder keeps its own
+  subdocument for the drain that lands it later. Before, a refused judged
+  drain of a trusted move left its target moved by a move the document no
+  longer held (reading `[b c]` with length 3), and a refused trusted
+  subdocument stayed registered and reported added.
+
 No Yjs wire change. Every option is off by default.
 
 ## [1.55.1-sami.43] — 2026-12-03

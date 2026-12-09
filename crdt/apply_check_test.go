@@ -521,6 +521,7 @@ func TestUnit_ApplyCheck_ARefusedDrainIsTakenBackAndTheUpdateStands(t *testing.T
 	if got := EncodeStateAsUpdateV1(s.doc, nil); !bytes.Equal(got, want) {
 		t.Fatalf("the document's state is not the control's with the parked struct beside it (%d bytes, want %d)", len(got), len(want))
 	}
+	requireDrainLinksSound(t, s.doc)
 }
 
 // The take-back parks the struct again as the drain found it, so each later
@@ -551,6 +552,7 @@ func TestUnit_ApplyCheck_ARefusedDrainRepeatsWithEachApplyThatRetriesIt(t *testi
 		if calls != 2 {
 			t.Fatalf("apply %d: the check ran %d times, want 2: the update, then the drain", i, calls)
 		}
+		requireDrainLinksSound(t, s.doc)
 	}
 
 	s.doc.SetApplyCheck(passEverything)
@@ -607,6 +609,7 @@ func TestUnit_ApplyCheck_APanicOnTheDrainTakesTheDrainBackThenIsRaised(t *testin
 	if *updates != 1 {
 		t.Fatalf("OnUpdate was handed %d updates, want the update that stood", *updates)
 	}
+	requireDrainLinksSound(t, s.doc)
 }
 
 // The view reads only while its check runs and only the document the check

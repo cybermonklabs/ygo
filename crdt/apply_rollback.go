@@ -46,7 +46,8 @@ import (
 //   - root types named since the point;
 //   - the transaction's record of what changed;
 //   - for the whole apply, the pending queue, pending deletes and pending moves
-//     as they stood, and which move holds each target (movedBefore). The
+//     as they stood, and which move holds each target (movedBefore; a drain
+//     taken back keeps its own record, drainMoved). The
 //     parked items, the clocks the queue waits on (its missing map) and the
 //     pending deletes are kept by reference, not copied, so an apply costs
 //     nothing in proportion to what earlier updates parked. The apply only
@@ -72,7 +73,9 @@ import (
 // (tryMergeWithLefts) once the items between the halves are gone. A remote
 // update that would integrate a subdocument or a move is refused before
 // anything is integrated, since registering either reaches outside the
-// document's lists (refuseOnBoundedDoc).
+// document's lists (refuseOnBoundedDoc). A drain can still land one that an
+// unbounded apply parked, and a drain taken back gives back what it changed
+// outside the lists, as of the drain's start (drainParked).
 
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
@@ -491,6 +494,18 @@ func reportApply(txn *Transaction) {
 // parked item the drain integrated, trimmed or split gets back the fields the
 // drain found it with (keepParked), and parkAgain clears the neighbours and
 // the move the drain gave it.
+//
+// A drain can land what an unbounded apply parked, a move or a subdocument
+// that no bounded apply takes from its own update (refuseOnBoundedDoc), and
+// the take-back gives back what landing either changed outside the lists. A
+// target the drain's moves won is held again by the move that held it as the
+// drain began (drainMoved), which is not always the one that held it as the
+// transaction began: what the transaction did before the drain stands. The
+// transaction's records of the subdocuments added, removed and loaded go back
+// to the drain's start (drainSubdocs), so its commit registers, evicts and
+// reports none the drain touched, and a parked holder's subdocument, which
+// keepParked keeps, is attached to nothing again (Doc.unlinkSubdoc), so the
+// drain that lands it later attaches the same document once.
 func drainParked(txn *Transaction, drain func()) {
 	j := txn.applyJournal()
 	if j == nil {
@@ -501,6 +516,7 @@ func drainParked(txn *Transaction, drain func()) {
 	point := pointNow(txn, s.StateVector())
 	point.inserted = len(j.insertedOrder)
 	pending, pendingDs, pendingMoves := s.pending, parkedDeletesOf(s), pendingMovesOf(s)
+	moved, subdocs := movedAt(txn), subdocsAt(txn)
 	// A drain lands only what the queue and the pending deletes hold, so one
 	// that finds both empty has nothing for the apply check to judge.
 	queued := pending.heldStructs() > 0 || len(s.pendingDs.clients) > 0
@@ -533,8 +549,13 @@ func drainParked(txn *Transaction, drain func()) {
 		}
 		j.rollBackTo(txn, &point)
 		j.drain = nil
+		moved.restore(txn)
+		subdocs.restore(txn)
 		for item, as := range j.parkedAs {
 			*item = as
+			if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
+				cd.Doc.unlinkSubdoc(item)
+			}
 		}
 		j.parkedAs = nil
 		s.pending = parkAgain(s, pending)
@@ -572,6 +593,60 @@ func drainParked(txn *Transaction, drain func()) {
 	}()
 	drain()
 	checkDrain(txn, j, &point, queued)
+}
+
+// drainMoved is, for each target the transaction's moves won before a drain
+// began (Transaction.movedBefore), the move that held it then. It is nil when
+// the transaction had moved nothing, as nearly every apply has not.
+type drainMoved map[*Item]*Item
+
+func movedAt(txn *Transaction) drainMoved {
+	if len(txn.movedBefore) == 0 {
+		return nil
+	}
+	at := make(drainMoved, len(txn.movedBefore))
+	for target := range txn.movedBefore {
+		at[target] = target.MovedBy
+	}
+	return at
+}
+
+// restore gives each target the transaction's moves won back the move that
+// held it as the drain began. A target the drain alone won had not changed
+// in the transaction before the drain, so the move that held it as the
+// transaction began is that one too, and the target leaves movedBefore. A
+// target won earlier in the transaction keeps what that earlier work won (the
+// supply resolving a pending move, a delete of a winning move, a guarded
+// landing before its drain), which stands with the update. The target renders
+// where it did again, so its parent's search markers are cleared.
+func (m drainMoved) restore(txn *Transaction) {
+	for target, before := range txn.movedBefore {
+		if mover, held := m[target]; held {
+			target.MovedBy = mover
+		} else {
+			target.MovedBy = before
+			delete(txn.movedBefore, target)
+		}
+		if target.Parent != nil {
+			target.Parent.clearMarkers()
+		}
+	}
+}
+
+// drainSubdocs is the transaction's records of the subdocuments it added,
+// removed and loaded (Transaction.subdocsAdded) as a drain began, each nil
+// when the transaction had none, as nearly every apply has not.
+type drainSubdocs struct{ added, removed, loaded map[*Doc]struct{} }
+
+func subdocsAt(txn *Transaction) drainSubdocs {
+	return drainSubdocs{maps.Clone(txn.subdocsAdded), maps.Clone(txn.subdocsRemoved), maps.Clone(txn.subdocsLoaded)}
+}
+
+// restore puts the records back, so the commit neither registers nor reports
+// a subdocument the drain attached, nor evicts one whose holder the drain
+// deleted, which rollBackTo gave its holder back (Doc.reattachSubdoc).
+func (s drainSubdocs) restore(txn *Transaction) {
+	txn.subdocsAdded, txn.subdocsRemoved, txn.subdocsLoaded = s.added, s.removed, s.loaded
 }
 
 // keepQueueFor records, before a park merges arrivals into the queue the
@@ -655,6 +730,12 @@ func parkAgain(s *StructStore, found *pendingUpdate) *pendingUpdate {
 // item in two places: tryIntegrate, which resolves, trims and integrates it,
 // and a split of an item it integrated, which leaves the item's first part in
 // it (splitItem, drained).
+//
+// A subdocument's holder keeps its own content: a copy of it is a different
+// document (ContentDoc.Copy), which the drain that later lands the holder
+// would attach in place of the one the sender embedded. Neither place changes
+// that content: a holder is one clock long, so tryIntegrate never trims it
+// and a split never cuts it.
 func (j *applyJournal) keepParked(item *Item) {
 	if j.drain == nil || j.at != j.drain {
 		return
@@ -666,7 +747,9 @@ func (j *applyJournal) keepParked(item *Item) {
 		j.parkedAs = make(map[*Item]Item)
 	}
 	as := *item
-	as.Content = item.Content.Copy()
+	if _, holder := item.Content.(*ContentDoc); !holder {
+		as.Content = item.Content.Copy()
+	}
 	j.parkedAs[item] = as
 }
 

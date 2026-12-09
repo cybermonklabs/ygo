@@ -210,6 +210,7 @@ func TestUnit_IntegrateScanBudget_TheScanCountHoldsADrainThatStaysAndOneTakenBac
 		if got := doc.StateVector().Clock(99); got != c.clock {
 			t.Fatalf("bounded at %d, client 99's clock is %d, want %d", c.bound, got, c.clock)
 		}
+		requireDrainLinksSound(t, doc)
 	}
 }
 
@@ -269,6 +270,7 @@ func TestUnit_IntegrateScanBudget_ABudgetedApplysDrainDrawsOnTheApplysOwnAllowan
 			if parked := doc.PendingStats().Items; parked != c.parked {
 				t.Fatalf("%d items are parked, want %d", parked, c.parked)
 			}
+			requireDrainLinksSound(t, doc)
 		})
 	}
 }

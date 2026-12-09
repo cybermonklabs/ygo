@@ -40,11 +40,22 @@ leaves the drain unbounded, so a move or subdocument a trusted origin parked
 lands as that origin's applies do. With no selector, the drain is judged:
 the check runs on it with `ApplyView.Drained` true, and a drain it refuses is
 taken back while the landing stands. Neither a drain refusal nor its error
-drops a guarded item. The landing's `ApplyReport` counts the landing's
-structs, bytes and decoded values. `GuardedLanding.Update`,
-`LoggedUpdate.Update`, OnUpdate and `Doc.OnGuardedCommit` hand out the one
-committed V1 diff of both. `Doc.OnGuardedCommit` observes landing commits
-alone, without adding observer snapshot work to other transactions.
+drops a guarded item.
+
+A judged drain that is taken back, after a landing or after an ordinary
+judged apply, gives back what it changed outside the document's lists: each
+target of a move it landed is held again by the move that held it when the
+drain began, and each subdocument it attached or detached is linked,
+registered and reported as before. The parked holder keeps the subdocument
+its sender embedded, so the drain that later lands it attaches that document
+once. Before this, a refused drain of a trusted move left the target held by
+a move the document no longer held.
+
+The landing's `ApplyReport` counts the landing's structs, bytes and decoded
+values. `GuardedLanding.Update`, `LoggedUpdate.Update`, OnUpdate and
+`Doc.OnGuardedCommit` hand out the one committed V1 diff of both.
+`Doc.OnGuardedCommit` observes landing commits alone, without adding
+observer snapshot work to other transactions.
 
 `CutUpdateV1` divides an update by client-clock ranges, splitting structs at
 range boundaries. The kept update has skips in place of removed structs

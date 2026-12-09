@@ -119,6 +119,7 @@ func TestUnit_IntegrateScan_TakenBackDrainParksTheQueueAgainAsItFoundIt(t *testi
 				if got := fmt.Sprintf("%+v", doc.PendingStats()); got != stats {
 					t.Fatalf("after the drain was taken back the pending queue is %s, want %s as it was", got, stats)
 				}
+				requireDrainLinksSound(t, doc)
 				copied := New()
 				if err := ApplyUpdateV1(copied, EncodeStateAsUpdateV1(doc, nil), nil); err != nil {
 					t.Fatal(err)

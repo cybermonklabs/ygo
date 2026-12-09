@@ -257,6 +257,7 @@ func refusedDrain(t *testing.T, refusal error) {
 	if _, ok := origins[1].(*GuardedLanding); !ok {
 		t.Fatalf("the second commit's origin is %T, want the landing", origins[1])
 	}
+	requireDrainLinksSound(t, d)
 }
 
 func TestUnit_GuardedLanding_ARefusedDrainIsTakenBackAndTheLandingStands(t *testing.T) {
@@ -320,6 +321,7 @@ func TestUnit_GuardedLanding_OrdinaryPendingRetryKeepsDefaultCheckWhenParkingTur
 	if s := d.PendingStats(); s.Guarded != 0 || s.Items != 1 {
 		t.Fatalf("pending %+v, want the refused park still in the ordinary queue", s)
 	}
+	requireDrainLinksSound(t, d)
 }
 
 // The landing's check is shown the guarded items alone, and the check of the
@@ -526,6 +528,7 @@ func TestUnit_GuardedLanding_ItsApplyReportCountsTheLandingWhenItDrains(t *testi
 			if r := landed[0]; r.Integrated != 1 || r.Bytes != 1 || r.Decoded != 1 {
 				t.Fatalf("the landing reports %+v, want the one struct, byte and decoded value of U", r)
 			}
+			requireDrainLinksSound(t, d)
 		})
 	}
 }
