@@ -16,6 +16,11 @@ type ApplyOption func(*applyOptions)
 type applyOptions struct {
 	noFormatCleanup bool
 	noPendingRetry  bool
+	// judgedAs, when set, is the origin SetJudgedOrigins judges the apply as,
+	// in place of its transaction's: the drain a guarded landing runs in its
+	// own transaction is no landing (drainAfterLanding). Only that decision
+	// reads it (Transaction.selectJudgedOrigin), and no ApplyOption sets it.
+	judgedAs any
 }
 
 // WithoutFormatCleanup applies the update with no format cleanup after it:

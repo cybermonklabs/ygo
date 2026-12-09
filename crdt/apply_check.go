@@ -198,7 +198,7 @@ func (v *ApplyView) reads(t *abstractType) {
 // is checked on its own instead (checkDrain).
 func checkApply(txn *Transaction) error {
 	j := txn.applyJournal()
-	if j == nil || j.check == nil || !txn.changesDocAmong(j.touched) {
+	if j == nil || j.check == nil || !j.changedDoc(txn) {
 		return nil
 	}
 	switch panicked, err := j.runCheck(txn, false); {
@@ -208,6 +208,27 @@ func checkApply(txn *Transaction) error {
 		return fmt.Errorf("%w: %w", ErrApplyCheck, err)
 	}
 	return nil
+}
+
+// changedDoc is whether j's apply changed the document (checkApply). An apply
+// is most often its transaction's first, which changesDocAmong answers for.
+// The drain a guarded landing runs after it in the same transaction is a
+// second apply (drainAfterLanding), and what the transaction's delete set
+// held as that apply began is the landing's: its own deletions are what the
+// set gained since, and its clients' clocks are read against its start.
+func (j *applyJournal) changedDoc(txn *Transaction) bool {
+	if len(j.start.deleted.clients) == 0 {
+		return txn.changesDocAmong(j.touched)
+	}
+	if deletedSpan(txn.deleteSet) != deletedSpan(j.start.deleted) {
+		return true
+	}
+	for _, client := range j.touched {
+		if txn.doc.store.NextClock(client) != j.start.sv.Clock(client) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkDrain runs the apply check on what the drain of the pending queue

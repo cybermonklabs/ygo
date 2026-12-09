@@ -23,35 +23,45 @@ ordinary pending deletions.
 After a supplying commit's observers finish, only ready dependency-closed
 guarded content is applied in its own judged transaction with a
 `*GuardedLanding` origin, preserving each queued struct's original sender's
-allowed-roots restrictions. Any ordinary pending structs or deletions whose
-clocks the landing supplied retry in a separate follow-up phase after the
-landing's observers, following the document's `SetJudgedOrigins` rules.
-A `*RefusedItemsError` identifies refused client-clock IDs. The landing
-rolls back, removes those items and their containment descendants, and
-retries the survivors once. `Doc.OnGuardedRefused` reports dropped items
-outside the document lock. A page's immediate apply is still refused whole.
-`Doc.ApplyGuardedUpdateV1` restores stored guarded content through this
-same queue and landing. `GuardedLanding.Update` publishes the committed V1
-diff before after-transaction observers run, and `Doc.OnGuardedCommit`
-observes guarded landings and post-landing ordinary pending retries without
-adding observer snapshot work to ordinary transactions.
+allowed-roots restrictions. A `*RefusedItemsError` identifies refused
+client-clock IDs. The landing rolls back, removes those items and their
+containment descendants, and retries the survivors once.
+`Doc.OnGuardedRefused` reports dropped items outside the document lock. A
+page's immediate apply is still refused whole. `Doc.ApplyGuardedUpdateV1`
+restores stored guarded content through this same queue and landing.
+
+Once the landing's check has passed, the landing drains the ordinary parked
+structs and deletions whose clocks it supplied, in the same transaction and
+commit, as the apply that supplies a predecessor does. The drain is an apply
+of its own: the landing's check and `ApplyView.Inserted` see only the
+guarded structs. `SetJudgedOrigins` judges the drain under an internal
+origin, not the landing's. A selector that selects only its own origins
+leaves the drain unbounded, so a move or subdocument a trusted origin parked
+lands as that origin's applies do. With no selector, the drain is judged:
+the check runs on it with `ApplyView.Drained` true, and a drain it refuses is
+taken back while the landing stands. Neither a drain refusal nor its error
+drops a guarded item. The landing's `ApplyReport` counts the landing's
+structs, bytes and decoded values. `GuardedLanding.Update`,
+`LoggedUpdate.Update`, OnUpdate and `Doc.OnGuardedCommit` hand out the one
+committed V1 diff of both. `Doc.OnGuardedCommit` observes landing commits
+alone, without adding observer snapshot work to other transactions.
 
 `CutUpdateV1` divides an update by client-clock ranges, splitting structs at
 range boundaries. The kept update has skips in place of removed structs
 and retains the whole delete set. The cut update has no deletions.
 
-The WebSocket server relays a landing commit to every peer, including the
-senders. `PeerClose.Stateless` sends one tag-5 message before the refusal's
-SyncStatus and close. `Server.OnRoomReady` runs after persistence and relay
-observers are registered and before peers can use the room, so a commit it
-makes is persisted.
+The WebSocket server relays each landing commit to every peer in one frame,
+including the senders. `PeerClose.Stateless` sends one tag-5 message before
+the refusal's SyncStatus and close. `Server.OnRoomReady` runs after
+persistence and relay observers are registered and before peers can use the
+room, so a commit it makes is persisted.
 
 Tests: `TestUnit_JudgedOrigins_*`, `TestUnit_GuardedParking_*`,
 `TestUnit_GuardedLanding_*`, `TestUnit_OnGuardedCommit_*`,
 `TestUnit_ApplyGuardedUpdate_*`, `TestUnit_ApplyView_*`, `TestUnit_CutUpdate_*`,
 `TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose`,
 `TestOnRoomReady_ACommitItMakesIsPersisted`, `TestALandingIsRelayedToEveryPeer`
-and `TestALandingPendingRetryIsPersistedAndRelayedToEveryPeer`.
+and `TestALandingAndTheParkedWorkItUnblocksReachEveryPeerInOneFrame`.
 
 ## v1.55.1-sami.43
 

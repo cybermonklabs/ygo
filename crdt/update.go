@@ -843,7 +843,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	if err != nil {
 		return wrapUpdateErr(err)
 	}
-	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && landing.source != nil {
+	if landing := replayingGuarded(txn); landing != nil {
 		landing.attachParkedRoots(withinUpdatePending, group)
 	}
 	applying = true
@@ -876,7 +876,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	if err := applyDecodedDeleteSet(txn, ds, dsErr); err != nil {
 		return err
 	}
-	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && len(landing.refusedRoots) > 0 {
+	if landing := replayingGuarded(txn); landing != nil && len(landing.refusedRoots) > 0 {
 		return ErrRootNotAllowed
 	}
 

@@ -1273,7 +1273,7 @@ func noteIntegrated(txn *Transaction, item *Item) {
 	t.checkItemRoot(txn.doc, item.Parent)
 	if j := txn.applyJournal(); j != nil && j.check != nil {
 		j.noteInserted(item)
-		if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && landing.parents != nil && item.Parent != nil && item.Parent.item != nil {
+		if landing := replayingGuarded(txn); landing != nil && item.Parent != nil && item.Parent.item != nil {
 			landing.parents[item.ID] = item.Parent.item.ID
 		}
 	}
@@ -1376,7 +1376,7 @@ func checkParkedRoot(txn *Transaction, item *Item) {
 	if t := d.tally(); t != nil {
 		t.root = name
 	}
-	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil {
+	if landing := replayingGuarded(txn); landing != nil {
 		landing.refuseRoot(item.ID)
 		return
 	}

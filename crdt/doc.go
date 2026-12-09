@@ -738,24 +738,24 @@ type Doc struct {
 	// the budget through the document, since the decoders it counts in are
 	// shared with the merge and snapshot decoders, which have no apply and
 	// pass a document that holds no tally (applyTally).
-	applyBudget        func(origin any) ApplyBudget
-	allowedRoots       func(origin any) []string
-	refusedContent     func(origin any) []ContentKind
-	applyReport        func(origin any, report ApplyReport)
-	applyCheck         func(origin any, view *ApplyView) error
-	judgedOrigins      func(origin any) bool
-	unjudgedApply      bool
-	landingApply       bool
-	guardedParking     bool
-	guarded            *guardedQueue
-	guardedObservers   int
-	guardedDrainNeeded bool
-	onGuardedRefused   func([]ID, error)
-	onGuardedCommit    []updateSub
-	commitNote         func(txn *Transaction, view *ApplyView) any
-	applying           *applyTally
-	store              *StructStore
-	share              map[string]sharedType // named root types
+	applyBudget      func(origin any) ApplyBudget
+	allowedRoots     func(origin any) []string
+	refusedContent   func(origin any) []ContentKind
+	applyReport      func(origin any, report ApplyReport)
+	applyCheck       func(origin any, view *ApplyView) error
+	judgedOrigins    func(origin any) bool
+	unjudgedApply    bool
+	landingApply     bool
+	guardedParking   bool
+	guarded          *guardedQueue
+	guardedObservers int
+	onGuardedRefused func([]ID, error)
+	onGuardedCommit  []updateSub
+	commitNote       func(txn *Transaction, view *ApplyView) any
+	applying         *applyTally
+
+	store *StructStore
+	share map[string]sharedType // named root types
 
 	// mu guards all document state. Transact and observer registration hold the
 	// write lock; read-only methods (Get, ToSlice, Keys, etc.) hold the read
@@ -1300,7 +1300,7 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 		onAfterTxnSnap[i] = s.fn
 	}
 	var onGuardedCommitSnap []func([]byte, any)
-	if isGuardedCommitOrigin(txn.Origin) && len(d.onGuardedCommit) > 0 {
+	if len(d.onGuardedCommit) > 0 && isGuardedCommitOrigin(txn.Origin) {
 		onGuardedCommitSnap = make([]func([]byte, any), len(d.onGuardedCommit))
 		for i, s := range d.onGuardedCommit {
 			onGuardedCommitSnap[i] = s.fn
@@ -1418,9 +1418,8 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 	logged := len(d.updateLogs) > 0 && (changed || parked != nil || guarded != nil)
 	landing, isLanding := txn.Origin.(*GuardedLanding)
 	isLanding = isLanding && landing != nil
-	guardedCommit := isGuardedCommitOrigin(txn.Origin)
 	var encoded []byte
-	if changed && (len(d.onUpdate) > 0 || isLanding || (guardedCommit && len(d.onGuardedCommit) > 0)) || logged {
+	if changed && (len(d.onUpdate) > 0 || isLanding) || logged {
 		encoded = encodeV1Locked(d, txn.beforeState, cloneDeleteSet(txn.deleteSet))
 		if changed {
 			update = encoded
@@ -1501,7 +1500,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 
 	d.mu.Lock()
 	_, restoringGuarded := orig.(guardedRestoreOrigin)
-	watchGuarded := d.guardedParking || d.guarded != nil || restoringGuarded || d.guardedDrainNeeded || isGuardedCommitOrigin(orig)
+	watchGuarded := d.guardedParking || d.guarded != nil || restoringGuarded
 	if watchGuarded {
 		d.guardedObservers++
 	}
@@ -2005,7 +2004,6 @@ func (d *Doc) Destroy() {
 	d.share = make(map[string]sharedType)
 	d.store = newStructStore()
 	d.guarded = nil
-	d.guardedDrainNeeded = false
 	d.onGuardedRefused = nil
 	d.linkMu.Lock()
 	d.item, d.parent, d.detached = nil, nil, true

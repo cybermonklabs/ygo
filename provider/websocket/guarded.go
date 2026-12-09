@@ -14,11 +14,12 @@ func (p *peer) sendRefusalStateless(closeWith *PeerClose) {
 	}))
 }
 
-// observeGuardedLandings forwards each guarded landing and post-landing
-// ordinary pending retry commit, not the raw parked frame. The sender of its
-// predecessor and the original sender both need it. Uses OnGuardedCommit so
-// ordinary/default transactions pay no observer snapshot or encode cost.
-// This observer does not use the public BroadcastUpdate method: during
+// observeGuardedLandings forwards each guarded landing's commit, not the raw
+// parked frame, to every peer: the sender of its predecessor and the original
+// sender both need it. The commit also carries the ordinary parked work the
+// landing unblocked, which it drains in its own transaction. It uses
+// OnGuardedCommit, so other transactions pay no observer snapshot or encode
+// for it. It does not use the public BroadcastUpdate method: during
 // OnRoomReady the room's ready barrier is intentionally still open.
 func (s *Server) observeGuardedLandings(r *room) {
 	r.doc.OnGuardedCommit(func(update []byte, _ any) {

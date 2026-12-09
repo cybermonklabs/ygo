@@ -9,7 +9,9 @@ import (
 
 // GuardedLanding is the origin of a remote transaction that judges previously
 // guarded structs. A landing always keeps a rollback journal and runs the
-// apply check, even when SetJudgedOrigins does not select this origin.
+// apply check, even when SetJudgedOrigins does not select this origin. Its
+// commit also carries the ordinary pending structs and deletions the landed
+// structs unblocked (SetJudgedOrigins).
 type GuardedLanding struct {
 	// Update is this landing's committed V1 diff, published before its
 	// after-transaction observers run. It is nil when nothing commits.
@@ -19,6 +21,17 @@ type GuardedLanding struct {
 	parents      map[ID]ID
 	source       *guardedQueue
 	refusedRoots []ID
+}
+
+// replayingGuarded is txn's landing while the landing's apply of the guarded
+// structs runs, and nil at every other time: outside a landing, and in the
+// drain the landing runs after that apply (drainAfterLanding), which is an
+// ordinary apply whose parked structs are dropped as any drain drops them.
+func replayingGuarded(txn *Transaction) *GuardedLanding {
+	if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && landing.source != nil {
+		return landing
+	}
+	return nil
 }
 
 func (l *GuardedLanding) refuseRoot(id ID) {
@@ -61,6 +74,15 @@ func (e *RefusedItemsError) Unwrap() []error { return []error{ErrApplyCheck, e.C
 // including support for moves and subdocuments. Nil restores the usual bounds
 // on every remote apply. Local transactions are unaffected. Guarded landings
 // are always judged.
+//
+// A landing drains the ordinary pending queue in its own commit, as an apply
+// of its own that the predicate judges under an origin of an unexported type,
+// not under the landing's. A predicate that selects only the origins it knows
+// leaves that drain unbounded, so what a trusted origin parked behind a
+// guarded struct lands as that origin's applies do. With no predicate, or one
+// that selects every origin, the drain is judged: the apply check runs on it
+// with the landing's origin and ApplyView.Drained true, and a drain it refuses
+// is taken back while the landing stands.
 func (d *Doc) SetJudgedOrigins(judge func(origin any) bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -88,11 +110,12 @@ func (d *Doc) OnGuardedRefused(fn func(items []ID, cause error)) {
 }
 
 // OnGuardedCommit registers a callback that fires after every committed
-// guarded landing or post-landing ordinary pending retry that changes the
-// document, with its immutable V1 diff and transaction origin. It runs outside
-// the document lock after OnUpdate observers. Ordinary transactions neither
-// encode for nor snapshot this observer list. Returns a concurrent-safe
-// unsubscribe function.
+// guarded landing that changes the document, with the landing's immutable V1
+// diff and its *GuardedLanding origin. The diff also carries the ordinary
+// pending structs and deletions the landing unblocked, which it drains in
+// its own commit. It runs outside the document lock after OnUpdate observers.
+// Ordinary transactions neither encode for nor snapshot this observer list.
+// Returns a concurrent-safe unsubscribe function.
 func (d *Doc) OnGuardedCommit(fn func(update []byte, origin any)) func() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -115,17 +138,17 @@ func (d *Doc) OnGuardedCommit(fn func(update []byte, origin any)) func() {
 // document enables guarded parking for subsequent page applies.
 type guardedRestoreOrigin struct{}
 
-// guardedPendingRetryOrigin marks the separate ordinary pending retry phase
-// that follows a guarded landing which supplied clocks for ordinary pending
-// structs or deletions. It follows normal SetJudgedOrigins rules.
+// guardedPendingRetryOrigin is the origin SetJudgedOrigins judges the drain
+// of the ordinary pending queue as, when a guarded landing runs that drain in
+// its own transaction (drainAfterLanding). It is the origin of no
+// transaction: the landing's commit keeps the *GuardedLanding origin.
 type guardedPendingRetryOrigin struct{}
 
+// isGuardedCommitOrigin reports whether origin is a guarded landing's, the
+// commits OnGuardedCommit observes.
 func isGuardedCommitOrigin(origin any) bool {
-	if landing, ok := origin.(*GuardedLanding); ok && landing != nil {
-		return true
-	}
-	_, retry := origin.(guardedPendingRetryOrigin)
-	return retry
+	landing, ok := origin.(*GuardedLanding)
+	return ok && landing != nil
 }
 
 // ApplyGuardedUpdateV1 restores structs stored with guarded markers. It queues
@@ -196,12 +219,18 @@ func (q *guardedQueue) pendingView() *pendingUpdate {
 }
 
 // selectJudgedOrigin runs inside the apply's panic recovery. scanBounded sees
-// this one decision throughout decoding, integration and rollback.
+// this one decision throughout decoding, integration and rollback. The origin
+// judged is the transaction's, but for the drain a landing runs in its own
+// transaction (applyOptions.judgedAs).
 func (txn *Transaction) selectJudgedOrigin() {
 	d := txn.doc
-	_, landing := txn.Origin.(*GuardedLanding)
+	origin := txn.Origin
+	if txn.apply.judgedAs != nil {
+		origin = txn.apply.judgedAs
+	}
+	_, landing := origin.(*GuardedLanding)
 	d.landingApply = landing
-	d.unjudgedApply = !landing && d.judgedOrigins != nil && !d.judgedOrigins(txn.Origin)
+	d.unjudgedApply = !landing && d.judgedOrigins != nil && !d.judgedOrigins(origin)
 }
 func (txn *Transaction) endJudgedOrigin() {
 	txn.doc.unjudgedApply = false
@@ -339,31 +368,21 @@ func guardedUpdate(txn *Transaction) []byte {
 }
 
 // afterGuardedObservers waits for all overlapping observer phases, including
-// reentrant transactions, before running follow-up guarded phases. Another
-// writer can commit meanwhile; each follow-up rechecks under the lock and
-// never overtakes its observers.
+// reentrant transactions, before landing. Another writer can commit meanwhile;
+// landGuarded rechecks under the lock and never overtakes its observers.
 func (d *Doc) afterGuardedObservers() {
 	d.mu.Lock()
 	d.guardedObservers--
-	if d.guardedObservers != 0 {
-		d.mu.Unlock()
-		return
-	}
-	retryOrdinary := d.guardedDrainNeeded && d.ordinaryPendingReady()
-	if !retryOrdinary {
-		d.guardedDrainNeeded = false
-	}
-	landReady := !retryOrdinary && d.guarded.ready(d.store)
+	ready := d.guardedObservers == 0 && d.guarded.ready(d.store)
 	d.mu.Unlock()
-	if retryOrdinary {
-		d.retryOrdinaryPendingAfterLanding()
-		return
-	}
-	if landReady {
+	if ready {
 		d.landGuarded()
 	}
 }
 
+// ordinaryPendingReady reports whether a drain of the ordinary pending queue
+// has something to try: a parked struct whose missing clock the store now
+// holds, or a parked delete range of a client that was given a struct.
 func (d *Doc) ordinaryPendingReady() bool {
 	s := d.store
 	if s.retryable() {
@@ -377,22 +396,61 @@ func (d *Doc) ordinaryPendingReady() bool {
 	return false
 }
 
-func (d *Doc) retryOrdinaryPendingAfterLanding() {
-	d.Transact(func(txn *Transaction) {
-		if d.guardedObservers != 1 || !d.guardedDrainNeeded {
-			return
-		}
-		d.guardedDrainNeeded = false
-		if !d.ordinaryPendingReady() {
-			return
-		}
-		txn.Local = false
-		// Empty V1 update runs the normal remote-apply drain path under
-		// SetJudgedOrigins semantics: unjudged when the selector excludes
-		// this origin (preserving moves/subdocuments), judged/checked when no
-		// selector is set or the selector returns true.
-		_ = applyV1Txn(txn, []byte{0, 0})
-	}, guardedPendingRetryOrigin{})
+// drainAfterLanding drains the ordinary pending queue in the landing's own
+// transaction, once the landing's apply has passed its check, so that the
+// commit that lands a guarded struct also carries the ordinary structs and
+// deletions that waited on it, as the apply that supplies a predecessor
+// drains in its own commit. A reader of the document's commits is then never
+// handed a landing whose parked deletion a later commit applies.
+//
+// The drain is a second apply in that transaction, of an update that carries
+// nothing, and not a phase of the landing's apply. The landing's check and
+// its ApplyView.Inserted are shown the guarded structs alone, and what an
+// unjudged origin parked (a move, a subdocument) never enters the landing's
+// journal, whose rollback cannot take either back. SetJudgedOrigins judges
+// the drain as guardedPendingRetryOrigin and not as the landing. A selector
+// that leaves that origin out gives the drain the unbounded path. With no
+// selector, or one that selects it, the drain keeps a journal of its own and
+// the document's check judges it (ApplyView.Drained); a refusal takes the
+// drain back while the landing stands (ErrApplyCheckDrain). The error of this
+// apply is the drain's and never the landing's, so the caller drops no
+// guarded item for it and tries no landing again. Nor is it anyone else's: a
+// landing runs after another commit's observers, with no caller to return an
+// error to, and what a refused drain kept parked is drained again by the next
+// apply that fills a gap, as after any apply whose drain was refused.
+//
+// The commit reads the landing's apply state, which is kept across the drain
+// and takes from the drain's what the commit owes it (keepDrain). A landing
+// is always bounded, so that state is there.
+func drainAfterLanding(txn *Transaction) {
+	landed, options := txn.boundedApply, txn.apply
+	txn.boundedApply = nil
+	txn.apply = applyOptions{judgedAs: guardedPendingRetryOrigin{}}
+	_ = applyV1Txn(txn, []byte{0, 0})
+	drained := txn.boundedApply
+	txn.boundedApply, txn.apply, txn.refused = landed, options, false
+	if drained != nil {
+		landed.keepDrain(drained)
+	}
+}
+
+// keepDrain adds to landed, a landing's apply state, what the drain apply
+// that followed the landing in its transaction left for the commit: the
+// counts of its report, so the one report the commit makes is of both
+// applies and the landing's counts are not replaced by the drain's, and the
+// panic of its check, which the commit raises once the lock is released.
+// It is the one place the two applies' states meet: whatever else a commit
+// reads off the apply state is merged here.
+func (landed *boundedApplyState) keepDrain(drained *boundedApplyState) {
+	if drained.reportDue {
+		landed.report.Integrated += drained.report.Integrated
+		landed.report.Bytes += drained.report.Bytes
+		landed.report.Split += drained.report.Split
+		landed.report.Decoded += drained.report.Decoded
+	}
+	if drained.checkPanic != nil {
+		landed.checkPanic = drained.checkPanic
+	}
 }
 
 func (d *Doc) landGuarded() {
@@ -405,9 +463,9 @@ func (d *Doc) landGuarded() {
 			return
 		}
 		txn.Local = false
-		// Only guarded structs belong to this check; newly ready ordinary
-		// pending work is retried in its own phase after this commit's
-		// observers finish.
+		// Only guarded structs belong to the landing's apply and its check.
+		// The ordinary pending queue drains after it, as an apply of its own
+		// in this transaction (drainAfterLanding).
 		txn.apply.noPendingRetry = true
 		q := d.guarded.withoutHeld(d.store)
 		d.guarded = q
@@ -434,12 +492,16 @@ func (d *Doc) landGuarded() {
 			err := applyV1Txn(txn, ready.update())
 			origin.source = nil
 			if err == nil {
+				origin.parents = nil
 				if d.guarded != nil {
+					// What is left waits from here, before the drain: a
+					// struct the drain integrates can complete another group,
+					// which then lands after this commit's observers.
 					d.guarded.force = false
 					d.guarded.setWait(d.store)
 				}
 				if d.ordinaryPendingReady() {
-					d.guardedDrainNeeded = true
+					drainAfterLanding(txn)
 				}
 				return
 			}

@@ -1,6 +1,7 @@
 package websocket_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http/httptest"
@@ -132,108 +133,129 @@ func TestALandingIsRelayedToEveryPeer(t *testing.T) {
 		require.True(t, saw, "peer, including the predecessor sender, must receive the landing")
 	}
 }
-func TestALandingPendingRetryIsPersistedAndRelayedToEveryPeer(t *testing.T) {
-	persist := &readyPersistence{stored: make(chan []byte, 16)}
-	s := ygws.NewServerWithPersistence(persist)
-	s.PersistCoalesceWindow = -1
-	s.HocuspocusFraming = true
-	s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
-		d.SetGuardedParking(true)
-		d.SetJudgedOrigins(func(origin any) bool {
-			return origin != "trusted"
+
+// updatesUntilPong sends a Ping and reads conn's frames up to its Pong. It
+// returns the update of every sync Update frame and the flag of every
+// SyncStatus frame on the way, each in order, so a caller sees what a peer
+// was sent beside the answer to its own frame.
+func updatesUntilPong(t *testing.T, conn *gws.Conn, room string) (updates [][]byte, statuses []uint64) {
+	t.Helper()
+	hpSend(t, conn, room, tagPing, nil)
+	for {
+		tag, body, err := hpRead(conn, room, 2*time.Second)
+		require.NoError(t, err)
+		switch tag {
+		case tagPong:
+			return updates, statuses
+		case tagSyncStatus:
+			flag, err := encoding.NewDecoder(body).ReadVarUint()
+			require.NoError(t, err)
+			statuses = append(statuses, flag)
+		case tagSync:
+			kind, update, err := ygsync.ReadSyncMessage(body)
+			require.NoError(t, err)
+			if kind == ygsync.MsgUpdate {
+				updates = append(updates, update)
+			}
+		}
+	}
+}
+
+// A landing and the parked work it unblocks are one commit, and every peer of
+// the room is sent it in one frame: the peer that sent the guarded struct and
+// its parked deletion, and the peer that sent the predecessor, which the room
+// relays nothing else to. The frames a peer is sent are read up to the Pong
+// that follows its own answer, so a frame that reaches the sender before its
+// SyncStatus is counted and not skipped.
+func TestALandingAndTheParkedWorkItUnblocksReachEveryPeerInOneFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*ygws.Server)
+	}{
+		{"every applied update is relayed", func(*ygws.Server) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &readyPersistence{stored: make(chan []byte, 16)}
+			s := ygws.NewServerWithPersistence(store)
+			s.PersistCoalesceWindow = -1
+			s.HocuspocusFraming = true
+			s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
+				d.SetGuardedParking(true)
+				d.SetJudgedOrigins(func(any) bool { return true })
+				d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
+				return nil
+			}
+			tc.configure(s)
+			ts := httptest.NewServer(s)
+			t.Cleanup(ts.Close)
+
+			w := crdt.New(crdt.WithClientID(10), crdt.WithGC(false))
+			p := textUpdate(w, "P")
+			sv := w.StateVector()
+			text := w.GetText("t")
+			w.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
+			u := crdt.EncodeStateAsUpdateV1(w, sv)
+			sv = w.StateVector()
+			w.Transact(func(txn *crdt.Transaction) { text.Delete(txn, 1, 1) })
+			del := crdt.EncodeStateAsUpdateV1(w, sv)
+
+			sender := hpDial(t, ts, "room", false, crdt.New())
+			other := hpDial(t, ts, "room", false, crdt.New())
+			for _, parked := range [][]byte{u, del} {
+				hpSend(t, other, "room", tagSync, ygsync.EncodeUpdate(parked))
+				require.Equal(t, []uint64{1}, syncStatuses(t, other, "room"))
+			}
+			room := s.GetDoc("room")
+			require.Equal(t, 1, room.PendingStats().Guarded)
+			require.Equal(t, 1, room.PendingStats().DeleteRanges)
+			// Whatever the room relayed of the two parked frames is read here,
+			// before the predecessor is sent.
+			tagsUntilPong(t, sender, "room")
+
+			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(p))
+			sent := map[string][][]byte{}
+			var statuses []uint64
+			sent["the sender of the predecessor"], statuses = updatesUntilPong(t, sender, "room")
+			require.Equal(t, []uint64{1}, statuses)
+			sent["the other peer"], _ = updatesUntilPong(t, other, "room")
+			require.Equal(t, "P", room.GetText("t").ToString())
+			require.Equal(t, 0, room.PendingStats().Guarded)
+			require.Equal(t, 0, room.PendingStats().DeleteRanges)
+
+			for _, peer := range []struct {
+				name   string
+				relays int // frames that relay the predecessor itself
+			}{{"the sender of the predecessor", 0}, {"the other peer", 1}} {
+				t.Run(peer.name, func(t *testing.T) {
+					var landings [][]byte
+					relays := 0
+					for _, update := range sent[peer.name] {
+						if bytes.Equal(update, p) {
+							relays++
+						} else {
+							landings = append(landings, update)
+						}
+					}
+					require.Equal(t, peer.relays, relays, "relays of the predecessor")
+					require.Len(t, landings, 1, "the landing must be sent, in one frame")
+					replica := crdt.New(crdt.WithGC(false))
+					require.NoError(t, crdt.ApplyUpdateV1(replica, p, nil))
+					require.NoError(t, crdt.ApplyUpdateV1(replica, landings[0], nil))
+					require.Equal(t, uint64(2), replica.StateVector().Clock(10), "the frame carries the guarded struct")
+					require.Equal(t, "P", replica.GetText("t").ToString(), "the frame carries the parked deletion")
+				})
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			require.NoError(t, s.Shutdown(ctx))
+			require.Len(t, store.stored, 2, "the predecessor's commit and the landing's are what is stored")
+			persisted := crdt.New(crdt.WithGC(false))
+			for range 2 {
+				require.NoError(t, crdt.ApplyUpdateV1(persisted, <-store.stored, nil))
+			}
+			require.Equal(t, uint64(2), persisted.StateVector().Clock(10))
+			require.Equal(t, "P", persisted.GetText("t").ToString())
 		})
-		d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
-		return nil
 	}
-	ts := httptest.NewServer(s)
-	t.Cleanup(ts.Close)
-
-	w := crdt.New(crdt.WithClientID(10), crdt.WithGC(false))
-	p := textUpdate(w, "P")
-	sv1 := w.StateVector()
-	text := w.GetText("t")
-	w.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
-	u := crdt.EncodeStateAsUpdateV1(w, sv1)
-	sv2 := w.StateVector()
-	w.Transact(func(txn *crdt.Transaction) { text.Delete(txn, 1, 1) })
-	delU := crdt.EncodeStateAsUpdateV1(w, sv2)
-
-	// Guard u and park delU as an ordinary pending delete before a second peer joins.
-	sender := hpDial(t, ts, "room", false, crdt.New())
-	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(u))
-	require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
-	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(delU))
-	require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
-	require.Equal(t, 1, s.GetDoc("room").PendingStats().Guarded)
-	require.Equal(t, 1, s.GetDoc("room").PendingStats().DeleteRanges)
-
-	// A second peer joins now, before P arrives: it receives the room's current
-	// state (which excludes guarded u) and must reach "P" (not "PU") once P
-	// triggers the landing + ordinary pending retry, with no further message.
-	lateReplica := crdt.New(crdt.WithGC(false))
-	late := hpDial(t, ts, "room", false, lateReplica)
-	tagsUntilPong(t, late, "room")
-
-	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(p))
-	require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
-
-	// Server doc must have applied both landing and pending delete immediately.
-	require.Equal(t, "P", s.GetDoc("room").GetText("t").ToString())
-	require.Equal(t, 0, s.GetDoc("room").PendingStats().Guarded)
-	require.Equal(t, 0, s.GetDoc("room").PendingStats().DeleteRanges)
-
-	// Late peer must receive both the landing and the retry update and converge
-	// to "P" with no further message.
-	hpSend(t, late, "room", tagPing, nil)
-	for {
-		tag, body, err := hpRead(late, "room", 2*time.Second)
-		require.NoError(t, err)
-		if tag == tagPong {
-			break
-		}
-		if tag == tagSync {
-			kind, upd, err := ygsync.ReadSyncMessage(body)
-			require.NoError(t, err)
-			if kind == ygsync.MsgUpdate {
-				require.NoError(t, crdt.ApplyUpdateV1(lateReplica, upd, nil))
-			}
-		}
-	}
-	require.Equal(t, "P", lateReplica.GetText("t").ToString())
-
-	// Sender must also receive both commits (landing + ordinary retry).
-	senderReplica := crdt.New(crdt.WithGC(false))
-	require.NoError(t, crdt.ApplyUpdateV1(senderReplica, p, nil))
-	hpSend(t, sender, "room", tagPing, nil)
-	for {
-		tag, body, err := hpRead(sender, "room", 2*time.Second)
-		require.NoError(t, err)
-		if tag == tagPong {
-			break
-		}
-		if tag == tagSync {
-			kind, upd, err := ygsync.ReadSyncMessage(body)
-			require.NoError(t, err)
-			if kind == ygsync.MsgUpdate {
-				require.NoError(t, crdt.ApplyUpdateV1(senderReplica, upd, nil))
-			}
-		}
-	}
-	require.Equal(t, "P", senderReplica.GetText("t").ToString())
-
-	// Shutdown drains persistence; replaying persisted updates reproduces "P".
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	require.NoError(t, s.Shutdown(ctx))
-	persistedDoc := crdt.New(crdt.WithGC(false))
-	for {
-		select {
-		case upd := <-persist.stored:
-			require.NoError(t, crdt.ApplyUpdateV1(persistedDoc, upd, nil))
-		default:
-			goto donePersist
-		}
-	}
-donePersist:
-	require.Equal(t, "P", persistedDoc.GetText("t").ToString())
 }
