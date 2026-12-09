@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 )
 
@@ -127,7 +128,7 @@ func (d *Doc) OnGuardedCommit(fn func(update []byte, origin any)) func() {
 		defer d.mu.Unlock()
 		for i, s := range d.onGuardedCommit {
 			if s.id == id {
-				d.onGuardedCommit = append(d.onGuardedCommit[:i], d.onGuardedCommit[i+1:]...)
+				d.onGuardedCommit = slices.Delete(d.onGuardedCommit, i, i+1)
 				return
 			}
 		}
