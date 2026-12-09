@@ -83,6 +83,12 @@ type Transaction struct {
 	// landed, when set, receives ApplyUpdateV1Landed's update of what this
 	// failed apply integrated, encoded after the GC as OnUpdate's update is.
 	landed *[]byte
+	// outcome, when set, is ApplyUpdateV1Outcome's report of this apply: the
+	// commit writes its own update to Integrated, the slice OnUpdate
+	// observers are handed, when it changed the document
+	// (collectAndEncodeLocked), and the drain of the pending queue sets
+	// Drained when it lands anything (noteDrained).
+	outcome *ApplyOutcome
 	// deletedFormats holds, per client and sorted, the clocks of the format
 	// markers this remote transaction deleted, recorded for the format
 	// cleanup before the GC.
@@ -90,6 +96,13 @@ type Transaction struct {
 	// refused marks a remote apply that failed before integrating, so the
 	// commit fires nothing.
 	refused bool
+	// observersDropped marks a transaction whose observer events could not be
+	// built (buildPhase2 panicked): it commits with no observer phase, so no
+	// observer is called for it (commitLocked), and the update logs say so.
+	observersDropped bool
+	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
+	// or a Doc.Speculate prior's.
+	apply applyOptions
 }
 
 // transactionParked is what one transaction parked, which a failed apply's
@@ -98,13 +111,39 @@ type Transaction struct {
 type transactionParked struct {
 	items   []*Item     // the first run is a view of the pending queue
 	deletes []DeleteSet // sharing ranges that nothing changes
+	// grown holds parked structs extended by a merge, separately from
+	// arrivals so that the commit does not change their recorded origins.
+	grown      []*Item
+	newDeletes bool // whether any newly parked delete clocks remain at commit
+	// fresh is, on a document that discards refused drains, the part of each
+	// set in deletes that the pending deletes did not hold already, which the
+	// record of who parked each range keeps (recordParkedOrigins).
+	fresh []DeleteSet
 	// left is what a drain took out of the queue after the park, so the
 	// structs still parked are found without a pass over the queue; a merge
 	// runs before the transaction's one park and cannot take them.
 	left []*Item
+	// gone is, on a document that discards refused drains, every parked
+	// struct the transaction took out of the queue for good: dropped by a
+	// merge, landed by a drain, or discarded by a refused drain's take-back.
+	// The record of who parked each struct forgets them at the commit
+	// (recordParkedOrigins), so it holds no struct the queue does not. A
+	// drain taken back gives back what it listed, and an apply rolled back
+	// never reaches the commit's record.
+	gone []*Item
 }
 
-// parkRecord allocates the document's record only when a transaction parks.
+// noteGone lists item, a parked struct the transaction took out of the queue
+// for good, on a document that records who parked each struct.
+func (t *Transaction) noteGone(item *Item) {
+	if t.doc.discardRefusedDrain {
+		p := t.parkRecord()
+		p.gone = append(p.gone, item)
+	}
+}
+
+// parkRecord allocates the document's record only when a transaction parks,
+// or takes a parked struct out of the queue for good (noteGone).
 func (t *Transaction) parkRecord() *transactionParked {
 	s := t.doc.store
 	if s.parked == nil {
@@ -123,10 +162,78 @@ func (t *Transaction) noteParked(run []*Item) {
 	p.items = append(p.items, run...)
 }
 
-// noteParkedDeletes records ds, which this transaction parked.
-func (t *Transaction) noteParkedDeletes(ds DeleteSet) {
+// noteParkedDeletes records ds before it is merged into the pending deletes.
+// When discardRefusedDrain is on, fresh is the part no earlier apply parked.
+func (t *Transaction) noteParkedDeletes(ds, fresh DeleteSet) {
 	p := t.parkRecord()
 	p.deletes = append(p.deletes, ds)
+	if len(fresh.clients) > 0 {
+		p.fresh = append(p.fresh, fresh)
+	}
+	if !p.newDeletes && t.doc.commitNote != nil {
+		if t.doc.discardRefusedDrain {
+			p.newDeletes = len(fresh.clients) > 0
+		} else {
+			p.newDeletes = ds.extends(t.doc.store.pendingDs)
+		}
+	}
+}
+
+// keepRemainingParks removes arrivals a drain took out of the queue. When a
+// refused drain discards content, clip the recorded delete ranges as well.
+func (t *Transaction) keepRemainingParks() {
+	s := t.doc.store
+	p := s.parked
+	if p == nil {
+		return
+	}
+	discarded := t.boundedApply != nil && t.boundedApply.drainTakenBack
+	if (len(p.items) > 0 || len(p.grown) > 0) && (len(p.left) > 0 || discarded && len(p.gone) > 0) {
+		gone := make(map[*Item]struct{}, len(p.left)+len(p.gone))
+		for _, item := range p.left {
+			gone[item] = struct{}{}
+		}
+		if discarded {
+			for _, item := range p.gone {
+				gone[item] = struct{}{}
+			}
+		}
+		// The first parked run can alias the queue. Only copy when a park
+		// from this transaction was removed; never compact the queue here.
+		kept := func(items []*Item) []*Item {
+			var out []*Item
+			for i, item := range items {
+				if _, removed := gone[item]; removed {
+					if out == nil {
+						out = make([]*Item, 0, len(items)-1)
+						out = append(out, items[:i]...)
+					}
+				} else if out != nil {
+					out = append(out, item)
+				}
+			}
+			if out == nil {
+				return items
+			}
+			return out
+		}
+		p.items, p.grown, p.left = kept(p.items), kept(p.grown), nil
+	}
+	if !discarded {
+		return
+	}
+	for i, ds := range p.deletes {
+		p.deletes[i] = heldPart(ds, s.pendingDs)
+	}
+	fresh := p.fresh[:0]
+	for _, ds := range p.fresh {
+		if remaining := heldPart(ds, s.pendingDs); len(remaining.clients) > 0 {
+			fresh = append(fresh, remaining)
+		}
+	}
+	clear(p.fresh[len(fresh):])
+	p.fresh = fresh
+	p.newDeletes = t.doc.commitNote != nil && len(fresh) > 0
 }
 
 // changesDoc reports whether t deleted something or added structs, the
@@ -137,6 +244,23 @@ func (t *Transaction) changesDoc() bool {
 		return true
 	}
 	for client := range t.doc.store.clients {
+		if t.doc.store.NextClock(client) != t.beforeState.Clock(client) {
+			return true
+		}
+	}
+	return false
+}
+
+// changesDocAmong is changesDoc for a transaction that knows the clients it
+// can have added structs for: it reads only their clocks, so it costs what
+// the transaction touched and not the store's client count. clients may name
+// a client twice, or one whose structs only parked; it must name every client
+// the transaction added a struct for, or the answer is changesDoc's no longer.
+func (t *Transaction) changesDocAmong(clients []ClientID) bool {
+	if len(t.deleteSet.clients) > 0 {
+		return true
+	}
+	for _, client := range clients {
 		if t.doc.store.NextClock(client) != t.beforeState.Clock(client) {
 			return true
 		}
@@ -242,6 +366,7 @@ func (t *Transaction) assertLive(method string) {
 func (t *Transaction) GetText(name string) *YText {
 	checkUTF8("Transaction.GetText", "name", name)
 	t.assertLive("GetText")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getTextLocked(name)
 }
 
@@ -251,6 +376,7 @@ func (t *Transaction) GetText(name string) *YText {
 func (t *Transaction) GetMap(name string) *YMap {
 	checkUTF8("Transaction.GetMap", "name", name)
 	t.assertLive("GetMap")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getMapLocked(name)
 }
 
@@ -260,6 +386,7 @@ func (t *Transaction) GetMap(name string) *YMap {
 func (t *Transaction) GetArray(name string) *YArray {
 	checkUTF8("Transaction.GetArray", "name", name)
 	t.assertLive("GetArray")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getArrayLocked(name)
 }
 
@@ -269,6 +396,7 @@ func (t *Transaction) GetArray(name string) *YArray {
 func (t *Transaction) GetXmlFragment(name string) *YXmlFragment {
 	checkUTF8("Transaction.GetXmlFragment", "name", name)
 	t.assertLive("GetXmlFragment")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getXmlFragmentLocked(name)
 }
 
@@ -463,8 +591,35 @@ func squashRuns(txn *Transaction) {
 // transaction's entries are 0 to len(changed)-1, which buildPhase2 uses as
 // indices.
 type changedType struct {
-	keys  map[string]struct{}
+	keys  *changedKeys
 	order int
+}
+
+// changedKeys keeps small XML attribute/child sets out of maps without growing
+// every entry of Transaction.changed. n distinguishes the empty set from {""}.
+// A spill holds the entire set so an event can expose it without another copy.
+type changedKeys struct {
+	inline [4]string
+	n      int
+	spill  map[string]struct{}
+}
+
+// Child and text changes share this immutable singleton until another key is added.
+var childOnlyChangedKeys = changedKeys{n: 1}
+
+// keySet materializes small sets only when an observer event needs them.
+func (c changedType) keySet() map[string]struct{} {
+	if c.keys == nil {
+		return nil
+	}
+	if c.keys.spill != nil {
+		return c.keys.spill
+	}
+	keys := make(map[string]struct{}, c.keys.n)
+	for _, key := range c.keys.inline[:c.keys.n] {
+		keys[key] = struct{}{}
+	}
+	return keys
 }
 
 // addChanged records that a type was modified, optionally under a specific key.
@@ -472,10 +627,39 @@ type changedType struct {
 func (txn *Transaction) addChanged(t *abstractType, key string) {
 	c, ok := txn.changed[t]
 	if !ok {
-		c = changedType{keys: make(map[string]struct{}), order: len(txn.changed)}
-		txn.changed[t] = c
+		keys := &childOnlyChangedKeys
+		if key != "" {
+			keys = &changedKeys{inline: [4]string{key}, n: 1}
+		}
+		txn.changed[t] = changedType{keys: keys, order: len(txn.changed)}
+		return
 	}
-	c.keys[key] = struct{}{}
+	keys := c.keys
+	if keys.spill != nil {
+		keys.spill[key] = struct{}{}
+		return
+	}
+	for _, existing := range keys.inline[:keys.n] {
+		if existing == key {
+			return
+		}
+	}
+	if keys.n < len(keys.inline) {
+		if keys == &childOnlyChangedKeys {
+			owned := *keys
+			keys = &owned
+			c.keys = keys
+			txn.changed[t] = c
+		}
+		keys.inline[keys.n] = key
+		keys.n++
+		return
+	}
+	keys.spill = make(map[string]struct{}, keys.n+1)
+	for _, existing := range keys.inline {
+		keys.spill[existing] = struct{}{}
+	}
+	keys.spill[key] = struct{}{}
 }
 
 // addSubdocAdded records that d was newly embedded (integrated) during this
@@ -806,6 +990,9 @@ type boundedApplyState struct {
 	scanSerial          uint32
 	journal             *applyJournal
 	rolledBack          bool
+	// Guarded parking already keeps this optional state; local transactions
+	// need no slice header for it.
+	guardedNew []*Item
 	// report is what the apply decoded and added, kept at the end of an
 	// apply that will commit, and reportDue is whether the commit has a
 	// report to make of it: the totals it also carries are read at the end
@@ -813,6 +1000,26 @@ type boundedApplyState struct {
 	// (noteApplyReport, reportApply).
 	report    ApplyReport
 	reportDue bool
+	// integrated is the apply's ApplyBudget.Integrated, kept at the end of
+	// an apply that will commit (endRemoteApply) and called by the commit
+	// once it has released the lock, before the observers (runIntegrated).
+	integrated func()
+	// drainRefused is the apply's error when the document's apply check
+	// refused what the drain landed and the drain was taken back while the
+	// update stands, and checkPanic is what the check panicked with, raised
+	// to the caller once the transaction has committed (checkDrain,
+	// runCheck).
+	drainRefused error
+	checkPanic   any
+	// drainTakenBack is whether a drain taken back on a document that
+	// discards refused drains discarded what its fill released
+	// (discardReleased), and the rest are what it discarded, what its scans
+	// passed and the origins that parked what it discarded, which the apply
+	// returns as a DrainDiscardedError (endRemoteApply).
+	drainTakenBack                    bool
+	discardedStructs, discardedRanges int
+	drainScanned                      int
+	discardedSenders                  []any
 }
 
 // beginBoundedApply returns txn's bounded apply state, made on first use.
@@ -829,6 +1036,13 @@ func (txn *Transaction) applyJournal() *applyJournal {
 		return nil
 	}
 	return txn.boundedApply.journal
+}
+
+func (txn *Transaction) newlyGuarded() []*Item {
+	if txn.boundedApply == nil {
+		return nil
+	}
+	return txn.boundedApply.guardedNew
 }
 
 // scanMarkMap returns the bounded apply's scan marks, made on first use.
