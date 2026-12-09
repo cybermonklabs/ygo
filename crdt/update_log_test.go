@@ -223,9 +223,19 @@ func TestUnit_UpdateLog_Pending(t *testing.T) {
 // nothing is logged after it, the log is dropped, and the document forgets
 // the log at its next commit.
 func TestUnit_UpdateLog_CloseIsSafeConcurrently(t *testing.T) {
+	t.Run("with_base", func(t *testing.T) {
+		testUpdateLogCloseIsSafeConcurrently(t, (*Doc).OpenUpdateLog)
+	})
+	t.Run("without_base", func(t *testing.T) {
+		testUpdateLogCloseIsSafeConcurrently(t, (*Doc).OpenUpdateLogWithoutBase)
+	})
+}
+
+func testUpdateLogCloseIsSafeConcurrently(t *testing.T, open func(*Doc) *UpdateLog) {
+	t.Helper()
 	doc := New(WithClientID(1))
 	m := doc.GetMap("m")
-	log := doc.OpenUpdateLog()
+	log := open(doc)
 
 	var writers, others sync.WaitGroup
 	stop := make(chan struct{})
@@ -308,14 +318,26 @@ func TestUnit_UpdateLog_Reset(t *testing.T) {
 	assert.Equal(t, "abcdef", replay(t, base, updates).GetText("t").ToString())
 }
 
-// Commits that run concurrently with Reset each land once: in an update
-// Reset or Drain hands over before the Reset, or after the fresh base it
-// asks for. A base recorded by a commit that raced other writers, and the
-// updates after it, reproduce the document.
+// Commits that run concurrently with Reset each land once. A log with a
+// base can replay its last segment; a log without a base never returns one.
 func TestUnit_UpdateLog_ResetConcurrentWithCommits(t *testing.T) {
+	t.Run("with_base", func(t *testing.T) {
+		testUpdateLogResetConcurrentWithCommits(t, true)
+	})
+	t.Run("without_base", func(t *testing.T) {
+		testUpdateLogResetConcurrentWithCommits(t, false)
+	})
+}
+
+func testUpdateLogResetConcurrentWithCommits(t *testing.T, withBase bool) {
+	t.Helper()
 	doc := New(WithClientID(1))
 	m := doc.GetMap("m")
-	log := doc.OpenUpdateLog()
+	open := (*Doc).OpenUpdateLogWithoutBase
+	if withBase {
+		open = (*Doc).OpenUpdateLog
+	}
+	log := open(doc)
 	defer log.Close()
 
 	const writers, perWriter = 4, 200
@@ -350,6 +372,11 @@ func TestUnit_UpdateLog_ResetConcurrentWithCommits(t *testing.T) {
 	var segment []LoggedUpdate
 	drain := func() {
 		base, updates := log.Drain()
+		if !withBase {
+			require.Nil(t, base, "a log opened without a base never records one")
+			count(updates)
+			return
+		}
 		if base != nil {
 			require.Nil(t, segmentBase, "one base per Reset")
 			require.Empty(t, segment, "the base comes before the updates after it")
@@ -381,8 +408,7 @@ func TestUnit_UpdateLog_ResetConcurrentWithCommits(t *testing.T) {
 	drain()
 	reset()
 
-	// Round 2: the writers race each other for the fresh base, and Drain
-	// races them; no Reset, so this segment runs to the end.
+	// Round 2: no Reset, so the last segment runs to the end.
 	done = write("replay")
 	for running := true; running; {
 		select {
@@ -398,9 +424,11 @@ func TestUnit_UpdateLog_ResetConcurrentWithCommits(t *testing.T) {
 	for origin, n := range seen {
 		require.Equal(t, 1, n, "commit %v is logged once", origin)
 	}
-	require.NotNil(t, segmentBase)
-	assert.Equal(t, m.Entries(), replay(t, segmentBase, segment).GetMap("m").Entries())
-	assert.Equal(t, doc.StateVector(), replay(t, segmentBase, segment).StateVector())
+	if withBase {
+		require.NotNil(t, segmentBase)
+		assert.Equal(t, m.Entries(), replay(t, segmentBase, segment).GetMap("m").Entries())
+		assert.Equal(t, doc.StateVector(), replay(t, segmentBase, segment).StateVector())
+	}
 }
 
 // With no log open and no OnUpdate observer, a commit encodes no update, as

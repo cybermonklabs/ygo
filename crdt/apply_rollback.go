@@ -33,7 +33,8 @@ import (
 // again from the drain); under a budget it draws on what the apply's allowance
 // has left, so one apply's scans, drain included, never pass what the budget
 // gave it. The scans of a drain taken back stay counted
-// (Transaction.IntegrateScanned): the work was done.
+// (Transaction.IntegrateScanned): the work was done. A drain whose result the
+// document's apply check refuses (WithApplyCheck) is taken back the same way.
 //
 // What a rollback has to undo is what integrating and deleting change:
 //   - every struct added since the point it rolls back to, which is every
@@ -76,11 +77,13 @@ import (
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
 type applyJournal struct {
+	speculation  *speculativeJournal
 	start        applyPoint
 	pending      *pendingUpdate
 	pendingItems []*Item
-	// pendingDead is pending's count of emptied slots as the apply found it.
-	pendingDead int
+	// pendingDead and pendingBytes are pending's count of emptied slots and
+	// of content bytes as the apply found it.
+	pendingDead, pendingBytes int
 	// pendingItemsOwn is whether pendingItems is the journal's own copy of
 	// the queue's slots, made before a park's merge first emptied or moved
 	// them in place (keepQueueFor).
@@ -92,13 +95,13 @@ type applyJournal struct {
 	// missingCopied is whether pending's missing map is the apply's own copy
 	// (parkedMissing).
 	missingCopied bool
-	// pendingTail and pendingTailValid are the queue's tail record
-	// (pendingUpdate.noteTail) as the apply found it; a park moves it in place.
-	pendingTail      uint64
-	pendingTailValid bool
-	pendingReady     bool
-	pendingDs        parkedDeletesAt
-	pendingMoves     pendingMovesAt
+	// The queue's tail record (pendingUpdate.noteTail) as the apply found it.
+	pendingTailClient ClientID
+	pendingTail       uint64
+	pendingTailValid  bool
+	pendingReady      bool
+	pendingDs         parkedDeletesAt
+	pendingMoves      pendingMovesAt
 	// drain is the point the drain began at, once it has; at is the point a
 	// map key's previous value is recorded on.
 	drain *applyPoint
@@ -117,6 +120,16 @@ type applyJournal struct {
 	// because an apply that keeps one is exactly an apply that can be
 	// refused; the document points at it for the decode (Doc.applying).
 	tally applyTally
+	// check is the document's apply check (WithApplyCheck), read once as the
+	// apply begins, so an apply runs a check only beside the journal that can
+	// take back what the check refuses.
+	check func(origin any, view *ApplyView) error
+	// touched is the clients the apply added or parked a struct for outside
+	// its drain, kept only beside a check (touch), so whether the update
+	// changed the document is asked of their clocks alone (checkApply);
+	// touchedBuf holds a keystroke's few without an allocation.
+	touched    []ClientID
+	touchedBuf [4]ClientID
 }
 
 // applyPoint is a point of an apply a rollback can return the document to.
@@ -165,40 +178,41 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 	return point
 }
 
-// beginRemoteApply starts txn's journal when its document is bounded, and sets
-// the most its scans may pass from the document's budget for txn's origin or
-// its bound; before is the store's state vector as the apply begins. The
-// parked items, their missing map and the pending deletes are kept as they
-// are, by reference (see the top of this file).
-func beginRemoteApply(txn *Transaction, before StateVector) {
-	d := txn.doc
-	if !d.scanBounded() {
-		return
-	}
-	s := d.store
+// newApplyJournal keeps the current store and queue state for rollback. The
+// parked items, their missing map, and the pending deletes are kept by
+// reference (see the top of this file).
+func newApplyJournal(txn *Transaction, before StateVector) *applyJournal {
+	s := txn.doc.store
 	j := &applyJournal{
 		start:             pointNow(txn, before),
-		drainOwnAllowance: d.integrateScanBudget == nil,
+		drainOwnAllowance: txn.doc.integrateScanBudget == nil,
 		tally:             applyTally{budget: noApplyBudget},
 	}
 	j.at = &j.start
 	if s.pending != nil {
 		j.pending = s.pending
 		j.pendingItems = s.pending.items
-		j.pendingDead = s.pending.dead
+		j.pendingDead, j.pendingBytes = s.pending.dead, s.pending.bytes
 		j.missing = s.pending.missing
 		j.pendingReady = s.pending.ready
 		j.pendingTail, j.pendingTailValid = s.pending.tail, s.pending.tailValid
+		j.pendingTailClient = s.pending.tailClient
 	}
 	j.pendingDs = parkedDeletesOf(s)
 	j.pendingMoves = pendingMovesOf(s)
-	if d.applyReport != nil {
-		// The report's StateBytes is counted where the apply makes each
-		// change (state_bytes.go); the queue's size as the apply finds it
-		// bounds what the counts it does not keep can be.
-		j.tally.stateOn, j.tally.stateClients = true, -1
-		j.tally.held = s.pending.heldStructs()
-		j.tally.fresh = j.tally.held == 0
+	return j
+}
+
+// beginRemoteApply sets up rollback and the budgets for a bounded apply.
+// Speculation already has a journal, including on an unbounded document.
+func beginRemoteApply(txn *Transaction, before StateVector) {
+	d := txn.doc
+	if !d.scanBounded() {
+		return
+	}
+	j := txn.applyJournal()
+	if j == nil {
+		j = newApplyJournal(txn, before)
 	}
 	state := txn.beginBoundedApply()
 	state.journal = j
@@ -233,6 +247,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 	if d.refusedContent != nil {
 		j.tally.refusedContent = d.callRefusedContent(txn.Origin)
 	}
+	j.check = d.applyCheck
 }
 
 // pendingMovesAt is the store's pending moves as a point of an apply found
@@ -273,22 +288,24 @@ func parkedMissing(txn *Transaction) StateVector {
 
 // parkedDeletesAt is the store's pending deletes as a point of an apply found
 // them: the set, kept by reference (see the top of this file), the count of
-// its ranges (StructStore.pendingDsRanges) and the clients Append gave a
-// struct since the last retry (StructStore.pendingDsMoved), copied, since
-// Append and retryPendingDs write that set in place.
+// its ranges (StructStore.pendingDsRanges), the most clients its map has held
+// (StructStore.pendingDsClientsPeak), which a retry since may have reset with
+// a smaller map, and the clients Append gave a struct since the last retry
+// (StructStore.pendingDsMoved), copied, since Append writes that set in
+// place.
 type parkedDeletesAt struct {
-	ds     DeleteSet
-	ranges int
-	moved  map[ClientID]struct{}
+	ds           DeleteSet
+	ranges, peak int
+	moved        map[ClientID]struct{}
 }
 
 func parkedDeletesOf(s *StructStore) parkedDeletesAt {
-	return parkedDeletesAt{ds: s.pendingDs, ranges: s.pendingDsRanges, moved: maps.Clone(s.pendingDsMoved)}
+	return parkedDeletesAt{ds: s.pendingDs, ranges: s.pendingDsRanges, peak: s.pendingDsClientsPeak, moved: maps.Clone(s.pendingDsMoved)}
 }
 
 // restore puts the store's pending deletes back as p found them.
 func (p parkedDeletesAt) restore(s *StructStore) {
-	s.pendingDs, s.pendingDsRanges, s.pendingDsMoved = p.ds, p.ranges, p.moved
+	s.pendingDs, s.pendingDsRanges, s.pendingDsClientsPeak, s.pendingDsMoved = p.ds, p.ranges, p.peak, p.moved
 }
 
 // ownPendingDs gives the store's pending deletes a map of their own, and
@@ -321,20 +338,14 @@ func ownPendingDs(txn *Transaction, names map[ClientID][]DeleteRange) {
 // parkDeletes merges ds, delete ranges whose targets the store does not hold
 // yet, into the store's pending deletes (StructStore.parkDeletes, which keeps
 // their count), on a bounded document into a set of its own (ownPendingDs).
-// Today no rollback of the whole apply can follow this merge: it is the last
-// step before drainParked, which takes back on its own what it does. The copy
-// guards only a step that can fail being added after it; keep it for that, and
-// do not count on it as more.
+// One step can fail after this merge and roll the whole apply back: the
+// document's apply check of what the update left (checkApply), the last step
+// before drainParked, which takes back on its own what it does. The copy is
+// what lets that rollback give the pending deletes back as the apply found
+// them.
 func parkDeletes(txn *Transaction, ds DeleteSet) {
 	ownPendingDs(txn, ds.clients)
 	txn.doc.store.parkDeletes(ds)
-	if t := txn.doc.tally(); t != nil && t.stateOn {
-		// The clients whose pending deletes the delete set's growth reads
-		// (deleteSetGrowth), so it never walks the whole of them.
-		for c := range ds.clients {
-			t.parkedDeletes = append(t.parkedDeletes, c)
-		}
-	}
 }
 
 // refuseRemoteApply is the error of a remote apply that failed with err
@@ -356,7 +367,9 @@ func refuseRemoteApply(txn *Transaction, err error) error {
 // err as a RefusedUpdateError carrying what the apply's scans passed and what
 // it decoded and added, which no observer reports for a rolled-back
 // transaction (buildPhase2). When it succeeded it keeps the same counts for
-// the report the commit makes (noteApplyReport).
+// the report the commit makes (noteApplyReport), and returns the error of a
+// drain the document's apply check refused (checkDrain), which was taken back
+// while the update stands, or nil.
 //
 // It raises no refusal of its own. The struct and byte budget is read where
 // the apply's struct phase ends (refuseOverBudget), before the delete set
@@ -368,7 +381,9 @@ func endRemoteApply(txn *Transaction, err error) error {
 		return err
 	}
 	j := state.journal
-	state.journal = nil
+	if j == nil || j.speculation == nil {
+		state.journal = nil
+	}
 	// The apply's counting ends here, before the commit that follows it
 	// merges the split halves and before the next transaction begins.
 	txn.doc.applying = nil
@@ -377,9 +392,30 @@ func endRemoteApply(txn *Transaction, err error) error {
 	}
 	if err == nil {
 		noteApplyReport(txn, j)
+		// The apply will commit: its owner's callback runs once the commit
+		// has released the lock, before the observers (runIntegrated).
+		state.integrated = j.tally.budget.Integrated
+		if state.drainTakenBack {
+			// The update stands; a drain taken back on a document that
+			// discards refused drains discarded what its fill released
+			// (discardReleased), and the apply says what.
+			return &DrainDiscardedError{
+				Structs: state.discardedStructs,
+				Ranges:  state.discardedRanges,
+				Scanned: state.drainScanned,
+				Senders: state.discardedSenders,
+				Cause:   state.drainRefused,
+			}
+		}
+		// The update stands; a drain the apply check refused was taken back
+		// (checkDrain), and that is the apply's error.
+		return state.drainRefused
+	}
+	if j.speculation == nil {
+		j.rollBack(txn)
+	} else if !txn.doc.scanBounded() {
 		return err
 	}
-	j.rollBack(txn)
 	return &RefusedUpdateError{
 		Err:     err,
 		Scanned: txn.scanned,
@@ -391,6 +427,23 @@ func endRemoteApply(txn *Transaction, err error) error {
 	}
 }
 
+// runIntegrated calls the ApplyBudget.Integrated callback of txn's remote
+// apply, kept when the apply reached its end with no error (endRemoteApply),
+// and returns what it panicked with. The commit calls it after releasing the
+// document lock and before the observers; an apply refused or rolled back
+// kept none, so it calls nothing for one.
+func runIntegrated(txn *Transaction) (panicked any) {
+	state := txn.boundedApply
+	if state == nil || state.integrated == nil {
+		return nil
+	}
+	fn := state.integrated
+	state.integrated = nil
+	defer func() { panicked = recover() }()
+	fn()
+	return nil
+}
+
 // noteApplyReport keeps what txn's apply decoded and added for the report
 // the commit makes, where the apply has reached its end with no error and so
 // will commit. The counts are the ones a refused apply answers with
@@ -398,10 +451,7 @@ func endRemoteApply(txn *Transaction, err error) error {
 //
 // The report itself is made later, by reportApply at the end of the
 // transaction: the totals it carries are of the document the commit leaves,
-// and the merges that decide them have not run yet. StateBytes is begun
-// here, with what the apply added to the store, the pending queue and the
-// delete set, whose deletions are all made by now; the commit takes off it
-// what its merges and its collection remove (stateDue).
+// and the merges that decide them have not run yet.
 func noteApplyReport(txn *Transaction, j *applyJournal) {
 	if txn.doc.applyReport == nil {
 		return
@@ -412,18 +462,8 @@ func noteApplyReport(txn *Transaction, j *applyJournal) {
 		Bytes:      j.tally.bytes,
 		Split:      j.tally.split,
 		Decoded:    j.tally.decoded,
-		StateBytes: j.tally.state + deleteSetGrowth(txn, j),
 	}
 	state.reportDue = true
-}
-
-// reportApplyRecovered is reportApply with a panicking callback kept rather than
-// raised, so the caller can re-raise it where a panic costs the document
-// nothing (transactInternal's deferred commit).
-func reportApplyRecovered(txn *Transaction) (panicked any) {
-	defer func() { panicked = recover() }()
-	reportApply(txn)
-	return nil
 }
 
 // reportApply makes the report of txn's remote apply (WithApplyReport),
@@ -436,8 +476,16 @@ func reportApplyRecovered(txn *Transaction) (panicked any) {
 // The struct total is two counters read here and nowhere else: the structs
 // the store holds, and those the pending queue holds for gaps their senders
 // have still to fill, which the store's count leaves out. The deltas are the
-// apply's own, as the budget counted them, StateBytes with what the commit's
-// merges and collection took off it.
+// apply's own, as the budget counted them.
+// reportApplyRecovered is reportApply with a panicking callback kept rather than
+// raised, so the caller can re-raise it where a panic costs the document
+// nothing (transactInternal's deferred commit).
+func reportApplyRecovered(txn *Transaction) (panicked any) {
+	defer func() { panicked = recover() }()
+	reportApply(txn)
+	return nil
+}
+
 func reportApply(txn *Transaction) {
 	state := txn.boundedApply
 	if state == nil || !state.reportDue {
@@ -453,11 +501,11 @@ func reportApply(txn *Transaction) {
 // drainParked runs drain, the apply's drain of the pending queue and pending
 // deletes. On a bounded document it is a phase that can fail on its own: under
 // a bound it has an allowance of its own of the bound's size, and under a
-// budget it draws on what the apply's allowance has left. One that fails is
-// taken back to where it began, the pending queue, pending deletes and pending
-// moves are put back as it found them (the queue's clocks raised, parkAgain),
-// and the apply goes on as if the drain had not run; the scans it did stay
-// counted.
+// budget it draws on what the apply's allowance has left. One that fails, or
+// whose result the document's apply check refuses (checkDrain), is taken back
+// to where it began, the pending queue, pending deletes and pending moves are
+// put back as it found them (the queue's clocks raised, parkAgain), and the
+// apply goes on as if the drain had not run; the scans it did stay counted.
 //
 // The queue is put back rather than dropped: a parked item is an edit whose
 // sender was told it was delivered and which the store's state vector does not
@@ -472,7 +520,10 @@ func reportApply(txn *Transaction) {
 // changed: rollBackTo unlinks it and undoes the drain's deletion of it, a
 // parked item the drain integrated, trimmed or split gets back the fields the
 // drain found it with (keepParked), and parkAgain clears the neighbours and
-// the move the drain gave it.
+// the move the drain gave it. On a document that discards refused drains
+// (SetDiscardRefusedDrain) the take-back parks the queue again without what
+// the fill released, and drops the pending deletes below the clocks that
+// reaches (discardReleased).
 func drainParked(txn *Transaction, drain func()) {
 	j := txn.applyJournal()
 	if j == nil {
@@ -482,41 +533,61 @@ func drainParked(txn *Transaction, drain func()) {
 	s := txn.doc.store
 	point := pointNow(txn, s.StateVector())
 	pending, pendingDs, pendingMoves := s.pending, parkedDeletesOf(s), pendingMovesOf(s)
+	// A drain lands only what the queue and the pending deletes hold, so one
+	// that finds both empty has nothing for the apply check to judge.
+	queued := pending.heldStructs() > 0 || len(s.pendingDs.clients) > 0
 	// The structs a drain takes out of the queue are listed in the park
-	// record (#340's transactionParked.left); a drain taken back parks them
-	// again, so the list goes back to its length as the drain began.
-	leftLen := 0
+	// record (#340's transactionParked.left, and gone); a drain taken back
+	// parks them again, so the lists go back to their lengths as the drain
+	// began.
+	leftLen, goneLen := 0, 0
 	if s.parked != nil {
-		leftLen = len(s.parked.left)
+		leftLen, goneLen = len(s.parked.left), len(s.parked.gone)
 	}
 	j.drain, j.at = &point, &point
-	// What the report counts of the encoded state reads the queue the drain
-	// takes apart, and goes back with the drain (applyTally.takeBackDrain).
-	counted := j.tally.beginDrain(pending)
 	if j.drainOwnAllowance {
 		txn.boundedApply.scanFrom = txn.scanned
 	}
+	scannedBefore := txn.scanned
 	defer func() {
 		r := recover()
 		j.at = &j.start
-		defer j.tally.endDrain()
+		if j.speculation != nil && (r == nil || !txn.doc.scanBounded()) {
+			// The final rollback needs the drain's changes when it
+			// succeeds, or when an unbounded apply reports its panic.
+			j.keepDrainChanges(&point)
+			if r != nil {
+				panic(r)
+			}
+			return
+		}
 		if r == nil {
 			j.parkedAs = nil
 			return
 		}
 		j.rollBackTo(txn, &point)
-		j.tally.takeBackDrain(counted, s)
+		j.drain = nil
 		for item, as := range j.parkedAs {
 			*item = as
 		}
 		j.parkedAs = nil
-		s.pending = parkAgain(s, pending)
-		pendingDs.restore(s)
-		pendingMoves.restore(s)
 		if s.parked != nil {
 			clear(s.parked.left[leftLen:])
 			s.parked.left = s.parked.left[:leftLen]
+			clear(s.parked.gone[goneLen:])
+			s.parked.gone = s.parked.gone[:goneLen]
 		}
+		pendingMoves.restore(s)
+		if txn.doc.discardRefusedDrain {
+			cause := txn.boundedApply.drainRefused
+			if cause == nil {
+				cause = recoveredApplyErr(r)
+			}
+			discardReleased(txn, pending, pendingDs, txn.scanned-scannedBefore, cause)
+			return
+		}
+		s.pending = parkAgain(s, pending)
+		pendingDs.restore(s)
 		// The failure stays the drain's, the split budget's included: the
 		// drain is taken back, the backlog is parked again whole, and the
 		// update that filled the gap stands.
@@ -544,6 +615,7 @@ func drainParked(txn *Transaction, drain func()) {
 		// "invalid update" for ever and no way to reach the cause.
 	}()
 	drain()
+	checkDrain(txn, j, &point, queued)
 }
 
 // keepQueueFor records, before a park merges arrivals into the queue the
@@ -605,6 +677,11 @@ func parkAgain(s *StructStore, found *pendingUpdate) *pendingUpdate {
 		return nil
 	}
 	items := found.heldItems()
+	// A later park may empty or compact slots in place. The speculative
+	// journal must be able to restore found with its original slots.
+	if found.dead == 0 {
+		items = slices.Clone(items)
+	}
 	for _, item := range items {
 		item.Left, item.Right, item.MovedBy = nil, nil, nil
 	}
@@ -612,7 +689,7 @@ func parkAgain(s *StructStore, found *pendingUpdate) *pendingUpdate {
 	for client, clock := range found.missing {
 		missing[client] = max(clock, s.NextClock(client))
 	}
-	return &pendingUpdate{items: items, missing: missing}
+	return &pendingUpdate{items: items, missing: missing, bytes: itemsBytes(items)}
 }
 
 // keepParked records item, a parked item or a struct the running drain added,
@@ -710,22 +787,24 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 			target.Parent.clearMarkers()
 		}
 	}
+	for item, before := range j.parkedAs {
+		*item = before
+	}
 	if j.pending != nil {
 		// What the apply appended past the length kept is dropped, and its
 		// slots cleared so the backing array holds none of the refused items.
 		clear(j.pendingItems[len(j.pendingItems):cap(j.pendingItems)])
-		j.pending.items, j.pending.dead = j.pendingItems, j.pendingDead
+		j.pending.items, j.pending.dead, j.pending.bytes = j.pendingItems, j.pendingDead, j.pendingBytes
 		for item, as := range j.queuedAs {
 			*item = as
 		}
 		j.pending.missing = j.missing
 		j.pending.ready = j.pendingReady
 		// The apply's parks added their clocks to the queue's cover in place
-		// (addCover), and it holds none of them now. The report's cover keeps
-		// them, covering more than the queue holds (parkedCover).
+		// (addCover), and it holds none of them now.
 		j.pending.cover = nil
-		j.pending.stateExact = false
 		j.pending.tail, j.pending.tailValid = j.pendingTail, j.pendingTailValid
+		j.pending.tailClient = j.pendingTailClient
 	}
 	s.pending = j.pending
 	j.pendingDs.restore(s)
@@ -762,7 +841,8 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 			}
 			// An item the pending queue gets back is parked again as it was
 			// taken: not deleted, its neighbours to be found on integration.
-			if x.Parent != nil && x.Deleted && !point.deleted.IsDeleted(x.ID) && txn.deleteSet.IsDeleted(x.ID) {
+			if j.speculation == nil && x.Parent != nil && x.Deleted &&
+				!point.deleted.IsDeleted(x.ID) && txn.deleteSet.IsDeleted(x.ID) {
 				x.Deleted = false
 			}
 		}
@@ -799,7 +879,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 				// (Item.delete); alive again, it holds it again, or the
 				// subdocument would stay attached to nothing while the
 				// document still shows it (Doc.reattachSubdoc).
-				if cd, ok := x.Content.(*ContentDoc); ok && cd.Doc != nil {
+				if cd, ok := x.Content.(*ContentDoc); ok && cd.Doc != nil && j.speculation == nil {
 					cd.Doc.reattachSubdoc(x, d)
 				}
 				if x.Parent != nil {
@@ -821,9 +901,19 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 
 	j.restoreFormatting(point)
 
+	// A refused drain leaves transient splits for the normal merge pass,
+	// just as in a live apply. Keep their undo records for the final rollback.
+	if j.speculation != nil && point == &j.start {
+		j.speculation.restoreSplits(s, touched)
+	}
 	for parent := range touched {
 		parent.clearMarkers()
 		parent.invalidateFirstLiveCache()
+		if j.speculation != nil {
+			clear(parent.markers[:cap(parent.markers)])
+			parent.attrCache = attrsAfterCache{}
+			parent.insertHint = 0
+		}
 	}
 
 	merge := txn.mergeStructs[:0]
@@ -857,6 +947,9 @@ func (j *applyJournal) restoreMapKeys(point *applyPoint, touched map[*abstractTy
 func (j *applyJournal) restoreFormatting(point *applyPoint) {
 	for t, as := range point.fmtPrev {
 		t.hasFormatting, t.cleanFormatting, t.fmtGen = as.has, as.clean, as.gen
+		if j.speculation != nil {
+			t.attrCache = attrsAfterCache{}
+		}
 	}
 }
 
@@ -1041,38 +1134,6 @@ type applyTally struct {
 	// empty when the refused item hangs under no root of the document.
 	decoded, structs, bytes, split int
 	root                           string
-	// stateOn is whether the apply counts what it adds to the encoded state,
-	// which only a document that reports reads (ApplyReport.StateBytes), and
-	// state is that count as the apply has made it, but for the delete set,
-	// which is read where the apply ends (deleteSetGrowth). stateClients is
-	// the clients the store holds a struct of, read on first need and -1
-	// before (sectionGrowth); arrivedDeleted is the structs the apply appended
-	// deleted, which no delete records (noteStateAppend). drainKept and
-	// drainKeptBy are what the running drain's splits of structs the store
-	// held before it added, and how many of them each client's are, which a
-	// take-back leaves in place (takeBackDrain).
-	//
-	// held is the most structs the pending queue has held during the apply,
-	// which bounds the counts the queue adds to (sectionCountGrowth); fresh is
-	// whether it held none as the apply began, and parked, the structs the
-	// apply then parked of each client, and parkedSections, the clients among
-	// them the state had no section of, make each park's count exact
-	// (noteStatePark). drainQueue is the queue the running drain takes apart,
-	// which the report reads in its place (applyTally.queue), and
-	// parkedDeletes is the clients the apply parked delete ranges of.
-	stateOn        bool
-	state          int
-	stateClients   int
-	arrivedDeleted DeleteSet
-	drainKept      int
-	drainKeptBy    map[ClientID]int
-	held           int
-	fresh          bool
-	parked         map[ClientID]freshPark
-	parkedSections int
-	drainQueue     *pendingUpdate
-	drainMoved     map[ClientID]int
-	parkedDeletes  []ClientID
 }
 
 // noApplyBudget is the budget of an apply on a document with no budget
@@ -1172,10 +1233,31 @@ func (t *applyTally) integrated(item *Item) {
 		return
 	}
 	t.structs++
-	t.bytes += contentBytes(item.Content)
+	t.bytes += structBytes(item)
+}
+
+// structBytes is the bytes a struct is charged as content: its content
+// (contentBytes) and the map key it carries, which the document keeps for as
+// long as the entry lives.
+func structBytes(item *Item) int {
+	n := contentBytes(item.Content)
 	if item.ParentSub != nil {
-		t.bytes += len(*item.ParentSub)
+		n += len(*item.ParentSub)
 	}
+	return n
+}
+
+// itemsBytes is the bytes items hold as ApplyBudget.Bytes counts them
+// (structBytes), an emptied slot (nil) counting nothing
+// (PendingStats.ContentBytes).
+func itemsBytes(items []*Item) int {
+	n := 0
+	for _, item := range items {
+		if item != nil {
+			n += structBytes(item)
+		}
+	}
+	return n
 }
 
 // integratedErr is ErrApplyBudget when the apply integrated more structs or
@@ -1223,8 +1305,9 @@ func refuseOverBudget(txn *Transaction) error {
 // of its update to the store (Item.integrate, integrateGroup, appendTrimmed):
 // it refuses the apply when the item lands under a root the document's
 // allowed-roots list does not name (checkItemRoot), or under one the list of
-// the apply that parked it did not name (checkParkedRoot), and counts the
-// struct and its bytes against the budget.
+// the apply that parked it did not name (checkParkedRoot), counts the struct
+// and its bytes against the budget, and records its client for the apply
+// check (touch).
 //
 // A struct the drain of the pending queue adds is not the update's and is not
 // counted: refusing the update for what an earlier update parked would let
@@ -1246,9 +1329,29 @@ func noteIntegrated(txn *Transaction, item *Item) {
 		return
 	}
 	t.checkItemRoot(txn.doc, item.Parent)
-	if !txn.applyJournal().inDrain() {
+	if j := txn.applyJournal(); !j.inDrain() {
 		t.integrated(item)
+		j.touch(item.ID.Client)
 	}
+}
+
+// touch records client, whose struct the apply outside its drain is about to
+// add to the store or park (noteIntegrated), for the apply check: every struct
+// the update adds enters the store through noteIntegrated, so the clients
+// recorded are every client whose clock the update can have moved
+// (Transaction.changesDocAmong). A run of one client's structs is recorded
+// once. It records nothing on a document with no check, or with no journal.
+func (j *applyJournal) touch(client ClientID) {
+	if j == nil || j.check == nil {
+		return
+	}
+	if n := len(j.touched); n > 0 && j.touched[n-1] == client {
+		return
+	}
+	if j.touched == nil {
+		j.touched = j.touchedBuf[:0]
+	}
+	j.touched = append(j.touched, client)
 }
 
 // notePark records item with txn's apply, where the apply puts a struct of
@@ -1271,7 +1374,6 @@ func noteIntegrated(txn *Transaction, item *Item) {
 // for it (TestUnit_ApplyBudget_CountsTheStructsAnUpdateParks).
 func notePark(txn *Transaction, item *Item) {
 	noteIntegrated(txn, item)
-	noteStatePark(txn, item)
 	if item.Parent != nil {
 		// The root is readable now and was just checked; nothing is left to
 		// decide later.
