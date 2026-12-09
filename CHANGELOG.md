@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.19] — 2026-12-09
+
+Fork release adding one opt-in `crdt` callback that reports the work of
+`SplitStateAsUpdateV1`. No wire format changes, and a document that does not
+set it behaves exactly as before.
+
+### Added
+
+- **`crdt` `Doc.SetSplitWorkReport`** — a callback that `SplitStateAsUpdateV1`
+  calls once per call with the readiness checks its splitter made: one for
+  each struct it placed, and one for each time a struct could not be placed
+  yet. The count depends on the document alone, not on the machine or its
+  load, so a caller can bound the split's work by it. The callback runs
+  synchronously while the document's lock is held, right after the splitter
+  runs, also when that run returns an error; an error before the splitter
+  runs reports nothing. It must not call the document's methods. Setting nil
+  clears it. `Clone` and `ContentDoc.Copy` do not copy it, and
+  `SplitUpdateV1`, which has no document, reports nothing.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),

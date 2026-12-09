@@ -108,6 +108,9 @@ func SplitStateAsUpdateV1(doc *Doc, sv StateVector, maxBytes int) ([][]byte, err
 		s.runs, s.reader = p.runs, p.reader
 	}
 	s.run()
+	if doc.splitWorkReport != nil {
+		doc.splitWorkReport(s.checks)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}

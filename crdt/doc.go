@@ -493,6 +493,23 @@ func (d *Doc) SetApplyReport(report func(origin any, report ApplyReport)) {
 	d.applyReport = report
 }
 
+// SetSplitWorkReport sets a callback that reports the readiness checks made by
+// each SplitStateAsUpdateV1 call. A nil callback clears it.
+//
+// The callback runs synchronously while d.mu is held, immediately after the
+// splitter runs, including when that run returns an error. Errors before the
+// splitter runs produce no report. The callback MUST NOT call methods or
+// setters on d: re-entry can deadlock. This setter takes the document lock.
+//
+// SplitUpdateV1 has no *Doc and emits no report. Setting this callback does not
+// make the document scanBounded or change remote applies. Clone and
+// ContentDoc.Copy do not copy it, as with the existing report callbacks.
+func (d *Doc) SetSplitWorkReport(report func(checks int)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.splitWorkReport = report
+}
+
 // WithAllowedRoots names the root types a remote update may write under on
 // this document: as each remote apply begins, the document calls roots with
 // the apply's origin, and an update that names, integrates under or deletes
@@ -646,6 +663,9 @@ type Doc struct {
 	refusedContent func(origin any) []ContentKind
 	applyReport    func(origin any, report ApplyReport)
 	applying       *applyTally
+
+	// splitWorkReport is the callback of SetSplitWorkReport, nil for none.
+	splitWorkReport func(checks int)
 
 	store *StructStore
 	share map[string]sharedType // named root types
