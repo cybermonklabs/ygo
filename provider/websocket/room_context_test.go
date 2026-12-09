@@ -11,6 +11,28 @@ import (
 	"github.com/reearth/ygo/crdt"
 )
 
+func TestUnit_BroadcastUpdate_CancelsLoadingRoom(t *testing.T) {
+	s, rm, release := loadingContextRoom(t)
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &roomWaitContext{Context: base, waiting: make(chan struct{})}
+	update := crdt.EncodeStateAsUpdateV1(crdt.New(), nil)
+	done := make(chan error, 1)
+	go func() { done <- s.BroadcastUpdate(ctx, "room", update) }()
+	within(t, ctx.waiting, 2*time.Second, "broadcast did not wait on the room and context")
+	cancel()
+	if err := within(t, done, 2*time.Second, "cancelled broadcast waited for load"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("BroadcastUpdate returned %v, want context.Canceled", err)
+	}
+	release()
+	if s.GetDoc("room") != rm.doc {
+		t.Fatal("cancelled broadcast disrupted the shared load")
+	}
+	if err := s.BroadcastUpdate(context.Background(), "room", update); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // roomWaitContext reports when an operation selects on cancellation.
 type roomWaitContext struct {
 	context.Context
