@@ -1,6 +1,9 @@
 package crdt
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // arraySub pairs a unique subscription ID with a YArrayEvent callback.
 type arraySub struct {
@@ -70,7 +73,7 @@ func (a *YArray) baseType() *abstractType { return &a.abstractType }
 //
 // The Delta is computed under the lock so it sees a consistent view of the
 // linked list before the lock is released. Added in v1.15.0 (#74 D1).
-func (a *YArray) prepareFire(txn *Transaction, _ map[string]struct{}) func() {
+func (a *YArray) prepareFire(txn *Transaction, _ changedType) func() {
 	if len(a.observers) == 0 {
 		return nil
 	}
@@ -452,7 +455,7 @@ func (a *YArray) Observe(fn func(YArrayEvent)) func() {
 		}
 		for i, s := range a.observers {
 			if s.id == id {
-				a.observers = append(a.observers[:i], a.observers[i+1:]...)
+				a.observers = slices.Delete(a.observers, i, i+1)
 				return
 			}
 		}
