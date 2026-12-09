@@ -1,5 +1,7 @@
 package crdt
 
+import "slices"
+
 // SharedType is the public interface satisfied by every exported CRDT type
 // (YArray, YMap, YText, YXmlFragment, …). It exists so external callers can
 // name the element type of NewUndoManager's scope slice
@@ -30,8 +32,10 @@ type sharedType interface {
 	// is invoked after the lock is released, so observers may safely call back
 	// into any Doc method. Returning nil means there are no observers to fire.
 	// This pattern eliminates the data race between concurrent Observe() calls
-	// and the observer fire loop (N-C1).
-	prepareFire(txn *Transaction, keysChanged map[string]struct{}) func()
+	// and the observer fire loop (N-C1). changes is the type's entry in
+	// txn.changed; a type whose event carries keys calls changes.keySet only
+	// once it has an observer, so an unobserved type costs no key map.
+	prepareFire(txn *Transaction, changes changedType) func()
 	// Parent returns the shared type that contains this one (see SharedType
 	// and abstractType.Parent, also for the locking rules). Exported so it can
 	// be called on a SharedType value.
@@ -52,8 +56,8 @@ type deepSub struct {
 type abstractType struct {
 	doc     *Doc
 	start   *Item
-	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
-	length  int              // logical length (non-deleted, countable items only)
+	itemMap map[string]*Item // keyed content needs this index; sequence-only types leave it nil
+	length  int              // logical length: live items that countsInLength, so never a map entry
 	item    *Item            // the Item containing this type when nested
 	owner   sharedType       // back-pointer to the concrete wrapper
 	name    string           // root type name; used during V1 update encoding
@@ -75,11 +79,9 @@ type abstractType struct {
 	deepSubIDGen  uint64
 	deepObservers []deepSub
 
-	// insertHint is set by Insert callers to the logical index of an imminent
-	// local insertion. When non-zero, item.integrate uses partial marker
-	// invalidation (dropping only markers ≥ insertHint) instead of clearing
-	// all markers, so that markers before the insertion point survive for
-	// subsequent nearby lookups. Zero means "no hint; do a full clear".
+	// insertHint is the logical index of an imminent local insertion.
+	// When positive, item.integrate shifts affected markers instead of
+	// clearing the cache. Zero means no hint or insertion at the head.
 	insertHint int
 
 	// firstLiveCache memoises the first live (non-deleted) item from t.start.
@@ -104,6 +106,10 @@ type abstractType struct {
 	// placeholder is first accessed, as Yjs's new YText starts without it.
 	cleanFormatting bool
 
+	// deepVisited is scratch for buildPhase2 under the document write lock.
+	// It clears before event construction returns or unwinds.
+	deepVisited bool
+
 	// collectedFrom is the type this type's item was in when the GC turned
 	// that item into a GC struct, which has no parent: Parent reads it then,
 	// as Yjs keeps the parent on the item a GC struct replaces.
@@ -116,21 +122,16 @@ type abstractType struct {
 
 	// markers is a small cache of (rendered index → *Item) search markers,
 	// modelled on Yjs's ArraySearchMarker, replacing the old posCache. Capped
-	// at maxSearchMarker entries. The write path (findMarkerMut, called from
-	// leftNeighbourAt) is the only place that installs/refreshes/evicts
-	// markers; the read-only findMarkerRO merely consults them. Because
-	// mutation happens exclusively under the document write lock, findMarkerRO
-	// stays safe to call under an RLock.
+	// at maxSearchMarker entries. The write path installs and refreshes
+	// markers under the document write lock. Read-only lookups may consult
+	// the cache under a read lock.
 	markers []searchMarker
 	// markerTimestamp is a monotonically increasing counter used to decide
 	// which marker to evict/refresh (LRU-by-recency) in markPosition/
 	// markPositionAt.
 	markerTimestamp uint64
-	// disableMarkers is a test-only seam that forces findMarkerRO (and, once
-	// later tasks add a marker-aware write path, the rest of the
-	// marker-based lookups) to fall back to a full linear walk from t.start,
-	// exactly like the marker-free oracle. Used to assert marker-based and
-	// cold-walk results agree.
+	// disableMarkers forces marker-based lookups to walk from t.start.
+	// Tests use it to compare cached and cold lookups.
 	disableMarkers bool
 }
 
@@ -312,7 +313,7 @@ func (t *abstractType) observeDeep(fn func(*Transaction)) func() {
 		}
 		for i, s := range t.deepObservers {
 			if s.id == id {
-				t.deepObservers = append(t.deepObservers[:i], t.deepObservers[i+1:]...)
+				t.deepObservers = slices.Delete(t.deepObservers, i, i+1)
 				return
 			}
 		}
