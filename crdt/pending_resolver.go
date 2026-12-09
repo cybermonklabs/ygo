@@ -265,8 +265,11 @@ func tryIntegrateOrDrop(txn *Transaction, item *Item, dropped *error) (ok bool, 
 // checks the persistent cap as a last guard behind the apply's check, which
 // lets a queue above a lowered cap stay there but not grow.
 func parkWithinUpdatePending(txn *Transaction, pending []*Item) error {
+	if txn.doc.guardsApply(txn) {
+		return parkGuarded(txn, pending)
+	}
 	s := txn.doc.store
-	limit := max(txn.doc.maxPendingItemsLimit(), s.pending.heldStructs())
+	limit := max(txn.doc.maxPendingItemsLimit()-txn.doc.guardedCount(), s.pending.heldStructs())
 	if s.pending.heldStructs() > 0 && !s.pending.tailAppends(pending) && s.pending.mergesAny(pending) {
 		pl := s.pending.plan(refsOf(pending))
 		if s.pending.heldStructs()+pl.growth() > limit {

@@ -77,10 +77,13 @@ import (
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
 type applyJournal struct {
-	speculation  *speculativeJournal
-	start        applyPoint
-	pending      *pendingUpdate
-	pendingItems []*Item
+	speculation   *speculativeJournal
+	start         applyPoint
+	pending       *pendingUpdate
+	guarded       *guardedQueue
+	inserted      map[*abstractType][]InsertedItem
+	insertedOrder []*abstractType
+	pendingItems  []*Item
 	// pendingDead is pending's count of emptied slots as the apply found it.
 	pendingDead int
 	// pendingItemsOwn is whether pendingItems is the journal's own copy of
@@ -137,6 +140,7 @@ type applyPoint struct {
 	deleted  DeleteSet
 	changed  map[*abstractType]changedType
 	newItems int
+	inserted int
 	roots    map[string]struct{}
 	mapPrev  map[mapSlot]*Item
 	// fmtPrev is the formatting flags of each type the apply changed them
@@ -184,6 +188,7 @@ func newApplyJournal(txn *Transaction, before StateVector) *applyJournal {
 	s := txn.doc.store
 	j := &applyJournal{
 		start:             pointNow(txn, before),
+		guarded:           txn.doc.guarded,
 		drainOwnAllowance: txn.doc.integrateScanBudget == nil,
 		tally:             applyTally{budget: noApplyBudget},
 	}
@@ -459,7 +464,7 @@ func reportApply(txn *Transaction) {
 	state.reportDue = false
 	d := txn.doc
 	report := state.report
-	report.Structs = d.store.Count() + d.store.pending.heldStructs()
+	report.Structs = d.store.Count() + d.store.pending.heldStructs() + d.guardedCount()
 	d.applyReport(txn.Origin, report)
 }
 
@@ -494,6 +499,7 @@ func drainParked(txn *Transaction, drain func()) {
 	}
 	s := txn.doc.store
 	point := pointNow(txn, s.StateVector())
+	point.inserted = len(j.insertedOrder)
 	pending, pendingDs, pendingMoves := s.pending, parkedDeletesOf(s), pendingMovesOf(s)
 	// A drain lands only what the queue and the pending deletes hold, so one
 	// that finds both empty has nothing for the apply check to judge.
@@ -757,6 +763,8 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 		j.pending.tailClient = j.pendingTailClient
 	}
 	s.pending = j.pending
+	txn.doc.guarded = j.guarded
+	txn.guardedNew = nil
 	j.pendingDs.restore(s)
 	j.pendingMoves.restore(s)
 
@@ -877,6 +885,11 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 	clear(txn.newItems[point.newItems:])
 	txn.newItems = txn.newItems[:point.newItems]
 	txn.deleteSet = point.deleted
+	for _, parent := range j.insertedOrder[point.inserted:] {
+		items := j.inserted[parent]
+		j.inserted[parent] = items[:len(items)-1]
+	}
+	j.insertedOrder = j.insertedOrder[:point.inserted]
 }
 
 // restoreMapKeys gives each map key a new item took since point its value
@@ -1258,6 +1271,12 @@ func noteIntegrated(txn *Transaction, item *Item) {
 		return
 	}
 	t.checkItemRoot(txn.doc, item.Parent)
+	if j := txn.applyJournal(); j != nil && j.check != nil {
+		j.noteInserted(item)
+		if landing, ok := txn.Origin.(*GuardedLanding); ok && landing != nil && landing.parents != nil && item.Parent != nil && item.Parent.item != nil {
+			landing.parents[item.ID] = item.Parent.item.ID
+		}
+	}
 	if j := txn.applyJournal(); !j.inDrain() {
 		t.integrated(item)
 		j.touch(item.ID.Client)
@@ -1302,7 +1321,14 @@ func (j *applyJournal) touch(client ClientID) {
 // byte count (noteIntegrated), so the apply that fills the gap pays nothing
 // for it (TestUnit_ApplyBudget_CountsTheStructsAnUpdateParks).
 func notePark(txn *Transaction, item *Item) {
-	noteIntegrated(txn, item)
+	checkParkedRoot(txn, item)
+	if tally := txn.doc.tally(); tally != nil {
+		tally.checkItemRoot(txn.doc, item.Parent)
+		if j := txn.applyJournal(); !j.inDrain() {
+			tally.integrated(item)
+			j.touch(item.ID.Client)
+		}
+	}
 	if item.Parent != nil {
 		// The root is readable now and was just checked; nothing is left to
 		// decide later.

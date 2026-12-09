@@ -93,6 +93,8 @@ type Transaction struct {
 	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
 	// or a Doc.Speculate prior's.
 	apply applyOptions
+	// guardedNew is what this apply newly guarded, separate from parked.
+	guardedNew []*Item
 }
 
 // transactionParked is what one transaction parked, which a failed apply's

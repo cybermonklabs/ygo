@@ -773,6 +773,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 	// A malicious update can encode such a type with a clock offset that forces
 	// a split; without recovery the server would crash instead of returning an error.
 	applying := false
+	defer txn.endJudgedOrigin()
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = recoveredApplyErr(r)
@@ -798,6 +799,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 		retErr = endRemoteApply(txn, retErr)
 	}()
+	txn.selectJudgedOrigin()
 
 	dec := encoding.NewDecoder(update)
 

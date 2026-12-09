@@ -76,6 +76,10 @@ var ErrPeerUpdateHookReturned = errors.New("ygo/websocket: apply called after On
 type PeerClose struct {
 	Code   int
 	Reason string
+	// Stateless, when nonempty, is sent to this peer as one Hocuspocus tag-5
+	// message after earlier answers and before this refusal's SyncStatus(0)
+	// and close frame. No message is sent when it is empty.
+	Stateless string
 }
 
 func (c *PeerClose) Error() string {
@@ -149,13 +153,17 @@ func (p *peer) applyPeerUpdate(update []byte) (applied, held bool, closeWith *Pe
 	var refusal *PeerClose
 	if errors.As(hookErr, &refusal) && refusal != nil {
 		if code, reason, ok := sendableClose(refusal.Code, refusal.Reason); ok {
-			return false, false, &PeerClose{Code: code, Reason: reason}
+			return false, false, &PeerClose{Code: code, Reason: reason, Stateless: refusal.Stateless}
 		}
 	} else if ranApply {
 		// The room did not take the update: answered as without a hook.
 		return false, false, nil
 	}
-	return false, false, &PeerClose{Code: wsCodeResetConnection, Reason: wsReasonResetConnection}
+	fallback := &PeerClose{Code: wsCodeResetConnection, Reason: wsReasonResetConnection}
+	if refusal != nil {
+		fallback.Stateless = refusal.Stateless
+	}
+	return false, false, fallback
 }
 
 // updateStood is whether an apply that returned err left the update in the

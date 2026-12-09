@@ -142,6 +142,8 @@ const defaultMaxPendingItems = 100_000
 // change, an update that would park past either, so a peer cannot grow them
 // without bound. A struct sent again merges into the queue as Yjs merges its
 // pending update, and the cap counts what the park adds after the merge.
+// With guarded parking enabled, ordinary and guarded structs share this cap;
+// parked delete ranges have their own cap of the same size.
 func WithMaxPendingItems(n int) DocOption {
 	return func(d *Doc) { d.maxPendingItems = n }
 }
@@ -655,6 +657,8 @@ func (d *Doc) SetRefusedContent(kinds func(origin any) []ContentKind) {
 // remote update carrying a subdocument or a move. Each apply reads the check
 // once as it begins, into the journal it keeps, so no apply runs a check
 // without the journal that takes back what the check refuses.
+// SetJudgedOrigins can select which remote origins keep this journal and run
+// the bounds and check; other origins then follow the unbounded apply path.
 func WithApplyCheck(check func(origin any, view *ApplyView) error) DocOption {
 	return func(d *Doc) { d.applyCheck = check }
 }
@@ -734,13 +738,20 @@ type Doc struct {
 	// the budget through the document, since the decoders it counts in are
 	// shared with the merge and snapshot decoders, which have no apply and
 	// pass a document that holds no tally (applyTally).
-	applyBudget    func(origin any) ApplyBudget
-	allowedRoots   func(origin any) []string
-	refusedContent func(origin any) []ContentKind
-	applyReport    func(origin any, report ApplyReport)
-	applyCheck     func(origin any, view *ApplyView) error
-	commitNote     func(txn *Transaction, view *ApplyView) any
-	applying       *applyTally
+	applyBudget      func(origin any) ApplyBudget
+	allowedRoots     func(origin any) []string
+	refusedContent   func(origin any) []ContentKind
+	applyReport      func(origin any, report ApplyReport)
+	applyCheck       func(origin any, view *ApplyView) error
+	judgedOrigins    func(origin any) bool
+	unjudgedApply    bool
+	landingApply     bool
+	guardedParking   bool
+	guarded          *guardedQueue
+	guardedObservers int
+	onGuardedRefused func([]ID, error)
+	commitNote       func(txn *Transaction, view *ApplyView) any
+	applying         *applyTally
 
 	store *StructStore
 	share map[string]sharedType // named root types
@@ -909,9 +920,9 @@ func (d *Doc) reattachSubdoc(item *Item, parent *Doc) {
 // counts it carries are kept (applyTally): a document that only watches is
 // bounded like one that refuses, which is what WithApplyReport says it is.
 func (d *Doc) scanBounded() bool {
-	return d.integrateScanBudget != nil || d.maxIntegrateScan > 0 ||
+	return !d.unjudgedApply && (d.landingApply || d.integrateScanBudget != nil || d.maxIntegrateScan > 0 ||
 		d.applyBudget != nil || d.allowedRoots != nil || d.refusedContent != nil ||
-		d.applyReport != nil || d.applyCheck != nil
+		d.applyReport != nil || d.applyCheck != nil)
 }
 
 // applyScanLimit is the most items the conflict scans of a remote apply with
@@ -1387,24 +1398,30 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		gcTxnDeleteSet(d, txn)
 	}
 	changed := txn.changesDoc()
-	var parked []byte
+	var parked, guarded []byte
 	if len(d.updateLogs) > 0 {
 		parked = parkedUpdate(d)
+		guarded = guardedUpdate(txn)
 	}
-	logged := len(d.updateLogs) > 0 && (changed || parked != nil)
+	logged := len(d.updateLogs) > 0 && (changed || parked != nil || guarded != nil)
+	landing, isLanding := txn.Origin.(*GuardedLanding)
+	isLanding = isLanding && landing != nil
 	var encoded []byte
-	if (changed && len(d.onUpdate) > 0) || logged {
+	if changed && (len(d.onUpdate) > 0 || isLanding) || logged {
 		encoded = encodeV1Locked(d, txn.beforeState, cloneDeleteSet(txn.deleteSet))
 		if changed {
 			update = encoded
 		}
 	}
+	if isLanding {
+		landing.Update = update
+	}
 	var note any
-	if d.commitNote != nil && (changed || hasNewlyParked(d.store)) {
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || len(txn.guardedNew) > 0) {
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
-		d.appendUpdateLogs(logged, LoggedUpdate{Update: encoded, Parked: parked, Origin: txn.Origin, Note: note})
+		d.appendUpdateLogs(logged, LoggedUpdate{Update: encoded, Parked: parked, Guarded: guarded, Origin: txn.Origin, Note: note})
 	}
 	if txn.landed != nil {
 		*txn.landed = encodeTxnV1Locked(txn)
@@ -1470,6 +1487,11 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 	}
 
 	d.mu.Lock()
+	_, restoringGuarded := orig.(guardedRestoreOrigin)
+	watchGuarded := d.guardedParking || d.guarded != nil || restoringGuarded
+	if watchGuarded {
+		d.guardedObservers++
+	}
 	// A parking apply records only what this transaction parks.
 	if d.store.parked != nil {
 		*d.store.parked = transactionParked{}
@@ -1550,6 +1572,9 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		// mutating d.share unsynchronized. See Transaction.done.
 		txn.done = true
 		d.mu.Unlock()
+		if watchGuarded {
+			defer d.afterGuardedObservers()
+		}
 
 		if cleanup {
 			// Runs even if an observer panics, as Yjs runs the cleanup.
@@ -1918,6 +1943,10 @@ type PendingStats struct {
 	// same-client clock-gap dependencies to arrive).
 	Items int
 
+	// Guarded is the number of structs waiting in the guarded queue. They
+	// count toward the same item cap as Items, but appear in no state encode.
+	Guarded int
+
 	// DeleteRanges is the total number of delete-set ranges in pendingDs
 	// across all clients. Each range is one [clock, clock+len) span.
 	DeleteRanges int
@@ -1936,6 +1965,7 @@ func (d *Doc) PendingStats() PendingStats {
 	defer d.mu.RUnlock()
 
 	stats := PendingStats{}
+	stats.Guarded = d.guardedCount()
 	if d.store.pending != nil {
 		stats.Items = d.store.pending.heldStructs()
 		// missing is a StateVector (map[ClientID]uint64) — extract sorted keys
@@ -1960,6 +1990,8 @@ func (d *Doc) Destroy() {
 	d.updateLogs = nil
 	d.share = make(map[string]sharedType)
 	d.store = newStructStore()
+	d.guarded = nil
+	d.onGuardedRefused = nil
 	d.linkMu.Lock()
 	d.item, d.parent, d.detached = nil, nil, true
 	d.linkMu.Unlock()

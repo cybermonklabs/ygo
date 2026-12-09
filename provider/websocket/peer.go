@@ -271,6 +271,9 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	}
 	applied, held, closeWith := p.applyPeerUpdate(update)
 	if !applied {
+		if closeWith != nil {
+			p.sendRefusalStateless(closeWith)
+		}
 		p.sendSyncStatus(false)
 		if closeWith != nil {
 			p.enqueueClose(closeWith.Code, closeWith.Reason)

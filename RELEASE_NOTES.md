@@ -1,3 +1,54 @@
+## v1.55.1-judged-applies
+
+This member adds opt-in judged origins and guarded parking. There is no Yjs
+wire change. Documents and servers that do not enable the options keep
+their existing apply and delivery behavior.
+
+`Doc.SetJudgedOrigins` selects remote applies before they allocate a
+rollback journal. Other origins use the unbounded path, including its
+support for moves and subdocuments. `ApplyView.Inserted(parent)` reports
+only the items the judged apply integrated under that parent, in integration
+order, including empty new types. Each `InsertedItem` reports its ID, key,
+content and public shared type. `ApplyView.Deleted` reads a type's deletion
+state without taking another lock.
+
+With `Doc.SetGuardedParking(true)`, judged applies put blocked structs in a
+separate queue. Ordinary applies and pending drains cannot integrate it.
+Every state encode, Clone, the update log's base, LoggedUpdate.Parked and
+failed-apply landed bytes leave it out. LoggedUpdate.Guarded reports newly
+guarded bytes separately; PendingStats.Guarded counts them, and they share
+the ordinary pending structs' MaxPendingItems cap. Parked deletions remain
+ordinary pending deletions.
+
+After a supplying commit's observers finish, ready guarded content is
+applied in its own judged transaction with a `*GuardedLanding` origin.
+A `*RefusedItemsError` identifies refused client-clock IDs. The landing
+rolls back, removes those items and their containment descendants, and
+retries the survivors once. `Doc.OnGuardedRefused` reports dropped items
+outside the document lock. A page's immediate apply is still refused whole.
+`Doc.ApplyGuardedUpdateV1` restores stored guarded content through this
+same queue and landing.
+`GuardedLanding.Update` publishes the committed V1 diff before
+after-transaction observers run, without making an ordinary apply encode
+another update.
+
+`CutUpdateV1` divides an update by client-clock ranges, splitting structs at
+range boundaries. The kept update has skips in place of removed structs
+and retains the whole delete set. The cut update has no deletions.
+
+The WebSocket server relays a landing commit to every peer, including the
+senders. `PeerClose.Stateless` sends one tag-5 message before the refusal's
+SyncStatus and close. `Server.OnRoomReady` runs after persistence and relay
+observers are registered and before peers can use the room, so a commit it
+makes is persisted.
+
+Tests: `TestUnit_JudgedOrigins_*`, `TestUnit_GuardedParking_*`,
+`TestUnit_GuardedLanding_*`, `TestUnit_ApplyGuardedUpdate_*`,
+`TestUnit_ApplyView_*`, `TestUnit_CutUpdate_*`,
+`TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose`,
+`TestOnRoomReady_ACommitItMakesIsPersisted` and
+`TestALandingIsRelayedToEveryPeer`.
+
 ## v1.55.1-sami.43
 
 This release adds reads that run inside a transaction, a struct count for

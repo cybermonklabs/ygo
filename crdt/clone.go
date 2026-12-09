@@ -81,6 +81,7 @@ package crdt
 //     something observes it.
 //   - Update logs (OpenUpdateLog), undo managers, and transaction state. The
 //     clone has no open transaction and no undo history.
+//   - Guarded structs (SetGuardedParking), which no state encode includes.
 //   - Caches, which the clone rebuilds as it is used: search markers, the
 //     first-live-item memo, the YText attribute cache, and the insert hint.
 //     None of them is document state; a document with a cold cache answers

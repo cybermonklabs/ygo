@@ -65,14 +65,18 @@ type pendingBudget struct {
 
 func newPendingBudget(doc *Doc, initial StateVector, update []byte, v2 bool) pendingBudget {
 	limit := doc.maxPendingItemsLimit()
-	remaining := limit
+	remaining := max(limit-doc.guardedCount(), 0)
 	if doc.store.pending != nil {
 		// A document can hold more parked items than its cap (stored state
 		// loaded with the cap lifted, SetMaxPendingItems): its room is none,
 		// not below none, so an update that parks nothing still applies.
 		remaining = max(remaining-doc.store.pending.heldStructs(), 0)
 	}
-	return pendingBudget{initial: initial, update: update, remaining: remaining, v2: v2, parked: doc.store.pending,
+	parked := doc.store.pending
+	if (doc.guardedParking || doc.landingApply) && doc.scanBounded() {
+		parked = doc.guarded.pendingView()
+	}
+	return pendingBudget{initial: initial, update: update, remaining: remaining, v2: v2, parked: parked,
 		deleteRoom: max(limit-doc.store.pendingDsRanges, 0)}
 }
 

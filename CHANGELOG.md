@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-judged-applies] — 2026-12-09
+
+### Added
+
+- `Doc.SetJudgedOrigins`: choose remote applies that keep a rollback journal
+  and run the document's bounds and apply check; other origins remain unbounded.
+- `Doc.SetGuardedParking`, `Doc.ApplyGuardedUpdateV1`, `GuardedLanding`,
+  `RefusedItemsError` and `Doc.OnGuardedRefused`: keep judged parked structs
+  out of ordinary drains and all state encodes, and judge them in a separate
+  transaction when their predecessors arrive. Refused items and their children
+  are dropped; survivors are retried once. `LoggedUpdate.Guarded` and
+  `PendingStats.Guarded` report the guarded queue separately.
+- `ApplyView.Inserted`, `InsertedItem` and `ApplyView.Deleted`: read inserted
+  items and deletion state inside the apply check, without scanning old content.
+- `CutUpdateV1` and `ClockRange`: cut client-clock ranges from a V1 update,
+  preserving the kept update's delete set and replacing cut structs with skips.
+- `PeerClose.Stateless`: send a tag-5 refusal payload before the status and
+  close. Landing commits reach every peer. `Server.OnRoomReady` runs after
+  persistence and relay observers are registered, before the room is published
+  as ready.
+
+No Yjs wire change. Every option is off by default.
+
 ## [1.55.1-sami.43] — 2026-12-03
 
 Adds reads inside a transaction, a struct count for `Doc.Speculate`, and two

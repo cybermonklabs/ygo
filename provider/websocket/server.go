@@ -1068,6 +1068,13 @@ type Server struct {
 	// / public APIs.
 	OnLoadDocument func(ctx context.Context, room string, doc *crdt.Doc) error
 
+	// OnRoomReady runs once after a room's persistence and relay observers
+	// are registered and before its ready barrier closes. A commit it makes
+	// is persisted and relayed. No peer can use the room until it returns.
+	// It runs without server or document locks; like OnLoadDocument, it must
+	// not call a server method that waits for this same room to be ready.
+	OnRoomReady func(name string, doc *crdt.Doc)
+
 	// OnUnloadDocument, if non-nil, is called once per room immediately
 	// after the room has been evicted from the server's in-memory map.
 	// Fires from both handleDisconnect (last-peer-leaves) and CloseRoom.
@@ -2068,6 +2075,10 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	// after ready closes (#133).
 	if s.relay != nil {
 		s.registerRelayObservers(r, name)
+	}
+	s.observeGuardedLandings(r)
+	if hook := s.OnRoomReady; hook != nil {
+		s.safeHook("OnRoomReady", func() { hook(name, r.doc) })
 	}
 	close(r.ready)
 }

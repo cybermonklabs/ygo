@@ -44,10 +44,11 @@ type ApplyView struct {
 
 // Copies of the public view share its lifetime.
 type applyViewState struct {
-	view  ApplyView
-	doc   atomic.Pointer[Doc]
-	txn   atomic.Pointer[Transaction]
-	drain bool
+	view     ApplyView
+	doc      atomic.Pointer[Doc]
+	txn      atomic.Pointer[Transaction]
+	drain    bool
+	checking bool
 }
 
 func newApplyView(doc *Doc, txn *Transaction, drain bool) *ApplyView {
@@ -265,6 +266,7 @@ func deletedSpan(ds DeleteSet) uint64 {
 // has returned. The caller holds the document's lock.
 func (j *applyJournal) runCheck(txn *Transaction, drain bool) (panicked bool, err error) {
 	view := newApplyView(txn.doc, txn, drain)
+	view.state.checking = true
 	defer view.state.expire()
 	defer func() {
 		if r := recover(); r != nil {
