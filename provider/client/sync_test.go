@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/reearth/ygo/crdt"
+	ygws "github.com/reearth/ygo/provider/websocket"
 )
 
 // TestClient_SyncRoundTrip is the acceptance test for the dial/handshake/live
@@ -63,6 +64,31 @@ func TestClient_SyncRoundTrip(t *testing.T) {
 		return sd != nil && sd.GetText("t").ToString() == "client-server"
 	}, 5*time.Second, 10*time.Millisecond,
 		"local edit did not reach the server")
+}
+
+// TestClient_SyncsPastAStatelessMessage: a server with
+// StateAnswerStateless set sends a Stateless (tag 5) message ahead of the
+// answer to the client's SyncStep1. The client reads no such message, so it
+// must drop it and go on to the answer, not take it as a failed connection.
+func TestClient_SyncsPastAStatelessMessage(t *testing.T) {
+	srv, ts := startServer(t, func(s *ygws.Server) { s.StateAnswerStateless = "answer-starts" })
+	const room = "stateless"
+	require.NoError(t, srv.Apply(context.Background(), room,
+		func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+			txt := doc.GetText("t")
+			transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, "server", nil) })
+		}))
+
+	doc := crdt.New()
+	c, err := New(Options{URL: wsURL(ts, room), Doc: doc})
+	require.NoError(t, err)
+	connect(t, c)
+	select {
+	case <-c.Synced():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Synced() did not close within 5s")
+	}
+	require.Equal(t, "server", doc.GetText("t").ToString())
 }
 
 // TestClient_PersistsUpdatesReceivedFromServer covers the middle row of
