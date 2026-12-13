@@ -464,8 +464,35 @@ func squashRuns(txn *Transaction) {
 // transaction's entries are 0 to len(changed)-1, which buildPhase2 uses as
 // indices.
 type changedType struct {
-	keys  map[string]struct{}
+	keys  *changedKeys
 	order int
+}
+
+// changedKeys keeps small XML attribute/child sets out of maps without growing
+// every entry of Transaction.changed. n distinguishes the empty set from {""}.
+// A spill holds the entire set so an event can expose it without another copy.
+type changedKeys struct {
+	inline [4]string
+	n      int
+	spill  map[string]struct{}
+}
+
+// Child and text changes share this immutable singleton until another key is added.
+var childOnlyChangedKeys = changedKeys{n: 1}
+
+// keySet materializes small sets only when an observer event needs them.
+func (c changedType) keySet() map[string]struct{} {
+	if c.keys == nil {
+		return nil
+	}
+	if c.keys.spill != nil {
+		return c.keys.spill
+	}
+	keys := make(map[string]struct{}, c.keys.n)
+	for _, key := range c.keys.inline[:c.keys.n] {
+		keys[key] = struct{}{}
+	}
+	return keys
 }
 
 // addChanged records that a type was modified, optionally under a specific key.
@@ -473,10 +500,39 @@ type changedType struct {
 func (txn *Transaction) addChanged(t *abstractType, key string) {
 	c, ok := txn.changed[t]
 	if !ok {
-		c = changedType{keys: make(map[string]struct{}), order: len(txn.changed)}
-		txn.changed[t] = c
+		keys := &childOnlyChangedKeys
+		if key != "" {
+			keys = &changedKeys{inline: [4]string{key}, n: 1}
+		}
+		txn.changed[t] = changedType{keys: keys, order: len(txn.changed)}
+		return
 	}
-	c.keys[key] = struct{}{}
+	keys := c.keys
+	if keys.spill != nil {
+		keys.spill[key] = struct{}{}
+		return
+	}
+	for _, existing := range keys.inline[:keys.n] {
+		if existing == key {
+			return
+		}
+	}
+	if keys.n < len(keys.inline) {
+		if keys == &childOnlyChangedKeys {
+			owned := *keys
+			keys = &owned
+			c.keys = keys
+			txn.changed[t] = c
+		}
+		keys.inline[keys.n] = key
+		keys.n++
+		return
+	}
+	keys.spill = make(map[string]struct{}, keys.n+1)
+	for _, existing := range keys.inline {
+		keys.spill[existing] = struct{}{}
+	}
+	keys.spill[key] = struct{}{}
 }
 
 // addSubdocAdded records that d was newly embedded (integrated) during this

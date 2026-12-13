@@ -1,3 +1,16 @@
+## v1.55.1-legion.20
+
+Transaction bookkeeping retains small changed-key sets without a map and
+creates event key maps only when observers need them.
+The touched-type inventory still includes created and deleted types.
+Ancestor visitation uses temporary marks under the document write lock,
+cleared before observer callbacks or commit-time collection, including when
+event construction panics.
+Observer order, rollback, formatting cleanup and encoded updates are
+unchanged.
+Sequence-only types allocate no keyed-item index; the first keyed item
+creates it when needed.
+
 ## v1.55.1-sami.43
 
 This release adds reads that run inside a transaction, a struct count for

@@ -523,6 +523,65 @@ func TestUnit_ApplyCheck_ARefusedDrainIsTakenBackAndTheUpdateStands(t *testing.T
 	}
 }
 
+func TestUnit_ApplyCheck_ARefusedDrainTakesBackTheMapKeysItChanged(t *testing.T) {
+	for _, keys := range [][]string{{"a"}, {"a", "c", "d", ""}, {"a", "c", "d", "", "e"}} {
+		t.Run(strings.Join(keys, "+"), func(t *testing.T) {
+			base := checkBase(t)
+			honest := New(WithClientID(5))
+			if err := ApplyUpdateV1(honest, base, nil); err != nil {
+				t.Fatal(err)
+			}
+			sv := honest.StateVector()
+			honest.Transact(func(txn *Transaction) {
+				for _, k := range keys {
+					txn.GetMap("m").Set(txn, k, "honest")
+				}
+				txn.GetMap("m").Set(txn, "a", "honest again")
+				txn.GetMap("m").Set(txn, keys[len(keys)-1], "honest last")
+			})
+			update := EncodeStateAsUpdateV1(honest, sv)
+			// The overwrite of "a" names the honest write as its origin, so the
+			// document parks both of the attacker's writes until the update.
+			evil := peerEdit(t, EncodeStateAsUpdateV1(honest, nil), 4, func(txn *Transaction) {
+				m := txn.GetMap("m")
+				m.Set(txn, "a", "EVIL")
+				m.Set(txn, "b", "EVIL")
+			})
+
+			doc := checkedDoc(t, base)
+			if err := ApplyUpdateV1(doc, evil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, landed := doc.GetMap("m").Get("b"); landed || doc.PendingStats().Items == 0 {
+				t.Fatal("the attacker's writes did not park behind client 5's")
+			}
+			doc.SetApplyCheck(func(_ any, v *ApplyView) error {
+				if v.Drained() {
+					return errCheckRefused
+				}
+				return nil
+			})
+			var events []YMapEvent
+			doc.GetMap("m").Observe(func(e YMapEvent) { events = append(events, e) })
+
+			requireDrainRefused(t, ApplyUpdateV1(doc, update, nil))
+			if len(events) != 1 {
+				t.Fatalf("the map's observer fired %d times, want once", len(events))
+			}
+			changed, added := map[string]struct{}{}, map[string]KeyChange{}
+			for _, k := range keys {
+				changed[k], added[k] = struct{}{}, KeyChange{Action: KeyAdded}
+			}
+			if got, want := fmt.Sprint(events[0].KeysChanged), fmt.Sprint(changed); got != want {
+				t.Fatalf("KeysChanged is %s, want the update's %s", got, want)
+			}
+			if got, want := fmt.Sprint(events[0].Keys), fmt.Sprint(added); got != want {
+				t.Fatalf("Keys is %s, want the update's %s", got, want)
+			}
+		})
+	}
+}
+
 // The take-back parks the struct again as the drain found it, so each later
 // apply that brings the client it waits on further drains it again and has
 // it refused again: the honest update stands every time, returns

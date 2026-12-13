@@ -1043,7 +1043,7 @@ type rawType struct {
 }
 
 func (r *rawType) baseType() *abstractType { return &r.abstractType }
-func (r *rawType) prepareFire(_ *Transaction, _ map[string]struct{}) func() {
+func (r *rawType) prepareFire(_ *Transaction, _ changedType) func() {
 	return nil // rawType has no observers
 }
 
@@ -1056,7 +1056,6 @@ func (d *Doc) getOrCreateType(name string) *abstractType {
 	}
 	r := &rawType{}
 	r.doc = d
-	r.itemMap = make(map[string]*Item)
 	r.owner = r
 	r.name = name
 	d.share[name] = r
@@ -1113,7 +1112,6 @@ func (d *Doc) getArrayLocked(name string) *YArray {
 	}
 	arr := &YArray{}
 	arr.doc = d
-	arr.itemMap = make(map[string]*Item)
 	arr.owner = arr
 	arr.name = name
 	d.share[name] = arr
@@ -1147,7 +1145,6 @@ func (d *Doc) getMapLocked(name string) *YMap {
 	}
 	m := &YMap{}
 	m.doc = d
-	m.itemMap = make(map[string]*Item)
 	m.owner = m
 	m.name = name
 	d.share[name] = m
@@ -1181,7 +1178,6 @@ func (d *Doc) getTextLocked(name string) *YText {
 	}
 	txt := &YText{}
 	txt.doc = d
-	txt.itemMap = make(map[string]*Item)
 	txt.owner = txt
 	txt.name = name
 	d.share[name] = txt
@@ -1238,11 +1234,21 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 	for t, c := range txn.changed {
 		changed[c.order] = t
 	}
-	fireFns := make([]func(), 0, len(changed))
+	defer func() {
+		for _, t := range changed {
+			for current := t; current != nil && current.deepVisited; {
+				current.deepVisited = false
+				if current.item == nil {
+					break
+				}
+				current = current.item.Parent
+			}
+		}
+	}()
+	var fireFns []func()
 	type deepEntry struct {
 		fns []func(*Transaction)
 	}
-	firedDeep := make(map[*abstractType]struct{})
 	var deepSnap []deepEntry
 	for _, t := range changed {
 		// Yjs calls no observer for a type that is deleted when the
@@ -1252,16 +1258,16 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 			continue
 		}
 		if t.owner != nil {
-			if fn := t.owner.prepareFire(txn, txn.changed[t].keys); fn != nil {
+			if fn := t.owner.prepareFire(txn, txn.changed[t]); fn != nil {
 				fireFns = append(fireFns, fn)
 			}
 		}
 		current := t
 		for current != nil {
-			if _, already := firedDeep[current]; already {
+			if current.deepVisited {
 				break
 			}
-			firedDeep[current] = struct{}{}
+			current.deepVisited = true
 			if len(current.deepObservers) > 0 {
 				fns := make([]func(*Transaction), len(current.deepObservers))
 				for i, s := range current.deepObservers {
@@ -1801,7 +1807,6 @@ func (d *Doc) getXmlFragmentLocked(name string) *YXmlFragment {
 	}
 	f := &YXmlFragment{}
 	f.doc = d
-	f.itemMap = make(map[string]*Item)
 	f.owner = f
 	f.name = name
 	d.share[name] = f

@@ -66,10 +66,11 @@ func (m *YMap) baseType() *abstractType { return &m.abstractType }
 //
 // The Keys map (#74 D2, v1.15.0) is computed under the lock so it sees a
 // consistent view of the linked list before the lock is released.
-func (m *YMap) prepareFire(txn *Transaction, keysChanged map[string]struct{}) func() {
+func (m *YMap) prepareFire(txn *Transaction, changes changedType) func() {
 	if len(m.observers) == 0 {
 		return nil
 	}
+	keysChanged := changes.keySet()
 	keys := m.computeKeys(txn, keysChanged)
 	snap := make([]mapSub, len(m.observers))
 	copy(snap, m.observers)

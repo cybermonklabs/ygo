@@ -153,13 +153,13 @@ func (f *YXmlFragment) baseXMLType() *abstractType { return &f.abstractType }
 
 // prepareFire snapshots the current observer slice inside the document write
 // lock and returns a closure that fires all snapshotted observers (N-C1).
-func (f *YXmlFragment) prepareFire(txn *Transaction, keysChanged map[string]struct{}) func() {
+func (f *YXmlFragment) prepareFire(txn *Transaction, changes changedType) func() {
 	if len(f.observers) == 0 {
 		return nil
 	}
 	snap := make([]xmlSub, len(f.observers))
 	copy(snap, f.observers)
-	ev := YXmlEvent{Target: f, Txn: txn, KeysChanged: keysChanged}
+	ev := YXmlEvent{Target: f, Txn: txn, KeysChanged: changes.keySet()}
 	return func() { callAll(snap, func(s xmlSub) { s.fn(ev) }) }
 }
 
@@ -445,13 +445,13 @@ func (e *YXmlElement) baseXMLType() *abstractType { return &e.abstractType }
 
 // prepareFire overrides YXmlFragment.prepareFire to use the element observer
 // list (elemObs) rather than the fragment observer list (N-C1).
-func (e *YXmlElement) prepareFire(txn *Transaction, keysChanged map[string]struct{}) func() {
+func (e *YXmlElement) prepareFire(txn *Transaction, changes changedType) func() {
 	if len(e.elemObs) == 0 {
 		return nil
 	}
 	snap := make([]xmlSub, len(e.elemObs))
 	copy(snap, e.elemObs)
-	ev := YXmlEvent{Target: e, Txn: txn, KeysChanged: keysChanged}
+	ev := YXmlEvent{Target: e, Txn: txn, KeysChanged: changes.keySet()}
 	return func() { callAll(snap, func(s xmlSub) { s.fn(ev) }) }
 }
 
@@ -698,7 +698,6 @@ func (t *YXmlText) toXMLLocked() string {
 func NewYXmlElement(nodeName string) *YXmlElement {
 	checkUTF8("NewYXmlElement", "nodeName", nodeName)
 	e := &YXmlElement{NodeName: nodeName}
-	e.itemMap = make(map[string]*Item)
 	e.owner = e
 	return e
 }
@@ -707,7 +706,6 @@ func NewYXmlElement(nodeName string) *YXmlElement {
 // YXmlFragment or YXmlElement.
 func NewYXmlText() *YXmlText {
 	t := &YXmlText{}
-	t.itemMap = make(map[string]*Item)
 	t.owner = t
 	return t
 }
@@ -721,7 +719,6 @@ type yxmlHook struct {
 
 func newYXmlHook(hookName string) *yxmlHook {
 	h := &yxmlHook{hookName: hookName}
-	h.itemMap = make(map[string]*Item)
 	h.owner = h
 	return h
 }

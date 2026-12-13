@@ -88,7 +88,7 @@ func (txt *YText) flushPrelim(txn *Transaction) {
 // computeDelta is called here (under the lock) so it sees a consistent view of
 // the item list; calling it outside the lock after releasing would risk racing
 // with the next transaction.
-func (txt *YText) prepareFire(txn *Transaction, _ map[string]struct{}) func() {
+func (txt *YText) prepareFire(txn *Transaction, _ changedType) func() {
 	if len(txt.observers) == 0 {
 		return nil
 	}

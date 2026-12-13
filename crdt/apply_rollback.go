@@ -169,7 +169,12 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 		roots:    make(map[string]struct{}, len(txn.doc.share)),
 	}
 	for t, c := range txn.changed {
-		point.changed[t] = changedType{keys: maps.Clone(c.keys), order: c.order}
+		if c.keys != nil && c.keys != &childOnlyChangedKeys {
+			keys := *c.keys
+			keys.spill = maps.Clone(keys.spill)
+			c.keys = &keys
+		}
+		point.changed[t] = c
 	}
 	for name := range txn.doc.share {
 		point.roots[name] = struct{}{}

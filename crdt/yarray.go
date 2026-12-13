@@ -70,7 +70,7 @@ func (a *YArray) baseType() *abstractType { return &a.abstractType }
 //
 // The Delta is computed under the lock so it sees a consistent view of the
 // linked list before the lock is released. Added in v1.15.0 (#74 D1).
-func (a *YArray) prepareFire(txn *Transaction, _ map[string]struct{}) func() {
+func (a *YArray) prepareFire(txn *Transaction, _ changedType) func() {
 	if len(a.observers) == 0 {
 		return nil
 	}

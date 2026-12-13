@@ -30,8 +30,10 @@ type sharedType interface {
 	// is invoked after the lock is released, so observers may safely call back
 	// into any Doc method. Returning nil means there are no observers to fire.
 	// This pattern eliminates the data race between concurrent Observe() calls
-	// and the observer fire loop (N-C1).
-	prepareFire(txn *Transaction, keysChanged map[string]struct{}) func()
+	// and the observer fire loop (N-C1). changes is the type's entry in
+	// txn.changed; a type whose event carries keys calls changes.keySet only
+	// once it has an observer, so an unobserved type costs no key map.
+	prepareFire(txn *Transaction, changes changedType) func()
 	// Parent returns the shared type that contains this one (see SharedType
 	// and abstractType.Parent, also for the locking rules). Exported so it can
 	// be called on a SharedType value.
@@ -52,7 +54,7 @@ type deepSub struct {
 type abstractType struct {
 	doc     *Doc
 	start   *Item
-	itemMap map[string]*Item // last live item per key; non-nil only for map-based types
+	itemMap map[string]*Item // keyed content needs this index; sequence-only types leave it nil
 	length  int              // logical length (non-deleted, countable items only)
 	item    *Item            // the Item containing this type when nested
 	owner   sharedType       // back-pointer to the concrete wrapper
@@ -103,6 +105,10 @@ type abstractType struct {
 	// cleanup. Unlike hasFormatting it is not carried over when a root
 	// placeholder is first accessed, as Yjs's new YText starts without it.
 	cleanFormatting bool
+
+	// deepVisited is scratch for buildPhase2 under the document write lock.
+	// It clears before event construction returns or unwinds.
+	deepVisited bool
 
 	// collectedFrom is the type this type's item was in when the GC turned
 	// that item into a GC struct, which has no parent: Parent reads it then,

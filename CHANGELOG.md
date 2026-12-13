@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.20] — 2026-12-13
+
+### Changed
+
+- Transaction bookkeeping uses small key sets and temporary ancestor marks
+  instead of allocating a key map for every changed type and a visited map
+  for every observer walk.
+  Changed-type inventories, key labels, observer order and update bytes are
+  preserved.
+  Event-construction panics clear the marks before another transaction runs.
+- Sequence-only types leave their keyed-item index unallocated until keyed
+  content arrives.
+
 ## [1.55.1-sami.43] — 2026-12-03
 
 Adds reads inside a transaction, a struct count for `Doc.Speculate`, and two
