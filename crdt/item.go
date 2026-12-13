@@ -77,9 +77,44 @@ func parentSubEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// countsInLength reports whether item, while it is live, adds its length to
+// its parent's: a countable item of the parent's sequence. A map entry
+// (ParentSub non-nil, the empty key included) shares the parent's linked list
+// but, as in Yjs, is no part of its sequence, so it is never a length unit.
+// integrate, delete and a rollback's restore and unlink all read this, so the
+// counter's increments and decrements cannot disagree.
+func (item *Item) countsInLength() bool {
+	return item.ParentSub == nil && item.Content.IsCountable()
+}
+
+// nextSequenceItem returns item, or the first item right of it, that belongs
+// to its parent's sequence (ParentSub nil), or nil. Yjs keeps map entries out
+// of the sequence list, so a text cursor, neighbour or origin read off the
+// shared list must step over them.
+func nextSequenceItem(item *Item) *Item {
+	for item != nil && item.ParentSub != nil {
+		item = item.Right
+	}
+	return item
+}
+
 // strPtr returns a pointer to a copy of s — used when setting a map key so the
 // stored pointer is stable and independent of the caller's variable.
 func strPtr(s string) *string { return &s }
+
+// isXMLAttribute reports whether the parent's child index skips this keyed
+// item. The array and text marker walks can count keyed items.
+func (item *Item) isXMLAttribute() bool {
+	if item.ParentSub == nil {
+		return false
+	}
+	switch item.Parent.owner.(type) {
+	case *YXmlFragment, *YXmlElement:
+		return true
+	default:
+		return false
+	}
+}
 
 // integrate inserts this item into its parent's linked list using the YATA
 // conflict-resolution algorithm. After integrate returns, Left and Right
@@ -89,7 +124,7 @@ func strPtr(s string) *string { return &s }
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset uint64) {
-	if item.Parent != nil && !item.Deleted && item.Content.IsCountable() &&
+	if item.Parent != nil && !item.Deleted && item.countsInLength() &&
 		item.Content.Len()-offset > uint64(int(^uint(0)>>1)-item.Parent.length) {
 		panic("crdt: content length exceeds native positions")
 	}
@@ -121,8 +156,10 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 			item.markGCOrphan()
 			// A struct of a remote update that enters the store, checked
 			// against the document's allowed roots and counted against its
-			// budget where it does (noteIntegrated).
+			// budget, and in the encoded state a report keeps, where it does
+			// (noteIntegrated, noteStateAppend).
 			noteIntegrated(txn, item)
+			noteStateAppend(txn, item)
 			txn.doc.store.Append(item)
 			txn.doc.store.resolvePendingMoves(txn, item.ID.Client)
 			return
@@ -287,21 +324,28 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 	// or after the insertion point right by the inserted length while preserving
 	// markers before it — so a subsequent nearby lookup still gets a cache hit.
 	// For hintless middle insertions (remote applies, where the rendered index
-	// is not known here) we conservatively clear all markers.
+	// is not known here) we conservatively clear all markers, except for keyed
+	// XML items, which do not occupy child positions.
 	// The hint is one-shot for whichever item integrates next: a non-countable
 	// insert (ContentMove) must not leave it for a later, unrelated insert.
+	// A map entry has no position, so it changes neither length nor markers.
 	hint := item.Parent.insertHint
 	item.Parent.insertHint = 0
-	if !item.Deleted && item.Content.IsCountable() {
+	if !item.Deleted && item.countsInLength() {
 		length := nativeContentLen(item.Content)
 		item.Parent.length += length
 		if item.Right != nil {
 			if hint > 0 {
-				if l := item.Left; l != nil && (l.Deleted || !l.Content.IsCountable()) {
-					item.Parent.dropUncountedMarkersAt(hint)
+				// A marker at hint on an item renderedStep gives no position may
+				// sit on either side of this item when its left neighbour has no
+				// position either (dropUncountedMarkersAt).
+				if l := item.Left; l != nil {
+					if countable, _, _ := item.Parent.renderedStep(l); !countable {
+						item.Parent.dropUncountedMarkersAt(hint)
+					}
 				}
 				item.Parent.updateMarkerChanges(hint, length)
-			} else {
+			} else if !item.isXMLAttribute() {
 				item.Parent.clearMarkers()
 			}
 		}
@@ -309,8 +353,10 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 
 	// Register in the document store, checked against the document's allowed
 	// roots and counted against a remote apply's budget as the struct it
-	// integrates (noteIntegrated).
+	// integrates, and in the encoded state a report keeps (noteIntegrated,
+	// noteStateAppend).
 	noteIntegrated(txn, item)
+	noteStateAppend(txn, item)
 	txn.doc.store.Append(item)
 	if j := txn.applyJournal(); j != nil {
 		j.integrating = nil
@@ -542,9 +588,9 @@ func (item *Item) delete(txn *Transaction) {
 			noteFormatting(txn, current.Parent)
 			current.Parent.fmtGen++
 		}
-		if current.Parent != nil && current.Content.IsCountable() {
+		if current.Parent != nil && current.countsInLength() {
 			current.Parent.length -= nativeContentLen(current.Content)
-			if !txn.Local {
+			if !txn.Local && !current.isXMLAttribute() {
 				current.Parent.clearMarkers()
 			}
 		}
@@ -669,6 +715,10 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 			unsplit = copySplitContent(item.Content)
 		}
 	}
+	// A split adds a struct to the encoded state a report keeps: the right
+	// half's header and the length prefix of each half's content, the content
+	// itself moving (measureSplit).
+	measured := measureSplit(txn, item)
 	rightContent := item.Content.Splice(offset) // mutates item.Content → [0, offset)
 	right := &Item{
 		ID:          ID{Client: item.ID.Client, Clock: item.ID.Clock + offset},
@@ -692,6 +742,7 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	if unsplit != nil {
 		j.speculation.splits = append(j.speculation.splits, splitUndo{item, right, unsplit})
 	}
+	measured.note(item, right)
 	// A key's entry is its rightmost unit, so Set's origin stays the run's end.
 	if item.ParentSub != nil && item.Parent != nil && item.Parent.itemMap[*item.ParentSub] == item {
 		if unsplit != nil {

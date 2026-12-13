@@ -62,12 +62,15 @@ func (o speculateOption) speculate(s *speculateOptions) { o(s) }
 // document's full V1 encode (EncodeStateAsUpdateV1 with a nil state vector)
 // would write then: the structs of its store and those it holds parked, with
 // a skip struct before each parked struct that a clock gap separates from
-// the structs below it. That is the count an apply of the encoded update
-// compares with its cap on the structs one update may carry, 1<<20. Speculate
-// counts it without encoding: its cost is the store's clients and the parked
-// structs, not the document's structs. report runs under the document's write
-// lock, so it must not call a method that takes the lock. It is not called
-// when an apply of a prior or fn fails.
+// the structs below it. A parked struct is counted as that encode cuts it, at
+// its client's clock in the document, and a document whose parked content is
+// out of its state (SetParkedOutOfState) counts the structs of its store
+// only. That is the count an apply of the encoded update compares with its
+// cap on the structs one update may carry, 1<<20. Speculate counts it without
+// encoding: its cost is the store's clients and the parked structs, not the
+// document's structs. report runs under the document's write lock, so it
+// must not call a method that takes the lock. It is not called when an apply
+// of a prior or fn fails.
 func WithEncodeStructCount(report func(structs int)) SpeculateOption {
 	return speculateOption(func(s *speculateOptions) { s.reportStructs = report })
 }
@@ -76,22 +79,30 @@ func WithEncodeStructCount(report func(structs int)) SpeculateOption {
 // that encodeStateAsUpdateV1Locked(doc, nil) writes, where every parked part
 // merges, as it does unless a part does not decode (mergeParts). With nothing
 // parked the encode writes each struct of the store. With structs parked it
-// merges each into the store's state as MergeUpdatesV1 does
-// (buildMergeStore): a struct that another holds whole is left out, one
-// that another holds in part is cut, and a clock gap before a struct is one
-// skip struct (encodeStructStoreV1). Parked delete ranges add no struct.
-// Caller must hold doc.mu.
+// cuts each at its client's clock in doc (parkedCut) and merges what is left
+// into the store's state as MergeUpdatesV1 does (buildMergeStore): a struct
+// that another holds whole is left out, one that another holds in part is
+// cut, and a clock gap before a struct is one skip struct
+// (encodeStructStoreV1). Parked delete ranges add no struct, and a document
+// whose parked content is out of its state merges none (withParked). Caller
+// must hold doc.mu.
 func encodeStructCountLocked(doc *Doc) int {
 	s := doc.store
 	n := s.Count()
-	if s.pending.heldStructs() == 0 {
+	if s.parkedOutOfState || s.pending.heldStructs() == 0 {
 		return n
 	}
 	parked := make([]parkedSpan, 0, s.pending.heldStructs())
 	for _, it := range s.pending.items {
-		// A merge drops a struct of no clocks (decodeStructsV1).
-		if it != nil && it.Content.Len() > 0 {
-			parked = append(parked, parkedSpan{it.ID.Client, it.ID.Clock, it.ID.Clock + it.Content.Len()})
+		if it == nil {
+			continue
+		}
+		// The part withParked writes: the struct from its client's clock in
+		// doc, none where it lies below; a merge drops a struct of no clocks
+		// (decodeStructsV1).
+		from, end := max(it.ID.Clock, parkedCut(s, nil, it.ID.Client)), it.ID.Clock+it.Content.Len()
+		if end > from {
+			parked = append(parked, parkedSpan{it.ID.Client, from, end})
 		}
 	}
 	// Each client's spans in the order dedupClientStructs merges them: by

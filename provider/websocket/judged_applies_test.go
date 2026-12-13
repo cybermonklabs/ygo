@@ -3,17 +3,18 @@ package websocket_test
 import (
 	"bytes"
 	"context"
-	"errors"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	gws "github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
+
 	"github.com/reearth/ygo/crdt"
 	"github.com/reearth/ygo/encoding"
 	ygws "github.com/reearth/ygo/provider/websocket"
 	ygsync "github.com/reearth/ygo/sync"
-	"github.com/stretchr/testify/require"
 )
 
 func TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose(t *testing.T) {
@@ -42,10 +43,70 @@ func TestPeerClose_StatelessGoesBeforeTheStatusAndTheClose(t *testing.T) {
 			require.Equal(t, []byte{0}, body)
 			_, _, err = hpRead(conn, "room", 2*time.Second)
 			var closeErr *gws.CloseError
-			require.True(t, errors.As(err, &closeErr))
+			require.ErrorAs(t, err, &closeErr)
 			require.Equal(t, tc.want, closeErr.Code)
 		})
 	}
+	t.Run("answer-once-stored", func(t *testing.T) {
+		gate := newGatedStore()
+		refused := make(chan struct{})
+		calls := 0
+		_, ts := storeServer(t, storedGate{gate}, gate, func(s *ygws.Server) {
+			s.AnswerOnceStored = true
+			s.OnPeerUpdate = func(_ ygws.PeerUpdateInfo, apply func() error) error {
+				calls++
+				if calls == 1 {
+					return apply()
+				}
+				close(refused)
+				return &ygws.PeerClose{Code: 4413, Reason: "refused", Stateless: "refused:10:1"}
+			}
+		})
+		d := crdt.New(crdt.WithClientID(10))
+		conn := hpDial(t, ts, "room", false, crdt.New())
+		hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(textUpdate(d, "good")))
+		gate.waitStore(t)
+		hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(textUpdate(d, "bad")))
+		select {
+		case <-refused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second update did not reach the refusal hook")
+		}
+		type frame struct {
+			tag  uint64
+			body []byte
+			err  error
+		}
+		first := make(chan frame, 1)
+		go func() {
+			tag, body, err := hpRead(conn, "room", 2*time.Second)
+			first <- frame{tag, body, err}
+		}()
+		select {
+		case got := <-first:
+			t.Fatalf("refusal passed the outstanding first store: %+v", got)
+		case <-time.After(50 * time.Millisecond):
+		}
+		gate.release <- storeVerdict{stored: true}
+		got := <-first
+		require.NoError(t, got.err)
+		require.Equal(t, tagSyncStatus, got.tag)
+		require.Equal(t, []byte{1}, got.body)
+		tag, body, err := hpRead(conn, "room", 2*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, uint64(5), tag)
+		payload, err := encoding.NewDecoder(body).ReadVarString()
+		require.NoError(t, err)
+		require.Equal(t, "refused:10:1", payload)
+		tag, body, err = hpRead(conn, "room", 2*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, tagSyncStatus, tag)
+		require.Equal(t, []byte{0}, body)
+		_, _, err = hpRead(conn, "room", 2*time.Second)
+		var closeErr *gws.CloseError
+		require.ErrorAs(t, err, &closeErr)
+		require.Equal(t, 4413, closeErr.Code)
+	})
 }
 
 type readyPersistence struct{ stored chan []byte }
@@ -80,57 +141,107 @@ func TestOnRoomReady_ACommitItMakesIsPersisted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	require.NoError(t, s.Shutdown(ctx))
+
+	t.Run("restored-complete-group-with-answer-once-stored", func(t *testing.T) {
+		writer := crdt.New(crdt.WithClientID(10))
+		predecessor := textUpdate(writer, "P")
+		sv := writer.StateVector()
+		text := writer.GetText("t")
+		writer.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
+		guarded := crdt.EncodeStateAsUpdateV1(writer, sv)
+		gate := newGatedStore()
+		s, ts := storeServer(t, storedGate{gate}, gate, func(s *ygws.Server) {
+			s.AnswerOnceStored = true
+			s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
+				if err := crdt.ApplyUpdateV1(d, predecessor, nil); err != nil {
+					return err
+				}
+				d.SetGuardedParking(true)
+				d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
+				return nil
+			}
+			s.OnRoomReady = func(_ string, d *crdt.Doc) {
+				require.NoError(t, d.ApplyGuardedUpdateV1(guarded))
+			}
+		})
+		require.ErrorIs(t, s.Apply(context.Background(), "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {}), ygws.ErrNoChanges)
+		stored := gate.waitStore(t)
+		copy := crdt.New()
+		require.NoError(t, crdt.ApplyUpdateV1(copy, stored, nil))
+		require.Zero(t, copy.StateVector().Clock(10), "the landing's store must not include its predecessor")
+		require.NoError(t, crdt.ApplyUpdateV1(copy, predecessor, nil))
+		require.Equal(t, "PU", copy.GetText("t").ToString())
+		conn := hpDial(t, ts, "room", false, crdt.New())
+		hpSend(t, conn, "room", tagSync, ygsync.EncodeUpdate(crdt.EncodeStateAsUpdateV1(writer, nil)))
+		require.Empty(t, syncStatuses(t, conn, "room"), "a held update must wait for the landing's armed store")
+		gate.release <- storeVerdict{stored: true}
+		require.Equal(t, []uint64{1}, statusesFor(t, conn, 1), "the landing's completed store releases the answer")
+	})
 }
 
 func TestALandingIsRelayedToEveryPeer(t *testing.T) {
-	s := ygws.NewServer()
-	s.HocuspocusFraming = true
-	s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
-		d.SetGuardedParking(true)
-		d.SetJudgedOrigins(func(any) bool { return true })
-		d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
-		return nil
-	}
-	ts := httptest.NewServer(s)
-	t.Cleanup(ts.Close)
-	w := crdt.New(crdt.WithClientID(10))
-	p := textUpdate(w, "P")
-	sv := w.StateVector()
-	text := w.GetText("t")
-	w.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
-	u := crdt.EncodeStateAsUpdateV1(w, sv)
-	sender := hpDial(t, ts, "room", false, crdt.New())
-	other := hpDial(t, ts, "room", false, crdt.New())
-	hpSend(t, other, "room", tagSync, ygsync.EncodeUpdate(u))
-	require.Equal(t, []uint64{1}, syncStatuses(t, other, "room"))
-	require.Equal(t, 1, s.GetDoc("room").PendingStats().Guarded)
-	// This base has no RelayIntegratedOnly option, so the raw parked frame
-	// may have reached sender. Consume it before checking the landing.
-	tagsUntilPong(t, sender, "room")
-	hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(p))
-	for _, conn := range []*gws.Conn{sender, other} {
-		hpSend(t, conn, "room", tagPing, nil)
-		replica := crdt.New()
-		require.NoError(t, crdt.ApplyUpdateV1(replica, p, nil))
-		saw := false
-		for {
-			tag, body, err := hpRead(conn, "room", 2*time.Second)
-			require.NoError(t, err)
-			if tag == tagPong {
-				break
+	for _, integratedOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("integrated-only=%t", integratedOnly), func(t *testing.T) {
+			s := ygws.NewServer()
+			s.HocuspocusFraming = true
+			s.RelayIntegratedOnly = integratedOnly
+			s.OnLoadDocument = func(_ context.Context, _ string, d *crdt.Doc) error {
+				d.SetGuardedParking(true)
+				d.SetJudgedOrigins(func(any) bool { return true })
+				d.SetApplyCheck(func(any, *crdt.ApplyView) error { return nil })
+				return nil
 			}
-			if tag == tagSync {
-				kind, update, err := ygsync.ReadSyncMessage(body)
-				require.NoError(t, err)
-				if kind == ygsync.MsgUpdate {
+			ts := httptest.NewServer(s)
+			t.Cleanup(ts.Close)
+			w := crdt.New(crdt.WithClientID(10))
+			p := textUpdate(w, "P")
+			sv := w.StateVector()
+			text := w.GetText("t")
+			w.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 1, "U", nil) })
+			u := crdt.EncodeStateAsUpdateV1(w, sv)
+			sender := hpDial(t, ts, "room", false, crdt.New())
+			watcher := hpDial(t, ts, "room", false, crdt.New())
+			hpSend(t, sender, "room", tagSync, ygsync.EncodeUpdate(u))
+			require.Equal(t, []uint64{1}, syncStatuses(t, sender, "room"))
+			require.Equal(t, 1, s.GetDoc("room").PendingStats().Guarded)
+			tags := tagsUntilPong(t, watcher, "room")
+			if integratedOnly {
+				require.NotContains(t, tags, tagSync, "no guarded bytes may reach the watcher before the predecessor")
+			} else {
+				require.Contains(t, tags, tagSync, "ordinary raw-frame relay remains enabled")
+			}
+			hpSend(t, watcher, "room", tagSync, ygsync.EncodeUpdate(p))
+			// Bound the read by the predecessor sender's Pong first. Its
+			// landing and predecessor relay have both been queued by then.
+			for _, conn := range []*gws.Conn{watcher, sender} {
+				hpSend(t, conn, "room", tagPing, nil)
+				landings := 0
+				for {
+					tag, body, err := hpRead(conn, "room", 2*time.Second)
+					require.NoError(t, err)
+					if tag == tagPong {
+						break
+					}
+					if tag != tagSync {
+						continue
+					}
+					kind, update, err := ygsync.ReadSyncMessage(body)
+					require.NoError(t, err)
+					if kind != ygsync.MsgUpdate {
+						continue
+					}
+					replica := crdt.New()
 					require.NoError(t, crdt.ApplyUpdateV1(replica, update, nil))
-					if replica.GetText("t").ToString() == "PU" {
-						saw = true
+					if replica.StateVector().Clock(10) == 0 {
+						require.NoError(t, crdt.ApplyUpdateV1(replica, p, nil))
+						if replica.GetText("t").ToString() == "PU" {
+							landings++
+						}
 					}
 				}
+				require.Equal(t, 1, landings, "each peer must receive exactly the separate landing, not predecessor-plus-landing bytes")
 			}
-		}
-		require.True(t, saw, "peer, including the predecessor sender, must receive the landing")
+		})
 	}
 }
 
@@ -173,6 +284,7 @@ func TestALandingAndTheParkedWorkItUnblocksReachEveryPeerInOneFrame(t *testing.T
 		configure func(*ygws.Server)
 	}{
 		{"every applied update is relayed", func(*ygws.Server) {}},
+		{"only integrated updates are relayed", func(s *ygws.Server) { s.RelayIntegratedOnly = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &readyPersistence{stored: make(chan []byte, 16)}

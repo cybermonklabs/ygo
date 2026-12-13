@@ -428,13 +428,26 @@ func (d *Doc) ordinaryPendingReady() bool {
 // is always bounded, so that state is there.
 func drainAfterLanding(txn *Transaction) {
 	landed, options := txn.boundedApply, txn.apply
+	// An unjudged drain has no journal or report of its own. When parked
+	// content is out of state, count the structs, splits and deletions it
+	// adds to the landing's encoded state without bounding that drain.
+	var deletedBefore DeleteSet
+	if landed.reportDue && txn.doc.store.parkedOutOfState && len(txn.deleteSet.clients) > 0 {
+		deletedBefore = cloneDeleteSet(txn.deleteSet)
+	}
 	txn.boundedApply = nil
 	txn.apply = applyOptions{guardedDrain: true}
 	_ = applyV1Txn(txn, []byte{0, 0})
 	drained := txn.boundedApply
+	// beginRemoteApply keeps only a state tally for an unjudged drain that
+	// introduces parked-out content. A judged drain ended its own tally.
+	counted := txn.doc.applying
+	txn.doc.applying = nil
 	txn.boundedApply, txn.apply, txn.refused = landed, options, false
 	if drained != nil {
 		landed.keepDrain(drained)
+	} else if counted != nil {
+		landed.report.StateBytes += counted.state + deleteSetGrowthSince(txn, counted, DeleteSet{}, deletedBefore)
 	}
 }
 
@@ -451,6 +464,21 @@ func (landed *boundedApplyState) keepDrain(drained *boundedApplyState) {
 		landed.report.Bytes += drained.report.Bytes
 		landed.report.Split += drained.report.Split
 		landed.report.Decoded += drained.report.Decoded
+		landed.report.StateBytes += drained.report.StateBytes
+		landed.reportDue = true
+	}
+	// Only commit-visible results cross the apply boundary, never the
+	// drain's journal, rollback flag, or scan allowance.
+	landed.drainTakenBack = landed.drainTakenBack || drained.drainTakenBack
+	landed.discardedStructs += drained.discardedStructs
+	landed.discardedRanges += drained.discardedRanges
+	landed.discardedSenders = append(landed.discardedSenders, drained.discardedSenders...)
+	landed.drainScanned += drained.drainScanned
+	if landed.drainRefused == nil {
+		landed.drainRefused = drained.drainRefused
+	}
+	if landed.integrated == nil {
+		landed.integrated = drained.integrated
 	}
 	if drained.checkPanic != nil {
 		landed.checkPanic = drained.checkPanic

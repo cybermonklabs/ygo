@@ -83,6 +83,12 @@ type Transaction struct {
 	// landed, when set, receives ApplyUpdateV1Landed's update of what this
 	// failed apply integrated, encoded after the GC as OnUpdate's update is.
 	landed *[]byte
+	// outcome, when set, is ApplyUpdateV1Outcome's report of this apply: the
+	// commit writes its own update to Integrated, the slice OnUpdate
+	// observers are handed, when it changed the document
+	// (collectAndEncodeLocked), and the drain of the pending queue sets
+	// Drained when it lands anything (noteDrained).
+	outcome *ApplyOutcome
 	// deletedFormats holds, per client and sorted, the clocks of the format
 	// markers this remote transaction deleted, recorded for the format
 	// cleanup before the GC.
@@ -99,16 +105,41 @@ type Transaction struct {
 // landed update carries (encodeTxnV1Locked); each document keeps one, since
 // its transactions run one at a time.
 type transactionParked struct {
-	items      []*Item     // the first run is a view of the pending queue
-	deletes    []DeleteSet // sharing ranges that nothing changes
-	newDeletes bool        // whether a commit note needs to report a change to the pending delete set
+	items   []*Item     // the first run is a view of the pending queue
+	deletes []DeleteSet // sharing ranges that nothing changes
+	// grown holds parked structs extended by a merge, separately from
+	// arrivals so that the commit does not change their recorded origins.
+	grown      []*Item
+	newDeletes bool // whether any newly parked delete clocks remain at commit
+	// fresh is, on a document that discards refused drains, the part of each
+	// set in deletes that the pending deletes did not hold already, which the
+	// record of who parked each range keeps (recordParkedOrigins).
+	fresh []DeleteSet
 	// left is what a drain took out of the queue after the park, so the
 	// structs still parked are found without a pass over the queue; a merge
 	// runs before the transaction's one park and cannot take them.
 	left []*Item
+	// gone is, on a document that discards refused drains, every parked
+	// struct the transaction took out of the queue for good: dropped by a
+	// merge, landed by a drain, or discarded by a refused drain's take-back.
+	// The record of who parked each struct forgets them at the commit
+	// (recordParkedOrigins), so it holds no struct the queue does not. A
+	// drain taken back gives back what it listed, and an apply rolled back
+	// never reaches the commit's record.
+	gone []*Item
 }
 
-// parkRecord allocates the document's record only when a transaction parks.
+// noteGone lists item, a parked struct the transaction took out of the queue
+// for good, on a document that records who parked each struct.
+func (t *Transaction) noteGone(item *Item) {
+	if t.doc.discardRefusedDrain {
+		p := t.parkRecord()
+		p.gone = append(p.gone, item)
+	}
+}
+
+// parkRecord allocates the document's record only when a transaction parks,
+// or takes a parked struct out of the queue for good (noteGone).
 func (t *Transaction) parkRecord() *transactionParked {
 	s := t.doc.store
 	if s.parked == nil {
@@ -128,12 +159,77 @@ func (t *Transaction) noteParked(run []*Item) {
 }
 
 // noteParkedDeletes records ds before it is merged into the pending deletes.
-func (t *Transaction) noteParkedDeletes(ds DeleteSet) {
+// When discardRefusedDrain is on, fresh is the part no earlier apply parked.
+func (t *Transaction) noteParkedDeletes(ds, fresh DeleteSet) {
 	p := t.parkRecord()
 	p.deletes = append(p.deletes, ds)
-	if !p.newDeletes && t.doc.commitNote != nil {
-		p.newDeletes = ds.extends(t.doc.store.pendingDs)
+	if len(fresh.clients) > 0 {
+		p.fresh = append(p.fresh, fresh)
 	}
+	if !p.newDeletes && t.doc.commitNote != nil {
+		if t.doc.discardRefusedDrain {
+			p.newDeletes = len(fresh.clients) > 0
+		} else {
+			p.newDeletes = ds.extends(t.doc.store.pendingDs)
+		}
+	}
+}
+
+// keepRemainingParks removes arrivals a drain took out of the queue. When a
+// refused drain discards content, clip the recorded delete ranges as well.
+func (t *Transaction) keepRemainingParks() {
+	s := t.doc.store
+	p := s.parked
+	if p == nil {
+		return
+	}
+	discarded := t.boundedApply != nil && t.boundedApply.drainTakenBack
+	if (len(p.items) > 0 || len(p.grown) > 0) && (len(p.left) > 0 || discarded && len(p.gone) > 0) {
+		gone := make(map[*Item]struct{}, len(p.left)+len(p.gone))
+		for _, item := range p.left {
+			gone[item] = struct{}{}
+		}
+		if discarded {
+			for _, item := range p.gone {
+				gone[item] = struct{}{}
+			}
+		}
+		// The first parked run can alias the queue. Only copy when a park
+		// from this transaction was removed; never compact the queue here.
+		kept := func(items []*Item) []*Item {
+			var out []*Item
+			for i, item := range items {
+				if _, removed := gone[item]; removed {
+					if out == nil {
+						out = make([]*Item, 0, len(items)-1)
+						out = append(out, items[:i]...)
+					}
+				} else if out != nil {
+					out = append(out, item)
+				}
+			}
+			if out == nil {
+				return items
+			}
+			return out
+		}
+		p.items, p.grown, p.left = kept(p.items), kept(p.grown), nil
+	}
+	if !discarded {
+		return
+	}
+	for i, ds := range p.deletes {
+		p.deletes[i] = heldPart(ds, s.pendingDs)
+	}
+	fresh := p.fresh[:0]
+	for _, ds := range p.fresh {
+		if remaining := heldPart(ds, s.pendingDs); len(remaining.clients) > 0 {
+			fresh = append(fresh, remaining)
+		}
+	}
+	clear(p.fresh[len(fresh):])
+	p.fresh = fresh
+	p.newDeletes = t.doc.commitNote != nil && len(fresh) > 0
 }
 
 // changesDoc reports whether t deleted something or added structs, the
@@ -337,6 +433,9 @@ func squashRuns(txn *Transaction) {
 	}
 
 	store := txn.doc.store
+	// A report's encoded state loses each squashed struct's header and
+	// length prefix, the text moving into the run (stateDue).
+	state := txn.stateDue()
 
 	// removedByClient collects items squashed into their left neighbour.
 	// Items are appended in clock order (squashRuns processes them that way),
@@ -370,7 +469,11 @@ func squashRuns(txn *Transaction) {
 			// O(string length) and would make the loop O(n²)).
 			expectedClock := left.ID.Clock + left.Content.Len()
 			var sb strings.Builder
-			sb.WriteString(left.Content.(*ContentString).Str)
+			leftText := left.Content.(*ContentString).Str
+			sb.WriteString(leftText)
+			// taken is what the squash takes off a report's encoded state:
+			// each absorbed struct's header and length prefix.
+			taken := 0
 
 			j := i + 1
 			for j < len(items) {
@@ -403,7 +506,11 @@ func squashRuns(txn *Transaction) {
 				}
 
 				// Collect right's string into the builder.
-				sb.WriteString(right.Content.(*ContentString).Str)
+				rightText := right.Content.(*ContentString).Str
+				sb.WriteString(rightText)
+				if state != nil {
+					taken += headerLen(right, 0) + uvarLen(uint64(len(rightText)))
+				}
 
 				// Schedule for store removal (appended in clock order).
 				if removedByClient == nil {
@@ -420,6 +527,14 @@ func squashRuns(txn *Transaction) {
 				cs := left.Content.(*ContentString)
 				cs.Str = sb.String()
 				cs.utf16Len = utf16Len(cs.Str)
+				if state != nil {
+					// Not where the run shares clocks with a struct the queue
+					// holds, whose merge into the state may keep that one
+					// instead (overlapSlack).
+					if _, _, overlaps, _ := commitShare(store, client, left.ID.Clock, expectedClock); !overlaps {
+						*state += uvarLen(uint64(len(cs.Str))) - uvarLen(uint64(len(leftText))) - taken
+					}
+				}
 				// A run squash absorbs the right items into left and splices them
 				// out of the linked list; a marker still pointing at an absorbed
 				// (now off-list) item would walk from a dangling node. Rendered
@@ -440,6 +555,11 @@ func squashRuns(txn *Transaction) {
 	// matching the clock-sorted order of storeItems — no hash lookup needed.
 	for client, removed := range removedByClient {
 		storeItems := store.clients[client]
+		var queued, held int
+		known := true
+		if state != nil {
+			queued, known, _, held = commitShare(store, client, 0, 0)
+		}
 		n, ri := 0, 0
 		for _, item := range storeItems {
 			if ri < len(removed) && item == removed[ri] {
@@ -452,6 +572,9 @@ func squashRuns(txn *Transaction) {
 		// Zero out the tail to release GC references.
 		for k := n; k < len(storeItems); k++ {
 			storeItems[k] = nil
+		}
+		if state != nil {
+			*state += sectionCountGrowth(uint64(len(storeItems)), queued, known, n-len(storeItems), held)
 		}
 		store.clients[client] = storeItems[:n]
 	}
@@ -586,7 +709,7 @@ func tryMergeWithLefts(txn *Transaction) {
 		}
 		return cmp.Compare(a.ID.Clock, b.ID.Clock)
 	})
-	merging := mergeRuns{store: txn.doc.store}
+	merging := mergeRuns{store: txn.doc.store, state: txn.stateDue()}
 	for _, item := range txn.mergeStructs {
 		tryMergeWithLeft(item, &merging)
 	}
@@ -608,6 +731,20 @@ type mergeRuns struct {
 	client     ClientID
 	items      []*Item
 	kept, next int
+
+	// state is the StateBytes of the report the commit makes, which each
+	// merge takes the merged half's header and length prefix off, or nil
+	// (stateDue).
+	state *int
+}
+
+// textLen is the bytes of left's text as its merges have left it, which
+// appendString holds in joined from a run's second merge on.
+func (m *mergeRuns) textLen(left *ContentString) int {
+	if left == m.text && m.joined.Len() > 0 {
+		return m.joined.Len()
+	}
+	return len(left.Str)
 }
 
 // appendString adds right's text to left's run without copying the whole run
@@ -637,8 +774,9 @@ func (m *mergeRuns) flushText() {
 }
 
 // remove takes item, merged into its left neighbour, out of its client's store
-// slice, moving each item that stays at most once, as a single removal did.
-func (m *mergeRuns) remove(item *Item) {
+// slice, moving each item that stays at most once, as a single removal did,
+// and reports whether the slice held it.
+func (m *mergeRuns) remove(item *Item) bool {
 	if m.items != nil && item.ID.Client == m.client {
 		// Later halves come in clock order, so this scan passes only items the
 		// compaction moves anyway.
@@ -646,16 +784,18 @@ func (m *mergeRuns) remove(item *Item) {
 			if m.items[i] == item {
 				m.kept += copy(m.items[m.kept:], m.items[m.next:i])
 				m.next = i + 1
-				return
+				return true
 			}
 		}
-		return
+		return false
 	}
 	m.flushItems()
 	items := m.store.clients[item.ID.Client]
-	if i, ok := indexOfItem(items, item); ok {
+	i, ok := indexOfItem(items, item)
+	if ok {
 		m.client, m.items, m.kept, m.next = item.ID.Client, items, i, i+1
 	}
+	return ok
 }
 
 // flushItems closes the gap the merged halves left in the current client's
@@ -664,8 +804,16 @@ func (m *mergeRuns) flushItems() {
 	if m.items == nil {
 		return
 	}
+	var queued, held int
+	known := true
+	if m.state != nil {
+		queued, known, _, held = commitShare(m.store, m.client, 0, 0)
+	}
 	n := m.kept + copy(m.items[m.kept:], m.items[m.next:])
 	clear(m.items[n:])
+	if m.state != nil {
+		*m.state += sectionCountGrowth(uint64(len(m.items)), queued, known, n-len(m.items), held)
+	}
 	m.store.clients[m.client] = m.items[:n]
 	m.items = nil
 }
@@ -743,31 +891,38 @@ func tryMergeWithLeft(item *Item, merging *mergeRuns) bool {
 		return false
 	}
 
-	// Content-type match + in-place extension.
+	// Content-type match + in-place extension. grown is what the merge does
+	// to the length prefixes the encoded state writes: one for the run in
+	// place of one for each struct, the content itself moving.
+	var grown int
 	switch lc := left.Content.(type) {
 	case *ContentString:
 		rc, ok := item.Content.(*ContentString)
 		if !ok {
 			return false
 		}
+		grown = mergedLenGrowth(uint64(merging.textLen(lc)), uint64(len(rc.Str)))
 		merging.appendString(lc, rc)
 	case *ContentAny:
 		rc, ok := item.Content.(*ContentAny)
 		if !ok {
 			return false
 		}
+		grown = mergedLenGrowth(uint64(len(lc.Vals)), uint64(len(rc.Vals)))
 		lc.Vals = append(lc.Vals, rc.Vals...)
 	case *ContentJSON:
 		rc, ok := item.Content.(*ContentJSON)
 		if !ok {
 			return false
 		}
+		grown = mergedLenGrowth(uint64(len(lc.Vals)), uint64(len(rc.Vals)))
 		lc.Vals = append(lc.Vals, rc.Vals...)
 	case *ContentDeleted:
 		rc, ok := item.Content.(*ContentDeleted)
 		if !ok {
 			return false
 		}
+		grown = mergedLenGrowth(lc.length, rc.length)
 		lc.length += rc.length
 	default:
 		// ContentEmbed, ContentType, ContentFormat, ContentBinary, ContentDoc,
@@ -792,8 +947,24 @@ func tryMergeWithLeft(item *Item, merging *mergeRuns) bool {
 		left.Parent.clearMarkers()
 	}
 
-	// Remove item from its client's store slice.
-	merging.remove(item)
+	// Remove item from its client's store slice. The report's encoded state
+	// loses its header with its length prefix; a half the slice did not hold
+	// was never in the state, which gains the content the run took in. Where
+	// the run shares clocks with a struct the queue holds, whose merge into the
+	// state may keep that one instead, nothing is taken off and what a cut
+	// there can add is counted (overlapSlack).
+	removed := merging.remove(item)
+	if merging.state != nil {
+		grown -= headerLen(item, 0)
+		if !removed {
+			grown += structLen(item, 0, true)
+		}
+		end := item.ID.Clock + item.Content.Len()
+		if _, _, overlaps, _ := commitShare(merging.store, item.ID.Client, left.ID.Clock, end); overlaps {
+			grown = max(grown, 0) + overlapSlack(item.ID.Client, end)
+		}
+		*merging.state += grown
+	}
 	return true
 }
 
@@ -825,6 +996,10 @@ type boundedApplyState struct {
 	// (noteApplyReport, reportApply).
 	report    ApplyReport
 	reportDue bool
+	// integrated is the apply's ApplyBudget.Integrated, kept at the end of
+	// an apply that will commit (endRemoteApply) and called by the commit
+	// once it has released the lock, before the observers (runIntegrated).
+	integrated func()
 	// drainRefused is the apply's error when the document's apply check
 	// refused what the drain landed and the drain was taken back while the
 	// update stands, and checkPanic is what the check panicked with, raised
@@ -832,6 +1007,15 @@ type boundedApplyState struct {
 	// runCheck).
 	drainRefused error
 	checkPanic   any
+	// drainTakenBack is whether a drain taken back on a document that
+	// discards refused drains discarded what its fill released
+	// (discardReleased), and the rest are what it discarded, what its scans
+	// passed and the origins that parked what it discarded, which the apply
+	// returns as a DrainDiscardedError (endRemoteApply).
+	drainTakenBack                    bool
+	discardedStructs, discardedRanges int
+	drainScanned                      int
+	discardedSenders                  []any
 }
 
 // beginBoundedApply returns txn's bounded apply state, made on first use.

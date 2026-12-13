@@ -3,28 +3,34 @@ package crdt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 )
 
 func TestUnit_GuardedParking_TheCapCountsBothQueuesAndResendsOnce(t *testing.T) {
-	p, u := guardedPair(t, 10, "U")
-	_, other := guardedPair(t, 20, "other")
-	d := newJudgedParkingDoc()
-	d.SetMaxPendingItems(1)
-	judgedApply(t, d, u, "page")
-	judgedApply(t, d, u, "page")
-	for _, origin := range []any{"page", "load"} {
-		if err := ApplyUpdateV1(d, other, origin); !errors.Is(err, ErrPendingCap) {
-			t.Fatalf("origin %v: %v", origin, err)
-		}
-	}
-	if s := d.PendingStats(); s.Guarded != 1 || s.Items != 0 {
-		t.Fatalf("%+v", s)
-	}
-	judgedApply(t, d, p, "load")
-	if d.GetText("t").ToString() != "PU" {
-		t.Fatal("queue no longer lands")
+	for _, parkedOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parked-out=%t", parkedOut), func(t *testing.T) {
+			p, u := guardedPair(t, 10, "U")
+			_, other := guardedPair(t, 20, "other")
+			d := newJudgedParkingDoc()
+			d.SetParkedOutOfState(parkedOut)
+			d.SetMaxPendingItems(1)
+			judgedApply(t, d, u, "page")
+			judgedApply(t, d, u, "page")
+			for _, origin := range []any{"page", "load"} {
+				if err := ApplyUpdateV1(d, other, origin); !errors.Is(err, ErrPendingCap) {
+					t.Fatalf("origin %v: %v", origin, err)
+				}
+			}
+			if s := d.PendingStats(); s.Guarded != 1 || s.Items != 0 {
+				t.Fatalf("%+v", s)
+			}
+			judgedApply(t, d, p, "load")
+			if d.GetText("t").ToString() != "PU" {
+				t.Fatal("queue no longer lands")
+			}
+		})
 	}
 }
 func TestUnit_GuardedParking_ARefusedMixedPageRollsItsGuardedPartBack(t *testing.T) {
@@ -43,10 +49,13 @@ func TestUnit_GuardedParking_ARefusedMixedPageRollsItsGuardedPartBack(t *testing
 	d.SetApplyCheck(func(_ any, v *ApplyView) error {
 		return &RefusedItemsError{Items: []ID{v.Inserted(d.share["t"])[0].ID}, Cause: errCheckRefused}
 	})
-	err = ApplyUpdateV1(d, mixed, "page")
+	out, err := ApplyUpdateV1Outcome(d, mixed, "page")
 	var refusal *RefusedItemsError
 	if !errors.As(err, &refusal) || !errors.Is(err, ErrApplyCheck) || d.PendingStats().Guarded != 0 || !bytes.Equal(before, EncodeStateAsUpdateV1(d, nil)) {
 		t.Fatalf("err=%v pending=%+v", err, d.PendingStats())
+	}
+	if out.Integrated != nil || out.Landed != nil || out.Parked || out.Held {
+		t.Fatalf("refused page outcome: %+v", out)
 	}
 	_, rows := log.Drain()
 	if len(rows) != 0 {

@@ -77,7 +77,7 @@ func newPendingBudget(doc *Doc, initial StateVector, update []byte, v2 bool) pen
 		parked = doc.guarded.pendingView()
 	}
 	return pendingBudget{initial: initial, update: update, remaining: remaining, v2: v2, parked: parked,
-		deleteRoom: max(limit-doc.store.pendingDsRanges, 0)}
+		deleteRoom: max(doc.maxPendingDeleteRangesLimit()-doc.store.pendingDsRanges, 0)}
 }
 
 // setSuperseded records the groups the decoder drops, so preflight counts

@@ -68,17 +68,25 @@ func (t *Transaction) PendingDeleteRanges() int {
 
 // EncodePendingAsUpdateV1 encodes, as one V1 update, what the document holds
 // parked: the structs of its pending queue and its pending delete ranges, as
-// EncodeStateAsUpdateV1 merges them into the full state. It returns nil when
-// nothing is parked. Applied to a document that holds the same integrated
-// state, the update parks the same structs and delete ranges there.
+// EncodeStateAsUpdateV1 merges them into the full state, each parked struct
+// cut at its client's clock in the document. A document whose parked content
+// is out of its state (SetParkedOutOfState) encodes it too: this is the
+// parked work, not the state. It returns nil when nothing is parked, or only
+// structs that lie below their clients' clocks. Applied to a document that
+// holds the same integrated state, the update parks the same structs and
+// delete ranges there.
 func (t *Transaction) EncodePendingAsUpdateV1() []byte {
 	t.assertLive("EncodePendingAsUpdateV1")
 	s := t.doc.store
 	if s.pending.heldStructs() == 0 && len(s.pendingDs.clients) == 0 {
 		return nil
 	}
+	parts := parkedParts(t.doc, nil, encodeStructStoreV1)
+	if len(parts) == 0 {
+		return nil
+	}
 	empty := encodeStructStoreV1(nil, newDeleteSet(), nil)
-	return mergeParts(empty, parkedParts(t.doc, nil, encodeStructStoreV1), MergeUpdatesV1)
+	return mergeParts(empty, parts, MergeUpdatesV1)
 }
 
 // reads panics, as assertLive does, once t has committed, and when at

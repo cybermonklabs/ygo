@@ -3,6 +3,7 @@ package crdt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -81,33 +82,52 @@ func TestUnit_JudgedOrigins_AJudgedApplyIsCheckedAndRefusesAMove(t *testing.T) {
 	}
 }
 func TestUnit_GuardedParking_APageParkedStructIsInNoEncode(t *testing.T) {
-	_, u := guardedPair(t, 10, "U")
-	d := newJudgedParkingDoc()
-	log := d.OpenUpdateLog()
-	defer log.Close()
-	before1, before2 := EncodeStateAsUpdateV1(d, nil), EncodeStateAsUpdateV2(d, nil)
-	judgedApply(t, d, u, "page")
-	for _, state := range [][]byte{EncodeStateAsUpdateV1(d, nil), EncodeStateAsUpdateV1(d.Clone(), nil)} {
-		if !bytes.Equal(before1, state) {
-			t.Fatal("guarded content escaped V1/Clone")
+	for _, parkedOut := range []bool{false, true} {
+		for _, refuse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("parked-out=%t/refuse=%t", parkedOut, refuse), func(t *testing.T) {
+				p, u := guardedPair(t, 10, "U")
+				_, ordinary := guardedPair(t, 20, "ordinary")
+				d := newJudgedParkingDoc()
+				d.SetParkedOutOfState(parkedOut)
+				judgedApply(t, d, ordinary, "load")
+				log := d.OpenUpdateLog()
+				defer log.Close()
+				out, err := ApplyUpdateV1Outcome(d, u, "page")
+				if err != nil || !out.Parked || out.Held || out.Integrated != nil || out.Landed != nil {
+					t.Fatalf("guarded park: out=%+v err=%v", out, err)
+				}
+				_, rows := log.Drain()
+				if len(rows) != 1 || rows[0].Parked != nil || len(rows[0].Guarded) == 0 {
+					t.Fatalf("guarded log row: %+v", rows)
+				}
+				if stats := d.PendingStats(); stats.Items != 1 || stats.Guarded != 1 {
+					t.Fatalf("stats=%+v", stats)
+				}
+				checkGuardedCompositionEncodes(t, d, false, !parkedOut)
+				d.SetApplyCheck(func(o any, _ *ApplyView) error {
+					if _, landing := o.(*GuardedLanding); landing && refuse {
+						return &RefusedItemsError{Items: []ID{{Client: 10, Clock: 1}}, Cause: errCheckRefused}
+					}
+					return nil
+				})
+				supplyingObserved := false
+				d.OnAfterTransaction(func(txn *Transaction) {
+					if txn.Origin == "supply" {
+						supplyingObserved = true
+						checkGuardedCompositionEncodes(t, d, false, !parkedOut)
+					}
+				})
+				out, err = ApplyUpdateV1Outcome(d, p, "supply")
+				if err != nil || !supplyingObserved || out.Parked || out.Held || out.Drained {
+					t.Fatalf("supply: out=%+v err=%v observed=%t", out, err, supplyingObserved)
+				}
+				checkCompositionClock(t, "predecessor outcome", out.Integrated, ID{Client: 10, Clock: 1}, false)
+				checkGuardedCompositionEncodes(t, d, !refuse, !parkedOut)
+				if stats := d.PendingStats(); stats.Guarded != 0 || stats.Items != 1 {
+					t.Fatalf("after landing: %+v", stats)
+				}
+			})
 		}
-	}
-	if !bytes.Equal(before2, EncodeStateAsUpdateV2(d, nil)) {
-		t.Fatal("guarded content escaped V2")
-	}
-	base, rows := log.Drain()
-	if !bytes.Equal(before1, base) || len(rows) != 1 || rows[0].Parked != nil {
-		t.Fatalf("base=%x rows=%+v", base, rows)
-	}
-	if stats := d.PendingStats(); stats.Items != 0 || stats.Guarded != 1 {
-		t.Fatalf("stats=%+v", stats)
-	}
-	// A later base must also exclude the guarded queue.
-	log.Reset()
-	d.Transact(func(tx *Transaction) { tx.GetMap("m").Set(tx, "k", true) })
-	base, _ = log.Drain()
-	if !bytes.Equal(before1, base) {
-		t.Fatal("log base contains guarded content")
 	}
 }
 func TestUnit_GuardedParking_LoggedUpdateReportsTheGuardedBytes(t *testing.T) {

@@ -373,6 +373,46 @@ func TestSpeculateKeepsAPriorWhenTheApplyCheckRefusesItsDrain(t *testing.T) {
 	require.Equal(t, 1, doc.PendingStats().DeleteRanges)
 }
 
+func TestSpeculateRestoresContentFromADiscardedDrain(t *testing.T) {
+	s, doc := discardScenario(t, true)
+	before, stats := byteStateOf(doc), doc.PendingStats()
+	require.Equal(t, 1, stats.Items)
+	require.Equal(t, 1, stats.DeleteRanges)
+
+	var reports, integrated int
+	doc.SetApplyReport(func(any, ApplyReport) { reports++ })
+	doc.SetApplyBudget(func(any) ApplyBudget {
+		budget := noApplyBudget
+		budget.Integrated = func() { integrated++ }
+		return budget
+	})
+	got, err := doc.Speculate(speculativeClient, [][]byte{s.y}, func(txn *Transaction) error {
+		require.Equal(t, "hello worldy", txn.GetText("t").toStringLocked())
+		require.Zero(t, txn.doc.store.pending.heldStructs())
+		require.Zero(t, txn.doc.store.pendingDsRanges)
+		appendSpeculativeText(txn)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, got)
+	require.Zero(t, reports)
+	require.Zero(t, integrated)
+	requireByteForByte(t, doc, before)
+	require.Equal(t, stats, doc.PendingStats())
+	requireDrainLinksSound(t, doc)
+
+	// The real apply can still discard the same content and name its origin.
+	discarded := requireDiscarded(t, ApplyUpdateV1(doc, s.y, "honest"), errCheckRefused)
+	require.Equal(t, 1, discarded.Structs)
+	require.Equal(t, 1, discarded.Ranges)
+	require.Equal(t, []any{"attacker"}, discarded.Senders)
+	require.Equal(t, 1, reports)
+	require.Equal(t, 1, integrated)
+	doc.setClientID(speculativeClient)
+	require.Equal(t, captureLocalUpdate(doc, appendSpeculativeText), got)
+	requireDrainLinksSound(t, doc)
+}
+
 func appendSpeculativeText(txn *Transaction) {
 	text := txn.GetText("t")
 	text.Insert(txn, text.Len(), "Z", nil)
