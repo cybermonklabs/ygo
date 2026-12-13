@@ -102,6 +102,7 @@ func TestUnit_UpdateLog_ATakenBackDrainLogsEveryByteTheApplyKept(t *testing.T) {
 	require.Equal(t, uint64(1), room.StateVector().Clock(99), "client 99's clock: the apply kept its own struct and the drain was taken back")
 	require.Equal(t, before.Items+1, room.PendingStats().Items, "the queue: as the drain found it, and the struct the apply parked")
 	require.Equal(t, 1, room.PendingStats().DeleteRanges, "the deletion the apply parked")
+	requireDrainLinksSound(t, room)
 
 	base, updates := log.Drain()
 	require.Len(t, updates, len(parked)+1)

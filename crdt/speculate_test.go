@@ -384,6 +384,7 @@ func requireSpeculateAfterRefusedDrain(t *testing.T, doc, clone *Doc, fill []byt
 	require.Equal(t, parked, doc.PendingStats().Items)
 	require.ErrorIs(t, clone.ApplyUpdate(fill), drainErr)
 	require.Equal(t, parked, clone.PendingStats().Items)
+	requireDrainLinksSound(t, clone)
 	want := captureLocalUpdate(clone, edit)
 	got, err := doc.Speculate(speculativeClient, [][]byte{fill}, func(txn *Transaction) error {
 		require.Equal(t, parked, txn.doc.store.pending.heldStructs())
@@ -395,6 +396,7 @@ func requireSpeculateAfterRefusedDrain(t *testing.T, doc, clone *Doc, fill []byt
 	require.Equal(t, want, got)
 	requireByteForByte(t, doc, before)
 	require.Equal(t, ds, DeleteSetFromDoc(doc))
+	requireDrainLinksSound(t, doc)
 }
 
 func TestSpeculateRefusesReattachingASubdocFromAPrior(t *testing.T) {
@@ -467,6 +469,7 @@ func TestSpeculateRestoresParkedQueueAfterRefusedDrainAndMerge(t *testing.T) {
 			// and V2, including when the temporary queue had an empty slot.
 			requireByteForByte(t, doc, before)
 			require.Equal(t, ds, DeleteSetFromDoc(doc))
+			requireDrainLinksSound(t, doc)
 		})
 	}
 }

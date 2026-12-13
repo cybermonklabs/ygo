@@ -70,6 +70,7 @@ func TestUnit_IntegrateScan_TakenBackDrainKeepsTheParkedDeletes(t *testing.T) {
 	if got := fmt.Sprintf("%+v", doc.PendingStats()); got != stats {
 		t.Fatalf("after the drain was taken back the pending queue and deletes are %s, want %s as they were", got, stats)
 	}
+	requireDrainLinksSound(t, doc)
 	copied := New()
 	if err := ApplyUpdateV1(copied, EncodeStateAsUpdateV1(doc, nil), nil); err != nil {
 		t.Fatal(err)

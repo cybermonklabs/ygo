@@ -18,6 +18,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sequence-only types leave their keyed-item index unallocated until keyed
   content arrives.
 
+## [1.55.1-judged-applies] — 2026-12-09
+
+### Added
+
+- `Doc.SetJudgedOrigins`: choose remote applies that keep a rollback journal
+  and run the document's bounds and apply check; other origins remain unbounded.
+- `Doc.SetGuardedParking`, `Doc.ApplyGuardedUpdateV1`, `GuardedLanding`,
+  `RefusedItemsError`, `Doc.OnGuardedRefused` and `Doc.OnGuardedCommit`: keep
+  judged parked structs out of ordinary drains and all state encodes, and judge
+  only ready dependency-closed groups in a separate transaction when their
+  predecessors arrive, preserving each parked struct's original allowed-roots
+  restrictions. The landing's commit also carries the ordinary parked structs
+  and deletions it unblocked: it drains them after its check, as an apply of
+  their own that `SetJudgedOrigins` judges apart from the landing. Refused
+  items and their children are dropped; survivors are retried once.
+  `LoggedUpdate.Guarded` and `PendingStats.Guarded` report the guarded queue
+  separately.
+- `ApplyView.Inserted`, `InsertedItem` and `ApplyView.Deleted`: read inserted
+  items and deletion state inside the apply check, without scanning old content.
+- `CutUpdateV1` and `ClockRange`: cut client-clock ranges from a V1 update,
+  preserving the kept update's delete set and replacing cut structs with skips.
+- `PeerClose.Stateless`: send a tag-5 refusal payload before the status and
+  close. Landing commits reach every peer. `Server.OnRoomReady` runs after
+  persistence and relay observers are registered, before the room is published
+  as ready.
+
+### Fixed
+
+- A judged drain that a check, a scan bound or a budget takes back now gives
+  back what it changed outside the document's lists. The targets of the moves
+  it landed are held again by the moves that held them when the drain began.
+  The subdocuments it attached or detached are linked, registered and
+  reported as before the drain, and a parked holder keeps its own
+  subdocument for the drain that lands it later. Before, a refused judged
+  drain of a trusted move left its target moved by a move the document no
+  longer held (reading `[b c]` with length 3), and a refused trusted
+  subdocument stayed registered and reported added.
+
+No Yjs wire change. Every option is off by default.
+
 ## [1.55.1-sami.43] — 2026-12-03
 
 Adds reads inside a transaction, a struct count for `Doc.Speculate`, and two

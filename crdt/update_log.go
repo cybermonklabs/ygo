@@ -12,17 +12,21 @@ import (
 // Update is the V1 update the transaction's OnUpdate observers are handed,
 // the very slice. Like Yjs's update event, it leaves out structs and
 // deletions the transaction parked because they wait for something the
-// document lacks. Parked is a V1 update of those, nil when the transaction
-// parked nothing. A transaction that parked something and changed nothing is
-// logged too, with the empty update OnUpdate would be handed, though OnUpdate
-// is not called for it. A reader that keeps a copy of the document applies
-// Update and then Parked; one that only follows what integrated reads Update
-// alone.
+// document lacks. Parked is a V1 update of ordinary parked content, nil when
+// there is none. Guarded separately reports newly guarded structs. A transaction
+// that parks or guards something and changes nothing is logged too, with an
+// empty Update, though OnUpdate is not called for it. A reader applies Update
+// and Parked normally and restores Guarded through ApplyGuardedUpdateV1; a
+// reader that only follows what integrated reads Update alone.
 type LoggedUpdate struct {
 	Update []byte
 	Parked []byte
-	Origin any
-	Note   any // the value returned by the commit note, or nil
+	// Guarded is the V1 update of structs this commit newly guarded. They
+	// appear in neither Update nor Parked and must be restored through
+	// ApplyGuardedUpdateV1, never an ordinary remote apply.
+	Guarded []byte
+	Origin  any
+	Note    any // the value returned by the commit note, or nil
 }
 
 // UpdateLog holds a document's committed transactions' updates in the order
@@ -68,13 +72,12 @@ type UpdateLog struct {
 //
 // The first transaction to commit after the log opens also records d's
 // whole state as of just before that transaction: a V1 update, what
-// EncodeStateAsUpdateV1(d, nil) would return at that moment, parked structs
-// and deletions included. It is captured under d's lock before the
-// transaction's fn runs, so a reader that applies that base and then each
-// logged update's Update and Parked in order holds d as it stood after each
-// commit in turn, including what d holds parked: a replica rebuilt from the
-// log integrates a parked struct when its missing predecessor arrives, as d
-// does. A document that never commits after the log opens records no base.
+// EncodeStateAsUpdateV1(d, nil) would return at that moment, ordinary parked
+// structs and deletions included, guarded structs excluded. It is captured
+// under d's lock before the transaction's fn runs. A reader that applies that
+// base and each logged Update and Parked follows d's ordinary state; guarded
+// rows are restored separately through ApplyGuardedUpdateV1. A document that
+// never commits after the log opens records no base.
 //
 // Like the observer registration methods, OpenUpdateLog takes d's lock and
 // must not be called from inside a Transact callback.
