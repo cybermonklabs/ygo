@@ -852,7 +852,7 @@ func (j *applyJournal) rollBack(txn *Transaction) {
 	}
 	s.pending = j.pending
 	txn.doc.guarded = j.guarded
-	txn.guardedNew = nil
+	txn.boundedApply.guardedNew = nil
 	j.pendingDs.restore(s)
 	j.pendingMoves.restore(s)
 

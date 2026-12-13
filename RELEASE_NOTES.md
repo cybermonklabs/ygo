@@ -10,6 +10,9 @@ Observer order, rollback, formatting cleanup and encoded updates are
 unchanged.
 Sequence-only types allocate no keyed-item index; the first keyed item
 creates it when needed.
+Guarded-apply scratch stays in optional remote-apply state, and a landing's
+private drain-origin override uses a flag, so ordinary transactions do not
+hold either payload.
 
 ## v1.55.1-judged-applies
 

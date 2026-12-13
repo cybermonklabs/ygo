@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Event-construction panics clear the marks before another transaction runs.
 - Sequence-only types leave their keyed-item index unallocated until keyed
   content arrives.
+- Guarded-apply scratch uses the existing optional apply state instead of
+  enlarging every transaction.
+  A landing's private drain-origin override uses a flag, not a stored
+  interface value.
 
 ## [1.55.1-judged-applies] — 2026-12-09
 

@@ -93,8 +93,6 @@ type Transaction struct {
 	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
 	// or a Doc.Speculate prior's.
 	apply applyOptions
-	// guardedNew is what this apply newly guarded, separate from parked.
-	guardedNew []*Item
 }
 
 // transactionParked is what one transaction parked, which a failed apply's
@@ -817,6 +815,9 @@ type boundedApplyState struct {
 	scanSerial          uint32
 	journal             *applyJournal
 	rolledBack          bool
+	// Guarded parking already keeps this optional state; local transactions
+	// need no slice header for it.
+	guardedNew []*Item
 	// report is what the apply decoded and added, kept at the end of an
 	// apply that will commit, and reportDue is whether the commit has a
 	// report to make of it: the totals it also carries are read at the end
@@ -847,6 +848,13 @@ func (txn *Transaction) applyJournal() *applyJournal {
 		return nil
 	}
 	return txn.boundedApply.journal
+}
+
+func (txn *Transaction) newlyGuarded() []*Item {
+	if txn.boundedApply == nil {
+		return nil
+	}
+	return txn.boundedApply.guardedNew
 }
 
 // scanMarkMap returns the bounded apply's scan marks, made on first use.

@@ -222,12 +222,12 @@ func (q *guardedQueue) pendingView() *pendingUpdate {
 // selectJudgedOrigin runs inside the apply's panic recovery. scanBounded sees
 // this one decision throughout decoding, integration and rollback. The origin
 // judged is the transaction's, but for the drain a landing runs in its own
-// transaction (applyOptions.judgedAs).
+// transaction (applyOptions.guardedDrain).
 func (txn *Transaction) selectJudgedOrigin() {
 	d := txn.doc
 	origin := txn.Origin
-	if txn.apply.judgedAs != nil {
-		origin = txn.apply.judgedAs
+	if txn.apply.guardedDrain {
+		origin = guardedPendingRetryOrigin{}
 	}
 	_, landing := origin.(*GuardedLanding)
 	d.landingApply = landing
@@ -344,17 +344,19 @@ func parkGuarded(txn *Transaction, items []*Item) error {
 	}
 	d.guarded = next
 	if _, landing := txn.Origin.(*GuardedLanding); !landing {
-		txn.guardedNew = append(txn.guardedNew, added...)
+		state := txn.boundedApply
+		state.guardedNew = append(state.guardedNew, added...)
 	}
 	return nil
 }
 
 func guardedUpdate(txn *Transaction) []byte {
-	if len(txn.guardedNew) == 0 {
+	items := txn.newlyGuarded()
+	if len(items) == 0 {
 		return nil
 	}
 	byClient := make(map[ClientID][]*Item)
-	for _, it := range txn.guardedNew {
+	for _, it := range items {
 		if stillParked(txn.doc.store, it) {
 			byClient[it.ID.Client] = append(byClient[it.ID.Client], it)
 		}
@@ -427,7 +429,7 @@ func (d *Doc) ordinaryPendingReady() bool {
 func drainAfterLanding(txn *Transaction) {
 	landed, options := txn.boundedApply, txn.apply
 	txn.boundedApply = nil
-	txn.apply = applyOptions{judgedAs: guardedPendingRetryOrigin{}}
+	txn.apply = applyOptions{guardedDrain: true}
 	_ = applyV1Txn(txn, []byte{0, 0})
 	drained := txn.boundedApply
 	txn.boundedApply, txn.apply, txn.refused = landed, options, false
@@ -534,7 +536,6 @@ func (d *Doc) landGuarded() {
 			// starts a fresh journal at exactly that same state.
 			txn.boundedApply = nil
 			txn.refused = false
-			txn.guardedNew = nil
 			if q == nil {
 				return
 			}

@@ -1448,7 +1448,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		landing.Update = update
 	}
 	var note any
-	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || len(txn.guardedNew) > 0) {
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || len(txn.newlyGuarded()) > 0) {
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
