@@ -2088,10 +2088,13 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 		r.persistRetire = make(chan struct{})
 		r.flushReq = make(chan chan bool)
 		s.startPersistenceWorker(r, name)
+		if s.answersOnceStored() {
+			r.stores.openLog(r.doc)
+		}
 		r.doc.OnUpdate(func(update []byte, origin any) {
 			// Every commit is a store the answers wait for
 			// (AnswerOnceStored), from before the worker can store it.
-			s.armStore(r, update)
+			s.armStore(r)
 			// #229 — handing the update to persistCh is only safe while the
 			// worker is still reading it. The worker publishes its retirement
 			// by closing persistRetire BEFORE its final drain, which gives this

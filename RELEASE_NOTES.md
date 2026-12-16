@@ -1,3 +1,20 @@
+## v1.55.1-legion.23
+
+### AnswerOnceStored waits for a commit whose observers have not run
+
+`AnswerOnceStored` answers a frame 1 only once every commit the room made
+before the answer was decided is stored. It numbered a commit's store in the
+room's `OnUpdate` observer, which runs after the document is unlocked and
+after observers an embedder registered before it. A frame that commits
+nothing, such as a resend of what the room holds, decided in between, was
+answered 1 before the store of the commit that put its content in the room.
+Commits are now numbered from an update log the document appends to under
+its lock (`crdt.UpdateLog`), in commit order, so the answer waits for that
+store. An answer to such a frame can now wait for one more store than before.
+The room keeps the log only while `AnswerOnceStored` is on, and the first
+commit after the room loads also encodes the document's whole state once, as
+the log's base.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

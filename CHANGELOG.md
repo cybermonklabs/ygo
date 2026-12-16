@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.23] — 2026-12-16
+
+### Fixed
+
+- **`provider/websocket`: `AnswerOnceStored` waits for a commit whose
+  observers have not run yet.** A commit's store was numbered by the room's
+  `OnUpdate` observer, which runs after the document is unlocked and after
+  observers registered before it. A frame that commits nothing (a resend of
+  what the room holds) and was decided in between was answered 1 before the
+  store of the commit that put its content in the room. Commits are now
+  numbered from an update log the document appends to under its lock
+  (`crdt.UpdateLog`), so an answer waits for every commit made before it was
+  decided, as `AnswerOnceStored` documents.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),

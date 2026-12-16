@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/reearth/ygo/crdt"
 	ygsync "github.com/reearth/ygo/sync"
 )
 
@@ -67,27 +68,42 @@ func (s *Server) noteStored(r *room, update []byte, stored bool) {
 
 // armStore is the first step of the room's persistence observer, which runs
 // on the committing goroutine before the update reaches the worker: every
-// commit of the room, whoever made it, is a store the answers wait for.
-func (s *Server) armStore(r *room, update []byte) {
-	if !s.answersOnceStored() || len(update) == 0 {
+// commit of the room, whoever made it, is a store the answers wait for. The
+// observer's own commit, and every commit before it, is numbered by then
+// (roomStores.armLoggedLocked), whatever order the observers of concurrent
+// commits run in.
+func (s *Server) armStore(r *room) {
+	if !s.answersOnceStored() {
 		return
 	}
-	r.stores.arm(update)
+	r.stores.mu.Lock()
+	r.stores.armLoggedLocked()
+	r.stores.mu.Unlock()
 }
 
 // roomStores is a room instance's record, under AnswerOnceStored, of the
-// stores of its commits: each commit the room's persistence observer sees is
-// numbered (arm), and settled when the worker reports its store (settle). A
-// peer's answer of 1 waits until every commit numbered when the answer was
-// decided is settled (after), and goes out as 0 once a commit of the room
-// instance was not stored (unstored). So a frame whose apply commits
-// nothing - a SyncStep2 or a resend of what the room holds - takes the
-// verdict of the newest store still running, whichever peer's commit it
-// stores, as a frame that commits takes its own; and an edit the room holds
-// only because a commit that was not stored put it there is never answered
-// applied. A room loaded again is a new instance and starts clean.
+// stores of its commits: each commit of the room is numbered (arm), and
+// settled when the worker reports its store (settle). A peer's answer of 1
+// waits until every commit numbered when the answer was decided is settled
+// (after), and goes out as 0 once a commit of the room instance was not
+// stored (unstored). So a frame whose apply commits nothing - a SyncStep2 or
+// a resend of what the room holds - takes the verdict of the newest store
+// still running, whichever peer's commit it stores, as a frame that commits
+// takes its own; and an edit the room holds only because a commit that was
+// not stored put it there is never answered applied. A room loaded again is a
+// new instance and starts clean.
+//
+// Commits are numbered in the order they committed, from an update log the
+// document appends to under its own lock (crdt.UpdateLog), not from the
+// room's OnUpdate observer: observers run after the document is unlocked, and
+// an embedder's observer, registered before the server's, can hold the
+// server's back. A commit is numbered by the first of its own observer, a
+// later commit's observer or an answer's decision to drain the log, so an
+// answer decided after a commit unlocked the document always waits for that
+// commit's store.
 type roomStores struct {
 	mu       sync.Mutex
+	log      *crdt.UpdateLog      // the document's commits since the room's persistence started
 	numbered uint64               // commits numbered so far
 	open     map[*byte]*openStore // the commits not yet settled, by updateKey
 	queue    []*openStore         // the same and settled ones, in number order, from the oldest not settled
@@ -107,17 +123,34 @@ type storesWait struct {
 	then    func()
 }
 
-// arm numbers update, a commit of the room.
-func (rs *roomStores) arm(update []byte) {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	rs.numbered++
-	o := &openStore{n: rs.numbered}
-	if rs.open == nil {
-		rs.open = make(map[*byte]*openStore)
+// openLog starts numbering doc's commits: every commit from here on is
+// appended to rs.log under doc's lock. The room's persistence calls it once,
+// before any commit it stores.
+func (rs *roomStores) openLog(doc *crdt.Doc) {
+	rs.log = doc.OpenUpdateLog()
+}
+
+// armLoggedLocked numbers (arms), with rs.mu held, every commit rs.log
+// holds, in commit order. A commit that only parked has an empty update,
+// which ygo stores nothing for and numbers nothing for, as no OnUpdate
+// observer is called for it. The log's base is not wanted.
+func (rs *roomStores) armLoggedLocked() {
+	if rs.log == nil {
+		return
 	}
-	rs.open[updateKey(update)] = o
-	rs.queue = append(rs.queue, o)
+	_, updates := rs.log.Drain()
+	for _, u := range updates {
+		if len(u.Update) == 0 {
+			continue
+		}
+		rs.numbered++
+		o := &openStore{n: rs.numbered}
+		if rs.open == nil {
+			rs.open = make(map[*byte]*openStore)
+		}
+		rs.open[updateKey(u.Update)] = o
+		rs.queue = append(rs.queue, o)
+	}
 }
 
 // settle records whether update was stored and returns the answers it
@@ -151,10 +184,12 @@ func (rs *roomStores) settle(update []byte, stored bool) []func() {
 	return ready
 }
 
-// after runs then once every commit numbered so far is settled, at once when
-// every one is.
+// after runs then once every commit made so far is settled, at once when
+// every one is: it numbers every commit the document has made before it
+// decides.
 func (rs *roomStores) after(then func()) {
 	rs.mu.Lock()
+	rs.armLoggedLocked()
 	if len(rs.queue) == 0 {
 		rs.mu.Unlock()
 		then()
@@ -165,7 +200,7 @@ func (rs *roomStores) after(then func()) {
 }
 
 // answerOnceStored resolves a, a frame's SyncStatus, with applied and
-// closeWith once every commit of the room numbered by now is stored or
+// closeWith once every commit the room made by now is stored or
 // known not to be (roomStores.after): the frame's own commit when it made
 // one, and every other commit that may have put in the room what the frame
 // carries. An answer of 0 needs no store, and is ready at once.
