@@ -25,8 +25,18 @@ func (p *peer) closeOverBudgetLocked(path string, frameBytes int) {
 }
 
 // pushLocked queues data, charging its bytes unless it is a handshake frame,
-// and reports a full queue without closing the peer.
+// and reports a full queue without closing the peer. With Server.OnPeerSend
+// set, a frame other than a handshake frame is offered to it first
+// (offerLocked), and one it holds or drops is not queued here.
 func (p *peer) pushLocked(data []byte, handshake bool) (full bool) {
+	if !handshake && p.server.OnPeerSend != nil && !p.offerLocked(data, nil) {
+		return false
+	}
+	return p.queueLocked(data, handshake)
+}
+
+// queueLocked is pushLocked once the frame is to be queued now.
+func (p *peer) queueLocked(data []byte, handshake bool) (full bool) {
 	select {
 	case p.writeCh <- data:
 		if p.writeBudget > 0 {
@@ -73,7 +83,9 @@ func (p *peer) writeHandshake(frames ...[]byte) {
 // lands between them, and charges them to the byte budget on the one decision
 // a single frame of the same bytes would have got: a peer already over budget
 // is closed and none of them is queued, and a peer under it takes them all.
-// One answer stays one answer however many frames it is cut into.
+// One answer stays one answer however many frames it is cut into, also for
+// Server.OnPeerSend, which is asked about the frames once, as one message,
+// and holds or queues them together.
 func (p *peer) writeSeries(frames ...[]byte) {
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
@@ -88,8 +100,11 @@ func (p *peer) writeSeries(frames ...[]byte) {
 		p.closeOverBudgetLocked("direct send", bytes)
 		return
 	}
+	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames) {
+		return
+	}
 	for _, f := range frames {
-		if full := p.pushLocked(f, false); full {
+		if full := p.queueLocked(f, false); full {
 			p.server.log().Warn("peer write queue full during direct send; closing peer",
 				"room", p.roomName,
 				"queueSize", cap(p.writeCh))

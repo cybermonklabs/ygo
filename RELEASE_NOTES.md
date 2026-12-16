@@ -1,3 +1,40 @@
+## v1.55.1-legion.22
+
+This fork release adds one opt-in `provider/websocket` server hook. There are
+no wire format changes, and a server that does not set it behaves exactly as
+before.
+
+### Holding a message to one peer
+
+`Server.OnPeerSend` is asked about each message the server is about to queue
+for one peer: the relay of another peer's update or awareness, the answer to
+the peer's SyncStep1, `BroadcastUpdate`, the fan-out of `Apply` and of an
+injected update, a SyncStatus, a Pong and every other message, but not the
+frames a peer is sent on connect. `PeerSendInfo` names the room, its document,
+the peer (as `PeerUpdateInfo.Origin` does), the connection's request context,
+what the message carries (`PeerSendKind`), its length, and how many messages
+the peer holds.
+
+A non-nil wait holds the message in the peer's own ordered list, before its
+write queue; once its wait and the wait of every message held before it are
+closed, it moves into the queue whole, so held messages keep their order and
+the server's one writer for the peer still writes every frame. A nil wait
+queues the message now, ahead of held messages only for awareness, a Pong or
+an Auth answer. Any other message for a peer that holds messages, a SyncStatus
+included, keeps its place behind them, so a client still reads the answers in
+the order of the frames they answer and can pair each SyncStatus with its
+frame. The answer to a SyncStep1 is one message however many frames it is cut
+into.
+
+Held messages count against `PeerWriteQueueBytes` from the moment they are
+held. A peer that closes, or is closed, drops what it holds, unsent. The hook
+runs with the peer's write lock held, so it must return at once and must not
+call into the server. A hook that panics is recovered and logged, and its peer
+is closed with 4205 "Reset Connection", as for a refused peer update, with the
+message and every held one dropped. A server that sets the hook refuses
+`SlowPeerResync`, which writes the room's state to a slow peer past its write
+queue.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

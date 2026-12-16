@@ -1019,6 +1019,17 @@ type Server struct {
 	// StateAnswerHook.
 	OnStateAnswer StateAnswerHook
 
+	// OnPeerSend, if non-nil, is asked about each message about to be queued
+	// for one peer, the connect frames excepted, and may hold it: a non-nil
+	// wait puts it at the end of the peer's own ordered list of held
+	// messages, which reach the peer's write queue in order once their wait
+	// is closed. A nil wait queues it now, ahead of held messages only for
+	// awareness, a Pong or an Auth answer; any other message keeps its place
+	// behind them, so answers keep the order of the frames they answer. Nil
+	// keeps the behaviour without a hook exactly. A server that sets it
+	// refuses SlowPeerResync. See PeerSendHook.
+	OnPeerSend PeerSendHook
+
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band
 	// Auth message (tag 2). A nil error accepts the connection and replies
 	// Authenticated (scope from the returned ConnectionConfig.ReadOnly, which
@@ -2136,6 +2147,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serving.enter() // Shutdown joins every connection, its teardown included
 	defer s.serving.leave()
 
+	// SlowPeerResync writes the room's whole state to a slow peer past its
+	// write queue, so past OnPeerSend: a server that sets both serves no one.
+	if s.OnPeerSend != nil && s.SlowPeerPolicy == SlowPeerResync {
+		s.log().Error("OnPeerSend is set with SlowPeerResync, which writes past it; refusing the connection")
+		http.Error(w, "server misconfigured", http.StatusInternalServerError)
+		return
+	}
+
 	// Authorize (issue #59) takes precedence over AuthFunc when both are set: it
 	// both accepts/rejects and reports per-connection config (read-only). AuthFunc
 	// grants read-write. Rejecting either way is a 401 before the upgrade.
@@ -2239,6 +2258,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hocuspocusFraming: s.HocuspocusFraming,
 		ctx:               r.Context(),
 	}
+	if s.OnPeerSend != nil {
+		p.heldKick = make(chan struct{}, 1)
+	}
 
 	// Verify the room is still in the server map before adding the peer.
 	// Holding rmu.RLock prevents handleDisconnect from deleting the room
@@ -2307,6 +2329,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		select {
 		case <-ctx.Done():
+			// What the peer holds is not sent once its close is decided.
+			if s.OnPeerSend != nil {
+				p.wmu.Lock()
+				p.closeHeldLocked()
+				p.wmu.Unlock()
+			}
 			// A cause naming a close code is sent to the peer before the socket
 			// closes. The read loop drops input meanwhile, since WriteControl can
 			// wait on a writer stuck on a peer that has stopped reading.
