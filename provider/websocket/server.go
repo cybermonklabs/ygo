@@ -1053,19 +1053,21 @@ type Server struct {
 	// perhaps only because another peer's commit put it there - waits for
 	// the newest store of the room still running, whoever's commit it
 	// stores, and takes its verdict; so does a read-only peer's SyncStep2
-	// the room holds. Once a commit of the room instance was not stored,
-	// every answer the instance sends is 0, a later commit that stored
-	// included, as the room holds content no store holds; a room loaded
-	// again starts clean. Only the answer waits: the update is relayed to
-	// the room's other peers as soon as it integrates, as without the
-	// option. Each peer's answers still go out in the order its frames
-	// arrived, and the close of a peer whose update the OnPeerUpdate hook
-	// refused, or that ClosePeer closes, goes out after the answers before
-	// it. The answer to a coalesced write (PersistCoalesceWindow) waits for
-	// the write that stores its batch, and a coalesced batch whose write
-	// failed counts as not stored though a retry may store it later. It is
-	// off by default: a peer is answered as soon as the room applies its
-	// update.
+	// the room holds. Once the room instance knows a commit of it was not
+	// stored, every answer whose verdict it reads after that - when the
+	// answer is decided, and again when it goes out - is 0, a later commit
+	// that stored included, as the room holds content no store holds; a
+	// room loaded again starts clean. A 1 claims only that the update it
+	// answers, and every commit applied before its verdict was read, is
+	// stored. Only the answer waits: the update is relayed to the room's
+	// other peers as soon as it integrates, as without the option. Each
+	// peer's answers still go out in the order its frames arrived, and the
+	// close of a peer whose update the OnPeerUpdate hook refused, or that
+	// ClosePeer closes, goes out after the answers before it. The answer to
+	// a coalesced write (PersistCoalesceWindow) waits for the write that
+	// stores its batch, and a coalesced batch whose write failed counts as
+	// not stored though a retry may store it later. It is off by default: a
+	// peer is answered as soon as the room applies its update.
 	AnswerOnceStored bool
 
 	// ReadOnlySyncStep2MaxBytes, when positive, answers SyncStatus(0),

@@ -78,11 +78,11 @@ func TestInteg_AnswerOnceStored_ACommitWhoseEventsCannotBeBuiltHoldsBackNoLaterA
 
 // An answer already waiting when a commit whose observer events cannot be
 // built lands goes out 0 once its own store is done: the room holds content
-// no store holds from that commit on, and no answer sent after it may say 1.
-// Peer A's edit waits for its store; an embedder's commit B, whose events the
-// seam fails to build, lands; A's store is released as stored, and nothing
-// else commits or asks for an answer in between. The control, whose B's
-// events are built, answers A 1.
+// no store holds from that commit on, and an answer whose verdict is read
+// after it is logged does not say 1. Peer A's edit waits for its store; an
+// embedder's commit B, whose events the seam fails to build, lands; A's store
+// is released as stored, and nothing else commits or asks for an answer in
+// between. The control, whose B's events are built, answers A 1.
 func TestInteg_AnswerOnceStored_AWaitingAnswerAfterACommitWhoseEventsCannotBeBuiltIsZero(t *testing.T) {
 	for name, tc := range map[string]struct {
 		unbuilt bool
@@ -133,13 +133,14 @@ func TestInteg_AnswerOnceStored_AWaitingAnswerAfterACommitWhoseEventsCannotBeBui
 
 // An answer that is ready but owed behind a resync still being built goes out
 // 0 when a commit whose observer events cannot be built lands before the
-// resync goes out: no answer sent after such a commit may say 1, whichever
-// path sends it. A resync's place in the peer's answers is taken, and held
-// (ygws.HoldResync); the peer resends what the room holds, which commits
-// nothing and is ready applied at once, behind it; an embedder's commit B,
-// whose events the seam fails to build, lands; then the resync goes out, and
-// the answer after it. Nothing else commits or asks between B and the resync.
-// The control, whose B's events are built, answers 1.
+// resync goes out: its verdict is read again as it goes out, after the commit
+// is logged, so it does not say 1, whichever path releases it. A resync's
+// place in the peer's answers is taken, and held (ygws.HoldResync); the peer
+// resends what the room holds, which commits nothing and is ready applied at
+// once, behind it; an embedder's commit B, whose events the seam fails to
+// build, lands; then the resync goes out, and the answer after it. Nothing
+// else commits or asks between B and the resync. The control, whose B's
+// events are built, answers 1.
 func TestInteg_AnswerOnceStored_AnAnswerOwedBehindAResyncAfterACommitWhoseEventsCannotBeBuiltIsZero(t *testing.T) {
 	for name, tc := range map[string]struct {
 		unbuilt bool
