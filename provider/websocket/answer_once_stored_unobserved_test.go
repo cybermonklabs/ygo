@@ -74,3 +74,58 @@ func TestInteg_AnswerOnceStored_ACommitWhoseEventsCannotBeBuiltHoldsBackNoLaterA
 		})
 	}
 }
+
+// An answer already waiting when a commit whose observer events cannot be
+// built lands goes out 0 once its own store is done: the room holds content
+// no store holds from that commit on, and no answer sent after it may say 1.
+// Peer A's edit waits for its store; an embedder's commit B, whose events the
+// seam fails to build, lands; A's store is released as stored, and nothing
+// else commits or asks for an answer in between. The control, whose B's
+// events are built, answers A 1.
+func TestInteg_AnswerOnceStored_AWaitingAnswerAfterACommitWhoseEventsCannotBeBuiltIsZero(t *testing.T) {
+	for name, tc := range map[string]struct {
+		unbuilt bool
+		want    uint64
+	}{
+		"events not built":      {unbuilt: true, want: 0},
+		"control: events built": {unbuilt: false, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate := newGatedStore()
+			docs := make(chan *crdt.Doc, 1)
+			_, ts := storeServer(t, storedGate{gate}, gate, func(srv *ygws.Server) {
+				srv.AnswerOnceStored = true
+				srv.OnLoadDocument = func(_ context.Context, _ string, doc *crdt.Doc) error {
+					docs <- doc
+					return nil
+				}
+			})
+			editorDoc := crdt.New(crdt.WithClientID(7))
+			editor := hpDial(t, ts, "room", false, editorDoc)
+			room := <-docs
+			embedderText := room.GetText("embedder")
+
+			hpSend(t, editor, "room", tagSync, ygsync.EncodeUpdate(textUpdate(editorDoc, "a")))
+			gate.waitStore(t)
+			require.Empty(t, syncStatuses(t, editor, "room"), "A's answer waits for its store")
+
+			commit := func() {
+				room.Transact(func(txn *crdt.Transaction) { embedderText.Insert(txn, 0, "b", nil) }, unbuiltOrigin{})
+			}
+			if tc.unbuilt {
+				var once atomic.Bool
+				t.Cleanup(seam.Set("crdt.buildPhase2", func(origin any) {
+					if _, ok := origin.(unbuiltOrigin); ok && once.CompareAndSwap(false, true) {
+						panic("events not built")
+					}
+				}))
+				require.PanicsWithValue(t, "events not built", commit, "B's events were not built")
+			} else {
+				commit()
+			}
+
+			gate.release <- storeVerdict{stored: true}
+			assert.Equal(t, []uint64{tc.want}, statusesFor(t, editor, 1), "A's answer once A is stored")
+		})
+	}
+}

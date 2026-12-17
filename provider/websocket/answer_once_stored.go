@@ -215,10 +215,15 @@ func changesNothing(update []byte) bool {
 }
 
 // settle records whether update was stored and returns the answers it
-// releases, for the caller to send once the record's lock is free.
+// releases, for the caller to send once the record's lock is free. It drains
+// the log first (armLoggedLocked), so a commit that landed while those answers
+// waited and that no store will hold (crdt.LoggedUpdate.Unobserved) marks the
+// room instance unstored before any of them goes out: no answer sent after
+// such a commit is 1.
 func (rs *roomStores) settle(update []byte, stored bool) []func() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	rs.armLoggedLocked()
 	o, ok := rs.open[updateKey(update)]
 	if !ok {
 		return nil
