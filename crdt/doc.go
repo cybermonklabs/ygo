@@ -1113,12 +1113,14 @@ func (d *Doc) GetText(name string) *YText {
 //
 // Returns nil when there is nothing to fire: no observers, or a remote apply
 // rolled back (boundedApplyState.rolledBack) or refused (Transaction.refused).
-func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
+// A type whose event cannot be built is skipped, and the last such panic is
+// returned for the caller to re-raise once the other observers have fired.
+func buildPhase2(d *Doc, txn *Transaction) (phase2 func(update []byte), panicked any) {
 	// A remote apply rolled back (apply_rollback.go), or refused before it
 	// began to integrate, left the document as it was: there is nothing to
 	// tell any observer.
 	if txn.boundedApply != nil && txn.boundedApply.rolledBack || txn.refused {
-		return nil
+		return nil, nil
 	}
 	// Snapshot per-type observer closures and deep-observer chains while the
 	// write lock is held. prepareFire copies each type's observer slice and
@@ -1151,7 +1153,14 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 			continue
 		}
 		if t.owner != nil {
-			if fn := t.owner.prepareFire(txn, txn.changed[t].keys); fn != nil {
+			fn, p := prepareFireRecovered(t.owner, txn, txn.changed[t].keys)
+			if p != nil {
+				// Its observers never run, so, as in Yjs, it takes no part in
+				// the format cleanup.
+				txn.skipCleanup(t)
+				panicked = p // the last wins, as in lib0's callAll
+			}
+			if fn != nil {
 				fireFns = append(fireFns, fn)
 			}
 		}
@@ -1214,7 +1223,7 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 
 	if len(fireFns) == 0 && len(deepSnap) == 0 && len(onUpdateSnap) == 0 &&
 		len(onAfterTxnSnap) == 0 && (!hasSubdocs || len(onSubdocsSnap) == 0) {
-		return nil
+		return nil, panicked
 	}
 
 	return func(update []byte) {
@@ -1238,7 +1247,14 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 			defer d.decideFormattingCleanup(txn)
 		}
 		callAll(fireFns, func(fn func()) { fn() })
-	}
+	}, panicked
+}
+
+// prepareFireRecovered returns t's fire function, or the panic its
+// prepareFire raised, so one type's failure skips only its own observers.
+func prepareFireRecovered(t sharedType, txn *Transaction, keys map[string]struct{}) (fn func(), panicked any) {
+	defer func() { panicked = recover() }()
+	return t.prepareFire(txn, keys), nil
 }
 
 // callAll calls fn on each element of xs. When a call panics, it makes the
@@ -1312,18 +1328,22 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 // so no goroutine sees a partly collected state and the observer events see
 // the content the GC removes. While a panic unwinds (panicking), a second
 // panic here is dropped; one in the GC or the encode also drops the observer
-// phase, whose update would be missing. Otherwise a panic while the events
-// are built (a type's prepareFire) is returned as built, for the caller to
-// raise once d.mu is released, with no observer phase; the GC, the encode and
-// the update logs still run, since the transaction's changes stand.
+// phase, whose update would be missing. A type's failure to build its event
+// (a panic in its prepareFire) skips only that type's observers: the commit
+// completes, every other observer fires, and the panic is returned as built,
+// for the caller to raise after the observer phase. Otherwise a panic while
+// the events are built is returned as built, for the caller to raise once
+// d.mu is released, with no observer phase; the GC, the encode and the update
+// logs still run, since the transaction's changes stand.
 func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte), update []byte, cleanup bool, built any) {
+	var firePanic any
 	func() {
 		defer func() {
 			if r := recover(); r != nil && !panicking {
 				built = r
 			}
 		}()
-		phase2 = buildPhase2(d, txn)
+		phase2, firePanic = buildPhase2(d, txn)
 	}()
 	cleanup = !panicking && built == nil && d.prepareRemoteCleanup(txn)
 	func() {
@@ -1336,6 +1356,9 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		}
 		update = collectAndEncodeLocked(d, txn)
 	}()
+	if built == nil && !panicking {
+		built = firePanic
+	}
 	return phase2, update, cleanup, built
 }
 
@@ -1409,9 +1432,10 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 			r = reported
 		}
 		if built != nil {
-			// A panic while the events were built (a type's prepareFire) is
-			// re-raised below, after the unlock, like a panic in fn, and no
-			// observer fires.
+			// A panic while the events were built is re-raised below, after
+			// the unlock and whatever observers fire, like a panic in fn. One
+			// in a type's prepareFire skips only that type's observers; one
+			// elsewhere in building them leaves no observer to fire.
 			r = built
 		}
 
@@ -1534,9 +1558,15 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 //     panic reaches the caller afterwards. If more than one panics, or fn
 //     and an observer both panic, the last panic in firing order reaches
 //     the caller, as the last throw does in Yjs.
-//   - If building the observer events panics after fn returned (a type's
-//     event preparation, under the lock), d.mu is released too, no observer
-//     fires, and that panic reaches the caller.
+//   - A type whose observer event cannot be built skips only its own
+//     observers. The transaction still commits and every other observer
+//     fires, OnUpdate included; then that panic reaches the caller, unless fn
+//     or an observer panicked too. Yjs builds a text's delta lazily, inside
+//     its observer's slot, so there an earlier observer's panic would not
+//     replace it.
+//   - If building the observer events panics elsewhere after fn returned,
+//     d.mu is released too, no observer fires, and that panic reaches the
+//     caller.
 func (d *Doc) Transact(fn func(*Transaction), origin ...any) {
 	_ = d.transactInternal(context.Background(), func(t *Transaction) error {
 		fn(t)

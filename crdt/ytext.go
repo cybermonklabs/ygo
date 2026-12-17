@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/reearth/ygo/internal/seam"
 )
 
 // textSub pairs a unique subscription ID with a YTextEvent callback.
@@ -83,6 +85,10 @@ func (txt *YText) flushPrelim(txn *Transaction) {
 	}
 }
 
+// textFireTestHook, when set by a test, runs before an observed text builds
+// its event.
+var textFireTestHook func(*YText, *Transaction)
+
 // prepareFire snapshots the current observer slice inside the document write
 // lock and returns a closure that fires all snapshotted observers (N-C1).
 // computeDelta is called here (under the lock) so it sees a consistent view of
@@ -92,6 +98,11 @@ func (txt *YText) prepareFire(txn *Transaction, _ map[string]struct{}) func() {
 	if len(txt.observers) == 0 {
 		return nil
 	}
+	if textFireTestHook != nil {
+		textFireTestHook(txt, txn)
+	}
+	// A test of another package can make building the event panic here.
+	seam.Run("crdt.YText.prepareFire", txn.Origin)
 	delta := txt.computeDelta(txn)
 	snap := make([]textSub, len(txt.observers))
 	copy(snap, txt.observers)

@@ -1,3 +1,15 @@
+## v1.55.1-legion.25
+
+### A type whose observer event cannot be built skips only its own observers
+
+A panic while one type built its observer event (its `prepareFire`) dropped
+every observer of a commit the document kept, `OnUpdate` included, so a
+server neither stored nor relayed that commit. Each type's event is now
+built under its own recover: that type's observers and its format cleanup
+are skipped, every other observer fires, and the panic reaches the caller
+afterwards, the last one when several types fail. This ports
+reearth/ygo#448, merged upstream as 7022456e.
+
 ## v1.55.1-sami.11
 
 This fork release retains the complete

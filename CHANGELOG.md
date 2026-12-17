@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.25] — 2026-12-17
+
+### Fixed
+
+- **`crdt`: a type whose observer event cannot be built skips only its own
+  observers.** A panic in one type's event preparation (`prepareFire`) used to
+  drop the whole observer phase of a commit the document kept: `OnUpdate`,
+  `OnAfterTransaction`, deep and subdoc observers all missed it, so a server
+  neither stored nor relayed it. `buildPhase2` now recovers each type's
+  `prepareFire`, skips that type's observers and its format cleanup, and the
+  last such panic reaches the caller after the other observers fired. Port of
+  reearth/ygo#448 (merged as 7022456e), which carries #335 upstream.
+
 ## [1.55.1-sami.11] — 2026-11-24
 
 Fork release on [1.55.1-sami.10](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.10),
