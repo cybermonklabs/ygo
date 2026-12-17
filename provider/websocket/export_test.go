@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/reearth/ygo/persistence"
+	ygsync "github.com/reearth/ygo/sync"
 )
 
 // MemoryPersistenceRecordCount reports how many stored records a room holds.
@@ -118,4 +119,31 @@ func PeerQueuedBytes(s *Server, room string) (bytes int64, peers int) {
 		p.wmu.Unlock()
 	}
 	return bytes, len(targets)
+}
+
+// HoldResync is Server.ResyncPeer under AnswerOnceStored with its goroutine
+// held: it takes the next place in the answers owed to the peer whose updates
+// carry origin, and returns what ResyncPeer's goroutine does once it runs,
+// which makes that place ready with the room's SyncStep1 as it is then.
+// Test-only: ResyncPeer's goroutine can resolve after what a test does next,
+// and only this lets a test hold it there.
+func HoldResync(origin any) (resolve func()) {
+	p := origin.(*peer)
+	a := p.reserve(&peerAnswer{})
+	return func() { p.resolveFrame(a, syncFrame(ygsync.EncodeSyncStep1(p.room.doc))) }
+}
+
+// PeerAnswersOwed reports how many answers the peer whose updates carry
+// origin is owed under AnswerOnceStored, and how many of them are ready to go
+// out once those before them have.
+func PeerAnswersOwed(origin any) (owed, ready int) {
+	p := origin.(*peer)
+	p.answers.mu.Lock()
+	defer p.answers.mu.Unlock()
+	for _, a := range p.answers.queue {
+		if a.ready {
+			ready++
+		}
+	}
+	return len(p.answers.queue), ready
 }

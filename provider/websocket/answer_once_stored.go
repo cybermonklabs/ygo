@@ -99,9 +99,10 @@ func (s *Server) armStore(r *room) {
 // room's OnUpdate observer: observers run after the document is unlocked, and
 // an embedder's observer, registered before the server's, can hold the
 // server's back. A commit is numbered by the first of its own observer, a
-// later commit's observer or an answer's decision to drain the log, so an
-// answer decided after a commit unlocked the document always waits for that
-// commit's store.
+// later commit's observer, an answer's decision or an answer's send to drain
+// the log, so an answer decided after a commit unlocked the document always
+// waits for that commit's store, and an answer of 1 sent after a commit no
+// store will hold goes out 0.
 type roomStores struct {
 	mu       sync.Mutex
 	log      *crdt.UpdateLog      // the document's commits since the room's persistence started
@@ -215,15 +216,10 @@ func changesNothing(update []byte) bool {
 }
 
 // settle records whether update was stored and returns the answers it
-// releases, for the caller to send once the record's lock is free. It drains
-// the log first (armLoggedLocked), so a commit that landed while those answers
-// waited and that no store will hold (crdt.LoggedUpdate.Unobserved) marks the
-// room instance unstored before any of them goes out: no answer sent after
-// such a commit is 1.
+// releases, for the caller to send once the record's lock is free.
 func (rs *roomStores) settle(update []byte, stored bool) []func() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.armLoggedLocked()
 	o, ok := rs.open[updateKey(update)]
 	if !ok {
 		return nil
@@ -248,6 +244,23 @@ func (rs *roomStores) settle(update []byte, stored bool) []func() {
 		rs.waits = rs.waits[1:]
 	}
 	return ready
+}
+
+// unstoredNow reports whether a commit of the room instance was not stored,
+// counting every commit the document has made by now: it drains the log
+// first (armLoggedLocked), so a commit that landed after an answer was decided
+// and that no store will hold (crdt.LoggedUpdate.Unobserved) counts before
+// that answer goes out, whatever released it. It takes rs.mu; no caller holds
+// rs.mu when it takes a peer's answers lock, so the order answers, then rs.mu,
+// cannot deadlock.
+func (rs *roomStores) unstoredNow() bool {
+	if rs.unstored.Load() {
+		return true
+	}
+	rs.mu.Lock()
+	rs.armLoggedLocked()
+	rs.mu.Unlock()
+	return rs.unstored.Load()
 }
 
 // after runs then once every commit made so far is settled, at once when
@@ -331,9 +344,10 @@ func (p *peer) resolveFrame(a *peerAnswer, frame []byte) {
 // sendReadyLocked sends every ready entry at the head of p's answers, in
 // order, with the answers' lock held, so two goroutines resolving at once
 // cannot send out of order. A SyncStatus goes out as 0 once a commit of the
-// room instance was not stored (roomStores.unstored), whatever it was
-// resolved with: the room then holds content no store holds, which the
-// frame may carry.
+// room instance was not stored, whatever it was resolved with: the room then
+// holds content no store holds, which the frame may carry. Every commit made
+// by the time it goes out counts (roomStores.unstoredNow), so no answer sent
+// after a commit no store will hold is 1, whichever goroutine released it.
 func (p *peer) sendReadyLocked() {
 	q := &p.answers
 	for len(q.queue) > 0 && q.queue[0].ready {
@@ -341,7 +355,7 @@ func (p *peer) sendReadyLocked() {
 		q.queue[0] = nil
 		q.queue = q.queue[1:]
 		if head.status {
-			p.sendSyncStatus(head.applied && !p.room.stores.unstored.Load())
+			p.sendSyncStatus(head.applied && !p.room.stores.unstoredNow())
 		}
 		if head.frame != nil {
 			p.write(head.frame)

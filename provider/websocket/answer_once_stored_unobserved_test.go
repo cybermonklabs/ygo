@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,6 +127,74 @@ func TestInteg_AnswerOnceStored_AWaitingAnswerAfterACommitWhoseEventsCannotBeBui
 
 			gate.release <- storeVerdict{stored: true}
 			assert.Equal(t, []uint64{tc.want}, statusesFor(t, editor, 1), "A's answer once A is stored")
+		})
+	}
+}
+
+// An answer that is ready but owed behind a resync still being built goes out
+// 0 when a commit whose observer events cannot be built lands before the
+// resync goes out: no answer sent after such a commit may say 1, whichever
+// path sends it. A resync's place in the peer's answers is taken, and held
+// (ygws.HoldResync); the peer resends what the room holds, which commits
+// nothing and is ready applied at once, behind it; an embedder's commit B,
+// whose events the seam fails to build, lands; then the resync goes out, and
+// the answer after it. Nothing else commits or asks between B and the resync.
+// The control, whose B's events are built, answers 1.
+func TestInteg_AnswerOnceStored_AnAnswerOwedBehindAResyncAfterACommitWhoseEventsCannotBeBuiltIsZero(t *testing.T) {
+	for name, tc := range map[string]struct {
+		unbuilt bool
+		want    string
+	}{
+		"events not built":      {unbuilt: true, want: "status:0"},
+		"control: events built": {unbuilt: false, want: "status:1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate := newGatedStore()
+			origins := make(chan any, 1)
+			srv, ts := storeServer(t, storedGate{gate}, gate, func(srv *ygws.Server) {
+				srv.AnswerOnceStored = true
+				originHook(origins)(srv)
+			})
+			editorDoc := crdt.New(crdt.WithClientID(7))
+			editor := hpDial(t, ts, "room", false, editorDoc)
+			edit := textUpdate(editorDoc, "a")
+			hpSend(t, editor, "room", tagSync, ygsync.EncodeUpdate(edit))
+			gate.waitStore(t)
+			gate.release <- storeVerdict{stored: true}
+			require.Equal(t, []uint64{1}, statusesFor(t, editor, 1), "the edit is stored and answered")
+			origin := <-origins
+
+			resolve := ygws.HoldResync(origin)
+			hpSend(t, editor, "room", tagSync, ygsync.EncodeUpdate(edit))
+			require.Eventually(t, func() bool {
+				owed, ready := ygws.PeerAnswersOwed(origin)
+				return owed == 2 && ready == 1
+			}, 5*time.Second, time.Millisecond, "the resend's answer is ready behind the held resync")
+
+			room := srv.GetDoc("room")
+			embedderText := room.GetText("embedder")
+			commit := func() {
+				room.Transact(func(txn *crdt.Transaction) { embedderText.Insert(txn, 0, "b", nil) }, unbuiltOrigin{})
+			}
+			if tc.unbuilt {
+				var once atomic.Bool
+				t.Cleanup(seam.Set("crdt.buildPhase2", func(origin any) {
+					if _, ok := origin.(unbuiltOrigin); ok && once.CompareAndSwap(false, true) {
+						panic("events not built")
+					}
+				}))
+				require.PanicsWithValue(t, "events not built", commit, "B's events were not built")
+			} else {
+				commit()
+				gate.waitStore(t)
+			}
+
+			resolve()
+			events, _ := syncEvents(t, editor, 2)
+			assert.Equal(t, []string{"step1", tc.want}, events, "the resync, then the answer owed behind it")
+			if !tc.unbuilt {
+				gate.release <- storeVerdict{stored: true}
+			}
 		})
 	}
 }
