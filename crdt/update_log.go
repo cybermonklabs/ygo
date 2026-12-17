@@ -6,8 +6,8 @@ import (
 	"sync"
 )
 
-// LoggedUpdate is one committed transaction's update, what it parked, and its
-// origin.
+// LoggedUpdate is one committed transaction's update, what it parked, its
+// origin, and whether its observers run.
 //
 // Update is the V1 update the transaction's OnUpdate observers are handed,
 // the very slice. Like Yjs's update event, it leaves out structs and
@@ -18,10 +18,18 @@ import (
 // is not called for it. A reader that keeps a copy of the document applies
 // Update and then Parked; one that only follows what integrated reads Update
 // alone.
+//
+// Unobserved is true for a transaction that changed the document but whose
+// observer events could not be built (a panic while they were built, which
+// Transact raises once the document is unlocked): it commits with no observer
+// phase, so no OnUpdate observer is handed Update, nor any other observer
+// called. A reader that waits for what an OnUpdate observer does with each
+// logged update (stores it, say) waits in vain for this one.
 type LoggedUpdate struct {
-	Update []byte
-	Parked []byte
-	Origin any
+	Update     []byte
+	Parked     []byte
+	Origin     any
+	Unobserved bool
 }
 
 // UpdateLog holds a document's committed transactions' updates in the order
@@ -60,10 +68,11 @@ type UpdateLog struct {
 // before it, whatever order the observers of concurrent transactions run in.
 // A transaction is logged exactly when OnUpdate observers are called for it,
 // panicking transactions included, with the very bytes those observers
-// receive, and what it parked beside them (LoggedUpdate); and also when it
-// parked something and changed nothing, so the log holds every struct and
-// deletion an apply kept. A transaction that changes nothing and parks
-// nothing is not logged, as OnUpdate is not called for it.
+// receive, and what it parked beside them (LoggedUpdate); when it parked
+// something and changed nothing, so the log holds every struct and deletion
+// an apply kept; and when it changed the document but its observer events
+// could not be built, marked Unobserved. A transaction that changes nothing
+// and parks nothing is not logged, as OnUpdate is not called for it.
 //
 // The first transaction to commit after the log opens also records d's
 // whole state as of just before that transaction: a V1 update, what
@@ -216,18 +225,19 @@ func parkedUpdate(d *Doc) []byte {
 }
 
 // appendUpdateLogs appends a committed transaction's update to every open
-// update log when logged is true, and forgets the closed logs at every
-// commit. collectAndEncodeLocked calls it under d.mu, so the logs receive
-// updates in commit order. A log still waiting for its base here (only when
-// encoding the base panicked) takes no update: its base, recorded by the next
-// commit, already holds this one.
-func (d *Doc) appendUpdateLogs(logged bool, update, parked []byte, origin any) {
+// update log when logged is true, marked unobserved when no observer will be
+// called for it, and forgets the closed logs at every commit.
+// collectAndEncodeLocked calls it under d.mu, so the logs receive updates in
+// commit order. A log still waiting for its base here (only when encoding the
+// base panicked) takes no update: its base, recorded by the next commit,
+// already holds this one.
+func (d *Doc) appendUpdateLogs(logged bool, update, parked []byte, origin any, unobserved bool) {
 	open := d.updateLogs[:0]
 	for _, l := range d.updateLogs {
 		l.mu.Lock()
 		if !l.closed {
 			if logged && !l.wantBase {
-				l.updates = append(l.updates, LoggedUpdate{Update: update, Parked: parked, Origin: origin})
+				l.updates = append(l.updates, LoggedUpdate{Update: update, Parked: parked, Origin: origin, Unobserved: unobserved})
 			}
 			open = append(open, l)
 		}

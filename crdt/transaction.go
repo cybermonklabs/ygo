@@ -96,6 +96,10 @@ type Transaction struct {
 	// refused marks a remote apply that failed before integrating, so the
 	// commit fires nothing.
 	refused bool
+	// observersDropped marks a transaction whose observer events could not be
+	// built (buildPhase2 panicked): it commits with no observer phase, so no
+	// observer is called for it (commitLocked), and the update logs say so.
+	observersDropped bool
 }
 
 // transactionParked is what one transaction parked, which a failed apply's

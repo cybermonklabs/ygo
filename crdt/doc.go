@@ -51,6 +51,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/reearth/ygo/internal/seam"
 )
 
 // ErrSubdocAlreadyIntegrated is raised when a Doc already embedded as a
@@ -1212,6 +1214,8 @@ func buildPhase2(d *Doc, txn *Transaction) func(update []byte) {
 	if txn.boundedApply != nil && txn.boundedApply.rolledBack || txn.refused {
 		return nil
 	}
+	// A test can make building the events panic here (internal/seam).
+	seam.Run("crdt.buildPhase2", txn.Origin)
 	// Snapshot per-type observer closures and deep-observer chains while the
 	// write lock is held. prepareFire copies each type's observer slice and
 	// builds the event struct, so concurrent Observe/Unobserve calls (which also
@@ -1358,9 +1362,11 @@ func callAll[T any](xs []T, fn func(T)) {
 // OnUpdate is called for, and every commit that parked something without
 // changing the document (an empty update beside its parked one, though
 // OnUpdate is not called for it). A commit that changes nothing and parks
-// nothing is not logged, as OnUpdate is not called for it. A remote apply
-// rolled back or refused logs nothing: the document is as it was before it.
-// Caller must hold d.mu.
+// nothing is not logged, as OnUpdate is not called for it. A commit whose
+// observer events could not be built changes the document with no observer
+// phase, so OnUpdate is not called for it either: it is logged, marked
+// unobserved (LoggedUpdate.Unobserved). A remote apply rolled back or refused
+// logs nothing: the document is as it was before it. Caller must hold d.mu.
 //
 // When an UndoManager is attached we skip auto-GC: undoing a deletion
 // re-inserts a COPY of the deleted item's content (applyStackItem →
@@ -1394,7 +1400,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 		txn.outcome.Integrated = update
 	}
 	if len(d.updateLogs) > 0 {
-		d.appendUpdateLogs(logged, encoded, parked, txn.Origin)
+		d.appendUpdateLogs(logged, encoded, parked, txn.Origin, changed && txn.observersDropped)
 	}
 	if txn.landed != nil {
 		*txn.landed = encodeTxnV1Locked(txn)
@@ -1410,12 +1416,17 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte) {
 // phase, whose update would be missing. Otherwise a panic while the events
 // are built (a type's prepareFire) is returned as built, for the caller to
 // raise once d.mu is released, with no observer phase; the GC, the encode and
-// the update logs still run, since the transaction's changes stand.
+// the update logs still run, since the transaction's changes stand, and the
+// logs mark the commit unobserved (Transaction.observersDropped), as they do
+// when a second panic in building the events is dropped.
 func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte), update []byte, cleanup bool, built any) {
 	func() {
 		defer func() {
-			if r := recover(); r != nil && !panicking {
-				built = r
+			if r := recover(); r != nil {
+				txn.observersDropped = true
+				if !panicking {
+					built = r
+				}
 			}
 		}()
 		phase2 = buildPhase2(d, txn)

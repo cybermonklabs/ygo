@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.25] — 2026-12-17
+
+### Added
+
+- **`crdt`: `LoggedUpdate.Unobserved`.** An update log marks a commit that
+  changed the document but whose observer events could not be built (a panic
+  while they were built, which `Transact` raises once the document is
+  unlocked): no observer is called for it, `OnUpdate` included.
+
+### Fixed
+
+- **`provider/websocket`: under `AnswerOnceStored`, a commit whose observer
+  events could not be built no longer stops a room's answers.** No `OnUpdate`
+  observer runs for such a commit, so the room's persistence never stores it,
+  yet the answers numbered it and waited for its store, so the room's peers
+  received no `SyncStatus` again. It is now settled at once, as not stored:
+  every later answer of the room instance is 0, as after a store that failed,
+  since the room holds content no store holds.
+
 ## [1.55.1-legion.24] — 2026-12-17
 
 ### Fixed

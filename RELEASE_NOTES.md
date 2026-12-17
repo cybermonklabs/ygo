@@ -1,3 +1,16 @@
+## v1.55.1-legion.25
+
+### AnswerOnceStored after a commit whose observer events could not be built
+
+A commit whose observer events could not be built (a panic while they were
+built, which `Transact` raises once the document is unlocked) still changes
+the document, but no observer runs for it, `OnUpdate` included, so the
+room's persistence never stores it. Under `AnswerOnceStored` the room waited
+for that store, and its peers got no `SyncStatus` again. The document's
+update log now marks such a commit (`crdt.LoggedUpdate.Unobserved`), and the
+room settles it at once, as not stored: every later answer of the room
+instance is 0, as after a store that failed, until the room is loaded again.
+
 ## v1.55.1-legion.24
 
 ### AnswerOnceStored answers a frame that only parks, and every frame after it
