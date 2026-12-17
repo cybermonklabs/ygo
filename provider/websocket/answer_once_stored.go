@@ -150,8 +150,8 @@ func (rs *roomStores) openLog(doc *crdt.Doc) {
 // whose observer events could not be built (crdt.LoggedUpdate.Unobserved) is
 // not handed to any observer either, the persistence's included, so no store
 // will hold what it changed: it is settled at once, as not stored, so every
-// answer the room instance sends from then on is 0, as after a store that
-// failed. The log's base is not wanted.
+// answer whose verdict the room instance reads from then on is 0, as after a
+// store that failed (roomStores). The log's base is not wanted.
 func (rs *roomStores) armLoggedLocked() {
 	if rs.log == nil {
 		return

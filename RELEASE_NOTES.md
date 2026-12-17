@@ -8,8 +8,9 @@ the document, but no observer runs for it, `OnUpdate` included, so the
 room's persistence never stores it. Under `AnswerOnceStored` the room waited
 for that store, and its peers got no `SyncStatus` again. The document's
 update log now marks such a commit (`crdt.LoggedUpdate.Unobserved`), and the
-room settles it at once, as not stored: every later answer of the room
-instance is 0, as after a store that failed, until the room is loaded again.
+room settles it at once, as not stored: every answer whose verdict the room
+instance reads after that, when the answer is decided or as it goes out, is 0,
+as after a store that failed, until the room is loaded again.
 
 ## v1.55.1-legion.24
 

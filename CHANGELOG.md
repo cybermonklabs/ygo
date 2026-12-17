@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   observer runs for such a commit, so the room's persistence never stores it,
   yet the answers numbered it and waited for its store, so the room's peers
   received no `SyncStatus` again. It is now settled at once, as not stored:
-  every later answer of the room instance is 0, as after a store that failed,
-  since the room holds content no store holds.
+  every answer whose verdict the room instance reads after that is 0, as after
+  a store that failed, since the room holds content no store holds.
 
 ## [1.55.1-legion.24] — 2026-12-17
 
