@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.24] — 2026-12-17
+
+### Fixed
+
+- **`provider/websocket`: under `AnswerOnceStored`, a frame that only parks
+  no longer stops a room's answers.** The document logs a commit that only
+  parked structs or deletions with an update that carries no change (the
+  empty V1 update), and calls no `OnUpdate` observer for it, so the room's
+  persistence never stores it. The answers numbered it all the same, and
+  every answer decided after it, that frame's own and every later frame's of
+  the room, waited for a store that never came: the room's peers received no
+  `SyncStatus` again. A logged commit whose update carries no struct and no
+  deletion is no longer numbered.
+
 ## [1.55.1-legion.23] — 2026-12-16
 
 ### Fixed

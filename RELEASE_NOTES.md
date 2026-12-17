@@ -1,3 +1,18 @@
+## v1.55.1-legion.24
+
+### AnswerOnceStored answers a frame that only parks, and every frame after it
+
+Under `AnswerOnceStored`, a frame whose apply only parked structs or
+deletions (they wait for content the room lacks) stopped the room's
+answers: that frame and every later frame of the room got no `SyncStatus`.
+The document logs such a commit with an update that carries no change, and
+calls no `OnUpdate` observer for it, so the room's persistence never stores
+it; the answers numbered it anyway and waited for its store. A logged commit
+whose update carries no struct and no deletion is no longer numbered. The
+frame that only parked is answered as a frame that commits nothing is: at
+once when no store is running, else with the verdict of the newest store
+still running. A frame after it waits for its own store, as before.
+
 ## v1.55.1-legion.23
 
 ### AnswerOnceStored waits for a commit whose observers have not run

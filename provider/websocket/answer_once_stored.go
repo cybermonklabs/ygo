@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/reearth/ygo/crdt"
+	"github.com/reearth/ygo/encoding"
 	ygsync "github.com/reearth/ygo/sync"
 )
 
@@ -130,17 +131,22 @@ func (rs *roomStores) openLog(doc *crdt.Doc) {
 	rs.log = doc.OpenUpdateLog()
 }
 
-// armLoggedLocked numbers (arms), with rs.mu held, every commit rs.log
-// holds, in commit order. A commit that only parked has an empty update,
-// which ygo stores nothing for and numbers nothing for, as no OnUpdate
-// observer is called for it. The log's base is not wanted.
+// armLoggedLocked numbers (arms), with rs.mu held, every commit rs.log holds
+// that a store will settle, in commit order. The log also holds commits that
+// changed nothing and only kept something aside, such as an apply that only
+// parked structs or deletions whose predecessors the document lacks, each
+// with an update that carries no change (crdt encodes it as the empty V1
+// update). No OnUpdate observer is called for such a commit, so the
+// persistence worker never stores it and nothing would settle it: numbered,
+// it would hold every later answer of the room for good. It is told by what
+// its update carries (changesNothing). The log's base is not wanted.
 func (rs *roomStores) armLoggedLocked() {
 	if rs.log == nil {
 		return
 	}
 	_, updates := rs.log.Drain()
 	for _, u := range updates {
-		if len(u.Update) == 0 {
+		if changesNothing(u.Update) {
 			continue
 		}
 		rs.numbered++
@@ -151,6 +157,52 @@ func (rs *roomStores) armLoggedLocked() {
 		rs.open[updateKey(u.Update)] = o
 		rs.queue = append(rs.queue, o)
 	}
+}
+
+// changesNothing reports whether update, a V1 update, carries no struct and
+// no deletion: none of its client groups holds a struct, and none of the
+// clients of its delete set holds a range. It reads only those counts and
+// stops at the first that is not zero, so an update that carries a change
+// costs the read of its first group's count. An update it cannot read counts
+// as one that changes something, whose answers wait rather than go out
+// before a store.
+func changesNothing(update []byte) bool {
+	if len(update) == 0 {
+		return true
+	}
+	dec := encoding.NewDecoder(update)
+	groups, err := dec.ReadVarUint()
+	if err != nil {
+		return false
+	}
+	for ; groups > 0; groups-- {
+		structs, err := dec.ReadVarUint()
+		if err != nil || structs > 0 {
+			return false
+		}
+		// The group's client, then its first clock.
+		if _, err := dec.ReadVarUint(); err != nil {
+			return false
+		}
+		if _, err := dec.ReadVarUint(); err != nil {
+			return false
+		}
+	}
+	clients, err := dec.ReadVarUint()
+	if err != nil {
+		return false
+	}
+	for ; clients > 0; clients-- {
+		// The client, then its number of ranges.
+		if _, err := dec.ReadVarUint(); err != nil {
+			return false
+		}
+		ranges, err := dec.ReadVarUint()
+		if err != nil || ranges > 0 {
+			return false
+		}
+	}
+	return !dec.HasContent()
 }
 
 // settle records whether update was stored and returns the answers it
