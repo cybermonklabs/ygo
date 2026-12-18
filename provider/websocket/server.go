@@ -817,10 +817,22 @@ func (s *Server) markIdleIfEmpty(r *room) {
 // Server.Authorize (issue #59). Additional per-connection settings can be added
 // here in a backward-compatible way.
 type ConnectionConfig struct {
-	// ReadOnly makes the peer receive broadcasts while its sync and awareness
-	// updates neither change the room nor reach other peers, and its awareness
-	// update gets an empty response.
+	// ReadOnly makes the peer receive broadcasts while its sync updates
+	// neither change the room nor reach other peers. Unless
+	// AwarenessWhileReadOnly is set, its awareness updates do not either, and
+	// each gets an empty response.
 	ReadOnly bool
+
+	// AwarenessWhileReadOnly applies only while ReadOnly is set. It applies
+	// and relays the peer's awareness updates as a read-write peer's are,
+	// under the same caps, and removes the peer's clients when it leaves, so
+	// a viewer's presence and cursor reach the room while its sync updates are
+	// still dropped and answered as ReadOnly says. @hocuspocus/server shares a
+	// read-only connection's awareness the same way. The zero value keeps
+	// ReadOnly's behaviour. The ConnectionConfig that OnTokenAuth or
+	// OnTokenAuthContext returns replaces the connection's, so a token answer
+	// without it turns it off.
+	AwarenessWhileReadOnly bool
 }
 
 // Server is a net/http-compatible WebSocket handler.
@@ -1021,8 +1033,9 @@ type Server struct {
 
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band
 	// Auth message (tag 2). A nil error accepts the connection and replies
-	// Authenticated (scope from the returned ConnectionConfig.ReadOnly, which
-	// replaces the one Authorize gave the connection); a non-nil error replies
+	// Authenticated (scope from the returned ConnectionConfig.ReadOnly; the
+	// returned ConnectionConfig, its AwarenessWhileReadOnly included, replaces
+	// the one Authorize gave the connection); a non-nil error replies
 	// PermissionDenied(err) and closes with WS 4401. When OnTokenAuth and
 	// OnTokenAuthContext are both nil, tag-2 frames are silently ignored
 	// (unchanged legacy behavior).
@@ -2139,7 +2152,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Authorize (issue #59) takes precedence over AuthFunc when both are set: it
 	// both accepts/rejects and reports per-connection config (read-only). AuthFunc
 	// grants read-write. Rejecting either way is a 401 before the upgrade.
-	var readOnly bool
+	var readOnly, awarenessWhileRO bool
 	switch {
 	case s.Authorize != nil:
 		cfg, ok := s.Authorize(r)
@@ -2147,7 +2160,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		readOnly = cfg.ReadOnly
+		readOnly, awarenessWhileRO = cfg.ReadOnly, cfg.AwarenessWhileReadOnly
 	case s.AuthFunc != nil:
 		if !s.AuthFunc(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -2236,6 +2249,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeBudget:       s.PeerWriteQueueBytes,
 		limiter:           s.newPeerLimiter(),
 		readOnly:          readOnly,
+		awarenessWhileRO:  awarenessWhileRO,
 		hocuspocusFraming: s.HocuspocusFraming,
 		ctx:               r.Context(),
 	}

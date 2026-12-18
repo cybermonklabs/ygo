@@ -38,6 +38,11 @@ type peer struct {
 	handshakeFrom uint64
 	handshakeTo   uint64
 	writeBudget   int64 // Server.PeerWriteQueueBytes when the peer connected
+	// awarenessWhileRO is ConnectionConfig.AwarenessWhileReadOnly. While
+	// readOnly is set, the peer's awareness is applied and relayed as a
+	// read-write peer's, instead of answered with the empty response. It is
+	// set with readOnly, and only the read loop reads it.
+	awarenessWhileRO bool
 	// needsResync is set (under wmu) when a broadcast is dropped because writeCh
 	// was full under SlowPeerResync. runWriter clears it and sends a full-state
 	// resync once the queue drains, so the peer converges without a reconnect.
@@ -112,8 +117,10 @@ func (p *peer) handleMessage(data []byte) {
 				"room", p.roomName, "err", err)
 			return
 		}
-		if p.readOnly {
-			// A viewer cannot change shared awareness, but its provider needs a reply to stay connected.
+		if p.readOnly && !p.awarenessWhileRO {
+			// A viewer cannot change shared awareness unless its connection keeps
+			// it (ConnectionConfig.AwarenessWhileReadOnly), but its provider needs
+			// a reply to stay connected.
 			p.write(readOnlyAwarenessResponse[:])
 			return
 		}
@@ -375,7 +382,7 @@ func (p *peer) handleAuth(dec *encoding.Decoder) {
 		return
 	}
 
-	p.readOnly = cfg.ReadOnly // safe: only read on this read-loop goroutine
+	p.readOnly, p.awarenessWhileRO = cfg.ReadOnly, cfg.AwarenessWhileReadOnly // safe: only read on this read-loop goroutine
 	scope := "read-write"
 	if cfg.ReadOnly {
 		scope = "readonly"
