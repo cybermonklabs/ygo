@@ -7,6 +7,7 @@ package websocket
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	"github.com/reearth/ygo/awareness"
 	"github.com/reearth/ygo/cluster"
@@ -35,10 +36,11 @@ type relayRoomLane struct {
 }
 
 // relayOriginSentinel is the concrete type of the origin value AttachRelay
-// stamps on every relay-injected doc/awareness change (see s.relaySentinel).
-// registerRelayObservers' echo guard compares an update's origin against this
-// value by == to tell "this arrived via the relay, don't re-publish it" apart
-// from "this is a local change, publish it".
+// stamps on every relay-injected awareness change (see s.relaySentinel), and
+// of the origin Inject applies each sync update with, one per call.
+// registerRelayObservers' echo guard tells a document change of this type
+// apart, "this arrived via the relay, don't re-publish it", from "this is a
+// local change, publish it".
 //
 // This type MUST stay a non-zero-size struct (the `_ byte` field is load-
 // bearing — do not remove it, and do not "simplify" this back to `struct{}`).
@@ -57,7 +59,12 @@ type relayRoomLane struct {
 // instance gets its own heap allocation) AND belt-and-braces it with a
 // distinct dynamic type, since `any` equality compares dynamic type before
 // value.
-type relayOriginSentinel struct{ _ byte }
+type relayOriginSentinel struct {
+	_ byte
+	// tooLarge is set when the room did not send the update Inject applied
+	// with this origin, for being longer than MaxUpdateBytes (roomFanout).
+	tooLarge atomic.Bool
+}
 
 // ErrRelayAlreadyAttached is returned by AttachRelay if a relay is already set.
 var ErrRelayAlreadyAttached = errors.New("ygo/websocket: relay already attached")
@@ -440,7 +447,7 @@ func (s *Server) registerRelayObservers(r *room, name string) {
 	relayLane := s.ensureRelayLane(name)
 
 	unsubDoc := r.doc.OnUpdate(func(update []byte, origin any) {
-		if origin == sentinel {
+		if _, relayed := origin.(*relayOriginSentinel); relayed {
 			return // echo guard: this change arrived via the relay
 		}
 		// Copy the update: the slice handed to OnUpdate observers may alias
@@ -733,9 +740,14 @@ func (s *Server) teardownRelayRoom(r *room, name string) {
 }
 
 // Inject applies a relay-delivered change with the sentinel origin so it is not
-// re-published, and fans it out to local peers itself, unless the room already
-// held all of a sync update; a sync update that fails partway fans out only
-// what it left in the room (crdt.ApplyUpdateV1Held).
+// re-published, and the room sends what a sync update committed to local
+// peers from its log, in the order it committed it (roomFanout): nothing when
+// the room already held all of the update, and only what the room kept of one
+// that fails partway (crdt.ApplyUpdateV1Held). Each call applies with an
+// origin of its own, which the room tells from an embedder's commits and the
+// relay from local changes. The room keeps an update whose frame would be
+// longer than MaxUpdateBytes but does not send it, and Inject then returns
+// ErrUpdateTooLarge, beside the apply's error when it failed partway.
 //
 // Inject auto-creates the room if it is not yet resident, so a node that has no
 // local peers for a room still materialises the converged state (matching how a
@@ -767,28 +779,25 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
-		landed, held, err := crdt.ApplyUpdateV1Held(rm.doc, in.Data, s.relaySentinel)
+		origin := &relayOriginSentinel{}
+		err = func() error {
+			defer rm.kickFanout()
+			_, _, err := crdt.ApplyUpdateV1Held(rm.doc, in.Data, origin)
+			return err
+		}()
 		if err != nil && updateStood(err) {
 			// Only the drain the room's apply check refused was taken back:
 			// the update stood, and goes out to local peers as an applied one.
 			s.log().Debug("relayed update stood; its drain was refused", "room", in.Room, "err", err)
 			err = nil
 		}
-		if err != nil || held {
-			// The room and its observers already hold landed, so local peers need it too.
-			if landed != nil {
-				if berr := s.broadcastUpdate(ctx, in.Room, landed, false); berr != nil {
-					return errors.Join(err, berr)
-				}
+		if origin.tooLarge.Load() {
+			if err == nil {
+				return ErrUpdateTooLarge
 			}
-			return err
+			return errors.Join(err, ErrUpdateTooLarge)
 		}
-		// Rebroadcast to locally-connected peers. broadcastUpdate re-validates
-		// and frames; it does not re-apply to the doc (already applied above).
-		// fireHook=false: OnInject governs LOCALLY-originated writes; firing it
-		// here could veto the fan-out after the doc was already mutated above,
-		// silently diverging this node from the cluster (FIX H).
-		return s.broadcastUpdate(ctx, in.Room, in.Data, false)
+		return err
 
 	case cluster.KindAwareness:
 		rm, _, err := s.getOrCreateRoom(ctx, in.Room)

@@ -35,6 +35,12 @@ type LoggedUpdate struct {
 	Origin     any
 	Note       any // the value returned by the commit note, or nil
 	Unobserved bool
+	// Drained is whether the commit is an apply of ApplyUpdateV1Outcome
+	// whose drain of the pending queue landed something
+	// (ApplyOutcome.Drained): the commit carries structs or deletions that
+	// an earlier apply parked, which the sender of this one lacks. It is
+	// false for every other commit.
+	Drained bool
 }
 
 // UpdateLog holds a document's committed transactions' updates in the order

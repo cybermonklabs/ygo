@@ -120,7 +120,7 @@ func (p *peer) handleMessage(data []byte) {
 			return
 		}
 		if subType != ygsync.MsgSyncStep1 {
-			p.applySyncUpdate(subType, update, payload)
+			p.applySyncUpdate(subType, update)
 			return
 		}
 		// Peer sent step-1 — answer with the room's state, through
@@ -186,7 +186,7 @@ func (p *peer) handleMessage(data []byte) {
 				"room", p.roomName)
 			return
 		}
-		p.applySyncUpdate(subType, update, payload)
+		p.applySyncUpdate(subType, update)
 
 	case msgStateless:
 		// Hocuspocus tag 5 (#55). Arbitrary out-of-band signal addressed
@@ -264,16 +264,16 @@ func (p *peer) handleMessage(data []byte) {
 
 // applySyncUpdate handles a SyncStep2 or Update (update, the sync payload's
 // content) that a peer sent under Sync (tag 0) or SyncReply (tag 4): it applies
-// the update to the room, through Server.OnPeerUpdate when one is set, and
-// broadcasts payload to the room's other peers once the room has applied it,
-// unless the room already held all of it. With Server.RelayIntegratedOnly it
-// broadcasts what the apply integrated instead (crdt.ApplyOutcome.Integrated),
-// when it integrated anything, and to the sender as well when the drain of
-// the room's pending queue landed something (crdt.ApplyOutcome.Drained): the
-// sender lacks what waited in the queue, which was relayed to nobody. A
-// read-only peer's update is neither applied nor broadcast (#59). An update
-// the hook refused is not broadcast, and the peer is then closed (see
-// PeerUpdateHook).
+// the update to the room, through Server.OnPeerUpdate when one is set, and the
+// room relays what the apply committed to the room's other peers, unless the
+// room already held all of it: everything the commit kept, what parked
+// included, and with Server.RelayIntegratedOnly only what the apply
+// integrated, when it integrated anything, and to the sender as well when the
+// drain of the room's pending queue landed something: the sender lacks what
+// waited in the queue, which was relayed to nobody. The relay goes out in the
+// order the room committed its updates (roomFanout). A read-only peer's
+// update is neither applied nor broadcast (#59). An update the hook refused is
+// not broadcast, and the peer is then closed (see PeerUpdateHook).
 //
 // On a connection using Hocuspocus framing it answers every such frame with
 // exactly one SyncStatus (tag 8), in the order the frames arrived, so a client
@@ -303,7 +303,7 @@ func (p *peer) handleMessage(data []byte) {
 // (a peer an in-band Auth made read-only can still be owed answers), and the
 // close of a peer whose update the hook refused goes out after them
 // (resolveAnswer).
-func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
+func (p *peer) applySyncUpdate(subType int, update []byte) {
 	if p.readOnly {
 		if p.hocuspocusFraming {
 			held := subType == ygsync.MsgSyncStep2 && !p.server.readOnlyStep2TooLong(update) && p.roomHolds(update)
@@ -323,16 +323,9 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	// commit, where the committer may hold what the worker waits on.
 	p.room.awaitPersistence()
 	applied, out, closeWith := p.applyPeerUpdate(update)
-	if applied {
-		switch {
-		case p.server.RelayIntegratedOnly:
-			if out.Integrated != nil {
-				p.broadcastUpdate(out.Integrated, !out.Drained)
-			}
-		case !out.Held:
-			p.broadcastSync(payload)
-		}
-	}
+	// The room's relays wait in its fan-out queue; a peer that sends faster
+	// than the room sends them waits here rather than grow the queue.
+	p.room.awaitFanout()
 	ok := applied && (!p.server.AnswerParkedNotApplied || !out.Parked)
 	if answer == nil {
 		// An immediate answer has no earlier answer to wait for, so the
@@ -364,15 +357,15 @@ func (s *Server) readOnlyStep2TooLong(update []byte) bool {
 // apply did with it: whether the room already held all of it, and, under
 // Server.RelayIntegratedOnly or Server.AnswerParkedNotApplied, what the
 // commit integrated and whether part of the update parked
-// (crdt.ApplyUpdateV1Outcome). When the apply fails after part of the update
-// integrated or parked, it broadcasts that part, and only that part, to the
-// room's other peers, so they hold what the room holds; under
-// RelayIntegratedOnly only what integrated, as the room's other peers are
-// sent nothing that parked, and to the sender as well when the apply's drain
-// landed something, as for an apply that stood. An update whose drain alone
-// was refused stood whole (updateStood), and its caller relays it as an
-// applied one.
+// (crdt.ApplyUpdateV1Outcome). What the apply committed, also when it failed
+// after part of the update integrated or parked, is relayed from the room's
+// log (roomFanout), so the room's other peers hold what the room holds.
+// applyToRoom drains that log as it returns, so its commit goes out also when
+// no update observer ran for it: the commit only parked, or an observer or
+// the apply panicked. An update whose drain alone was refused stood whole
+// (updateStood).
 func (p *peer) applyToRoom(update []byte) (crdt.ApplyOutcome, error) {
+	defer p.room.kickFanout()
 	var (
 		out crdt.ApplyOutcome
 		err error
@@ -381,15 +374,6 @@ func (p *peer) applyToRoom(update []byte) (crdt.ApplyOutcome, error) {
 		out, err = crdt.ApplyUpdateV1Outcome(p.room.doc, update, p)
 	} else {
 		out.Landed, out.Held, err = crdt.ApplyUpdateV1Held(p.room.doc, update, p)
-	}
-	if !updateStood(err) {
-		relay, excludeSelf := out.Landed, true
-		if p.server.RelayIntegratedOnly {
-			relay, excludeSelf = out.Integrated, !out.Drained
-		}
-		if relay != nil {
-			p.broadcastUpdate(relay, excludeSelf)
-		}
 	}
 	return out, err
 }
@@ -1114,20 +1098,6 @@ func (p *peer) sendAwareness(awMsg []byte) {
 	p.write(awarenessFrame(awMsg))
 }
 
-// broadcastSync sends a sync message to all OTHER peers in the room.
-func (p *peer) broadcastSync(syncMsg []byte) {
-	p.broadcast(encoding.EncodeBytes(func(enc *encoding.Encoder) {
-		enc.WriteVarUint(msgSync)
-		enc.WriteRaw(syncMsg)
-	}), true)
-}
-
-// broadcastUpdate sends update, a V1 update, as a sync Update message to the
-// room's peers, the sender too unless excludeSelf (syncUpdateFrame).
-func (p *peer) broadcastUpdate(update []byte, excludeSelf bool) {
-	p.broadcast(syncUpdateFrame(update), excludeSelf)
-}
-
 // syncUpdateFrame is the Sync frame (outer type 0) of an Update message
 // carrying update, built in one buffer of its exact length. A relayed update
 // can be as long as the frame its sender sent, and building it through
@@ -1159,7 +1129,24 @@ func (p *peer) broadcastAwareness(awMsg []byte) {
 }
 
 // broadcast enqueues data for delivery to peers in the room. If excludeSelf
-// is true, the calling peer is excluded.
+// is true, the calling peer is excluded. It sends awareness and a broadcast
+// Stateless message, which are not ordered with the room's document frames
+// (roomFanout).
+func (p *peer) broadcast(data []byte, excludeSelf bool) {
+	p.room.mu.Lock()
+	targets := make([]*peer, 0, len(p.room.peers))
+	for other := range p.room.peers {
+		targets = append(targets, other)
+	}
+	p.room.mu.Unlock()
+	exclude := p
+	if !excludeSelf {
+		exclude = nil
+	}
+	relayTo(targets, data, exclude)
+}
+
+// relayTo enqueues data for delivery to each of targets but exclude.
 //
 // When a target peer's writeCh is full (slow peer, dead connection, or
 // receiver lagging), the peer is disconnected rather than dropping the
@@ -1171,46 +1158,43 @@ func (p *peer) broadcastAwareness(awMsg []byte) {
 //
 // A target past Server.PeerWriteQueueBytes is closed before the frame cap is
 // checked (see enqueueLocked).
-func (p *peer) broadcast(data []byte, excludeSelf bool) {
-	p.room.mu.Lock()
-	targets := make([]*peer, 0, len(p.room.peers))
-	for other := range p.room.peers {
-		if excludeSelf && other == p {
-			continue
-		}
-		targets = append(targets, other)
-	}
-	p.room.mu.Unlock()
-
+func relayTo(targets []*peer, data []byte, exclude *peer) {
 	for _, other := range targets {
-		// Guard against sending to a closed channel: check p.closed under
-		// wmu before attempting the channel send. handleDisconnect sets closed
-		// under wmu before closing writeCh, so this is race-free. A closing
-		// peer is skipped too (closingLocked).
-		other.wmu.Lock()
-		if other.closed || other.queueClosed || other.closingLocked() {
-			other.wmu.Unlock()
-			continue
+		if other != exclude {
+			other.relay(data)
 		}
-		if full := other.enqueueLocked(data, "broadcast", false); full {
-			// Queue full.
-			if p.server.SlowPeerPolicy == SlowPeerResync {
-				// Drop this stale delta and flag an in-place resync; runWriter
-				// sends a full-state SyncStep2 once the queue drains, so the peer
-				// converges without a reconnect.
-				other.needsResync = true
-				p.server.log().Debug("peer write queue full; scheduling in-place resync",
-					"room", other.roomName,
-					"queueSize", cap(other.writeCh))
-			} else {
-				// Disconnect the slow peer; the read loop runs handleDisconnect.
-				p.server.log().Warn("peer write queue full; closing slow peer",
-					"room", other.roomName,
-					"queueSize", cap(other.writeCh))
-				other.closeQueueLocked()
-			}
+	}
+}
+
+// relay is relayTo for one target. wmu is released by a defer, so a panic
+// that a sender of the room's fan-out recovers leaves the peer usable.
+func (p *peer) relay(data []byte) {
+	// Guard against sending to a closed channel: check p.closed under
+	// wmu before attempting the channel send. handleDisconnect sets closed
+	// under wmu before closing writeCh, so this is race-free. A closing
+	// peer is skipped too (closingLocked).
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if p.closed || p.queueClosed || p.closingLocked() {
+		return
+	}
+	if full := p.enqueueLocked(data, "broadcast", false); full {
+		// Queue full.
+		if p.server.SlowPeerPolicy == SlowPeerResync {
+			// Drop this stale delta and flag an in-place resync; runWriter
+			// sends a full-state SyncStep2 once the queue drains, so the peer
+			// converges without a reconnect.
+			p.needsResync = true
+			p.server.log().Debug("peer write queue full; scheduling in-place resync",
+				"room", p.roomName,
+				"queueSize", cap(p.writeCh))
+		} else {
+			// Disconnect the slow peer; the read loop runs handleDisconnect.
+			p.server.log().Warn("peer write queue full; closing slow peer",
+				"room", p.roomName,
+				"queueSize", cap(p.writeCh))
+			p.closeQueueLocked()
 		}
-		other.wmu.Unlock()
 	}
 }
 
@@ -1224,8 +1208,8 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
+	defer p.wmu.Unlock()
 	p.writeLocked(data, false)
-	p.wmu.Unlock()
 }
 
 // writeLocked is write with wmu held, leaving handshake frames outside the

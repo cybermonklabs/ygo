@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 
 	"github.com/reearth/ygo/crdt"
 	"github.com/reearth/ygo/encoding"
@@ -94,7 +94,7 @@ type StatelessHook func(info StatelessInfo)
 // applyOriginSentinel is the concrete type of the private per-call origin
 // Server.Apply stamps on its own transaction. Apply's doc.OnUpdate observer
 // compares an update's origin against ITS OWN instance of this type by == to
-// capture only the update(s) its own transact() calls produced — not a
+// note only the update(s) its own transact() calls produced — not a
 // concurrent relay injection or peer write landing on the same room.
 //
 // This type MUST stay a non-zero-size struct (the `_ byte` field is load-
@@ -110,7 +110,12 @@ type StatelessHook func(info StatelessInfo)
 // could be captured into the delta Apply returns to its caller, since `o !=
 // origin` below failed to exclude it. Distinct non-zero-size named types
 // for the two sentinels close both gaps structurally.
-type applyOriginSentinel struct{ _ byte }
+type applyOriginSentinel struct {
+	_ byte
+	// tooLarge is set when the room did not send a frame of this Apply's
+	// commits, for being longer than MaxUpdateBytes (roomFanout).
+	tooLarge atomic.Bool
+}
 
 // Error sentinels returned by BroadcastUpdate, Apply, and CloseRoom.
 // Callers should compare with errors.Is rather than ==.
@@ -174,23 +179,16 @@ func (s *Server) effectiveMaxUpdateBytes() int {
 // parks every item that depends on that state, and the room's document, which
 // holds that state, enforces MaxPendingItems when it applies the update.
 //
-// Peer write failures during fan-out do not produce an error: writes
-// are dispatched in goroutines with a per-write deadline
-// (Server.PeerWriteTimeout), matching the existing peer-broadcast path. A
-// slow peer cannot block the broadcast to other peers.
+// Peer write failures during fan-out do not produce an error: the update is
+// queued for each peer's writer, which writes it with a per-write deadline
+// (Server.PeerWriteTimeout), so a slow peer cannot block the broadcast to
+// other peers.
+//
+// The update goes out after the room's frames for every update the room
+// committed before the call (roomFanout), possibly after BroadcastUpdate
+// returns. An update the caller applied to the room's document before the
+// call is ordered by the call, not by that commit.
 func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte) error {
-	return s.broadcastUpdate(ctx, room, update, true)
-}
-
-// broadcastUpdate is the implementation behind BroadcastUpdate. fireHook
-// controls whether the OnInject policy hook runs: public BroadcastUpdate (and
-// thus all existing callers) passes true, preserving the documented behaviour.
-// The relay Inject path passes false: an inbound relay update has already been
-// applied to the local doc, so letting OnInject veto the fan-out would mutate
-// this node's doc while peers never receive it — silently diverging this node
-// from the cluster (FIX H). OnInject is for LOCALLY-originated server writes
-// (rate limits / content policy), not for replaying remote cluster traffic.
-func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte, fireHook bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -209,12 +207,12 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	// malformed, peers would reject them anyway; catching at the
 	// server boundary surfaces caller bugs eagerly. This is the bundled
 	// stores' check, with no pending cap: the room's document has already
-	// applied the update (callers apply first, and Inject applies before it
-	// rebroadcasts), so refusing here would only keep it from the peers.
+	// applied the update (callers apply first), so refusing here would only
+	// keep it from the peers.
 	if err := updatecheck.ValidateV1(update); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidUpdate, err)
 	}
-	if fireHook && s.OnInject != nil {
+	if s.OnInject != nil {
 		if err := s.OnInject(ctx, InjectInfo{
 			Room:       room,
 			Op:         OpBroadcastUpdate,
@@ -229,34 +227,29 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	if !ok {
 		return ErrRoomNotFound
 	}
-	// Gate on the room's load barrier (#182). For the public BroadcastUpdate path
-	// this waits until the off-lock load finished; for the relay Inject path the
-	// room was already obtained via getOrCreateRoom (ready closed), so this is a
-	// no-op. A room whose load failed was removed from s.rooms and is treated as
-	// not found. The wait holds no lock, so it cannot stall other rooms.
+	// Gate on the room's load barrier (#182): wait until the off-lock load
+	// finished. A room whose load failed was removed from s.rooms and is
+	// treated as not found. The wait holds no lock, so it cannot stall other
+	// rooms.
 	<-rm.ready
 	if rm.loadErr != nil {
 		return ErrRoomNotFound
 	}
-	rm.mu.Lock()
-	targets := make([]*peer, 0, len(rm.peers))
-	for p := range rm.peers {
-		targets = append(targets, p)
-	}
-	rm.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data := encodeBroadcastWire(update)
-	for _, p := range targets {
-		p.write(data)
-	}
+	rm.post(encodeBroadcastWire(update))
 	return nil
 }
 
 // Apply auto-creates the room if needed, runs fn with a bound transact
-// helper, captures the update(s) produced by fn's transaction(s), and
-// fans the result out to all connected peers.
+// helper, and checks the update(s) produced by fn's transaction(s). The room
+// sends those commits to all connected peers from its log, in the order it
+// committed them (roomFanout): one frame for each run of fn's commits that
+// one drain of the log takes. Apply drains the log once fn returns, so the
+// commits go out as one frame unless a drain while fn runs takes some of them
+// first: another commit's, an apply's or Inject's returning, or a
+// BroadcastUpdate.
 //
 // fn MUST call transact() to mutate the doc. Calls to doc.GetText,
 // doc.GetMap, doc.GetXmlFragment, etc. must happen OUTSIDE transact():
@@ -269,10 +262,9 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 // fn must not spawn goroutines that call transact after fn returns.
 // Any such late transact invocation will commit to the doc (the
 // origin is still recognized by the private OnUpdate listener until
-// the deferred unsub fires) but its delta will not be captured or
-// broadcast — Apply's captured-snapshot happens immediately after
-// fn returns. The doc state will drift from live peers in the same
-// way an unapplied BroadcastUpdate does.
+// the deferred unsub fires) but its delta will not be captured —
+// Apply's captured-snapshot happens immediately after fn returns. The
+// room sends it to peers with the next drain of its log.
 //
 // ctx bounds the wait for an existing room's load. When Apply creates the
 // room, an adapter that implements PersistenceAdapterLoadContext loads it with
@@ -288,10 +280,13 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 // IMPORTANT: ErrUpdateTooLarge is post-hoc. The size check runs after
 // the transaction commits and after persistence has enqueued the
 // update. On this error the server's doc reflects fn's mutation and
-// the update IS persisted, but peers do NOT see it. This creates the
-// same divergence hazard as a BroadcastUpdate without ApplyUpdateV1.
-// Callers who set MaxUpdateBytes should size-bound fn's effects
-// explicitly or prepare to reconcile via a sync step 1/2 exchange.
+// the update IS persisted, but peers do NOT see all of it: the room
+// sends no frame whose updates are together longer than MaxUpdateBytes,
+// and Apply returns ErrUpdateTooLarge exactly when it held back one of
+// the frames of fn's commits. A frame of them that fit was sent. This
+// creates the same divergence hazard as a BroadcastUpdate without
+// ApplyUpdateV1. Callers who set MaxUpdateBytes should size-bound fn's
+// effects explicitly or prepare to reconcile via a sync step 1/2 exchange.
 //
 // NOTE: a panic inside fn propagates to the caller. The OnUpdate
 // subscription is cleaned up via defer, so no listener leaks. Starting
@@ -340,21 +335,13 @@ func (s *Server) Apply(
 	defer s.markIdleIfEmpty(rm)
 
 	origin := &applyOriginSentinel{}
-	var (
-		captured   [][]byte
-		capturedMu sync.Mutex
-	)
-	unsub := rm.doc.OnUpdate(func(update []byte, o any) {
-		if o != origin {
-			return
+	// changed is set from any goroutine fn's transact runs on: fn may spawn
+	// one that calls transact concurrently with the main fn body.
+	var changed atomic.Bool
+	unsub := rm.doc.OnUpdate(func(_ []byte, o any) {
+		if o == origin {
+			changed.Store(true)
 		}
-		// Mutex guards against the (unusual but legal) case where fn
-		// spawns a goroutine that calls transact() concurrently with
-		// the main fn body. Also guards against deep-observer chains
-		// that re-enter transact.
-		capturedMu.Lock()
-		captured = append(captured, update)
-		capturedMu.Unlock()
 	})
 	defer unsub()
 
@@ -362,96 +349,23 @@ func (s *Server) Apply(
 		rm.doc.Transact(inner, origin)
 	}
 
-	// NOTE: the fan-out logic below is near-identical to the normal-path
-	// fan-out later in this function. The two paths diverge only in error
-	// handling: the normal path returns ErrNoChanges / ErrUpdateTooLarge /
-	// wrapped MergeUpdatesV1 errors to the caller, while fan() silently
-	// best-efforts these (no caller to return to on the panic path).
-	// Keep the two in sync — a divergence in size check, merge logic,
-	// target snapshot, or encodeBroadcastWire use would mean peers see
-	// different framing between normal and panic paths.
-	// fan broadcasts whatever has been captured so far to all connected peers.
-	// Called on both the normal path and the panic path so partial-state
-	// mutations are always propagated (matching the godoc contract).
-	fan := func() {
-		capturedMu.Lock()
-		capturedCopy := make([][]byte, len(captured))
-		copy(capturedCopy, captured)
-		capturedMu.Unlock()
-
-		if len(capturedCopy) == 0 {
-			return
-		}
-		var merged []byte
-		if len(capturedCopy) == 1 {
-			merged = capturedCopy[0]
-		} else {
-			m, mergeErr := crdt.MergeUpdatesV1(capturedCopy...)
-			if mergeErr != nil {
-				return // best-effort on panic path
-			}
-			merged = m
-		}
-		if len(merged) > s.effectiveMaxUpdateBytes() {
-			return // size-limit: skip fan-out (same as ErrUpdateTooLarge on normal path)
-		}
-		rm.mu.Lock()
-		targets := make([]*peer, 0, len(rm.peers))
-		for p := range rm.peers {
-			targets = append(targets, p)
-		}
-		rm.mu.Unlock()
-		data := encodeBroadcastWire(merged)
-		for _, p := range targets {
-			p.write(data)
-		}
-	}
-
-	// On panic: broadcast partial state, then re-raise so the caller
-	// receives the original panic value.
+	// The room sends fn's commits from its log (roomFanout), also those made
+	// before fn panicked; draining it here sends them now, and decides
+	// whether each frame of them is too long.
 	var fnPanic any
 	func() {
 		defer func() { fnPanic = recover() }()
 		fn(rm.doc, transact)
 	}()
+	rm.kickFanout()
 	if fnPanic != nil {
-		fan()
 		panic(fnPanic)
 	}
-
-	capturedMu.Lock()
-	capturedCopy := make([][]byte, len(captured))
-	copy(capturedCopy, captured)
-	capturedMu.Unlock()
-
-	if len(capturedCopy) == 0 {
+	if !changed.Load() {
 		return ErrNoChanges
 	}
-
-	var merged []byte
-	if len(capturedCopy) == 1 {
-		merged = capturedCopy[0]
-	} else {
-		m, err := crdt.MergeUpdatesV1(capturedCopy...)
-		if err != nil {
-			return fmt.Errorf("ygo/websocket: merging captured updates: %w", err)
-		}
-		merged = m
-	}
-	if len(merged) > s.effectiveMaxUpdateBytes() {
+	if origin.tooLarge.Load() {
 		return ErrUpdateTooLarge
-	}
-
-	rm.mu.Lock()
-	targets := make([]*peer, 0, len(rm.peers))
-	for p := range rm.peers {
-		targets = append(targets, p)
-	}
-	rm.mu.Unlock()
-
-	data := encodeBroadcastWire(merged)
-	for _, p := range targets {
-		p.write(data)
 	}
 	return nil
 }

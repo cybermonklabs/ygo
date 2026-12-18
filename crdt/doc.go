@@ -1721,7 +1721,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
-		d.appendUpdateLogs(logged, LoggedUpdate{Update: encoded, Parked: parked, Guarded: guarded, Origin: txn.Origin, Note: note, Unobserved: changed && txn.observersDropped})
+		d.appendUpdateLogs(logged, LoggedUpdate{Update: encoded, Parked: parked, Guarded: guarded, Origin: txn.Origin, Note: note, Unobserved: changed && txn.observersDropped, Drained: txn.outcome != nil && txn.outcome.Drained})
 	}
 	return update, notePanic
 }

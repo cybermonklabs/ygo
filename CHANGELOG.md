@@ -5,6 +5,72 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.26] — 2026-12-18
+
+### Added
+
+- **`crdt`: `LoggedUpdate.Drained`.** A logged commit of `ApplyUpdateV1Outcome`
+  says whether its drain of the pending queue landed something
+  (`ApplyOutcome.Drained`), so a reader of the log knows that the commit
+  carries content its sender lacks.
+
+### Fixed
+
+- **`provider/websocket`: a room's peers receive its updates in the order the
+  room committed them.** A peer's update was relayed after its apply by a
+  loop over the room's peers that held no room lock, so the relays of two
+  updates could interleave. A relay that paused after reaching some peers was
+  overtaken at the others by the relay of a later update, which could build
+  on the first. A guarded landing reached every peer before the relay of the
+  commit that supplied its predecessor, and `Apply` and `Inject` relayed only
+  once their call returned. Each room now opens a `crdt.UpdateLog` and sends
+  every commit's frame from it, in commit order, as soon as any goroutine
+  drains the log: a peer's update to the other peers (and to the sender under
+  `RelayIntegratedOnly` when its drain landed something), an injected update,
+  `Apply`'s commits and a guarded landing to every peer, an embedder's own
+  commits to nobody. `BroadcastUpdate` goes out after every commit logged
+  before the call. No apply waits for another, one goroutine sends a room's
+  frames at a time, and queueing never waits on a socket; a full queue is
+  handled as before. A committed update whose apply panics is now relayed.
+
+### Changed
+
+- **`provider/websocket`: relays and their timing.**
+  - Without `RelayIntegratedOnly`, a peer's relay carries the room's
+    encoding of what its commit kept, parked and guarded parts included, as
+    one Update message, instead of the client's sync message. A peer's
+    SyncStep2 is relayed as an Update, so `OnPeerSend` sees `PeerSendUpdate`
+    for it where it saw `PeerSendSyncStep2`.
+  - A commit an embedder makes with a peer's origin (`PeerUpdateInfo.Origin`)
+    is relayed to the room's other peers, as that peer's update is; before,
+    it went nowhere.
+  - Under `RelayIntegratedOnly`, `Inject` sends what the room integrated, not
+    the parked part of the update; that part goes out with the commit that
+    lands it.
+  - `OnPeerUpdate`'s `apply`, `BroadcastUpdate`, `Apply` and `Inject` can
+    return before their frame is queued; another peer's read loop or the
+    room's sender goroutine queues it, and `OnPeerSend` runs there. A
+    sender's SyncStatus can then reach it before the relay of what its own
+    apply drained.
+  - A `transact` call made after `Apply`'s `fn` returned goes out with the
+    next drain of the room's log, which in a quiet room can be much later.
+  - `Apply` sends its commits as one frame for each run of them that one
+    drain of the room's log takes, and returns `ErrUpdateTooLarge` exactly
+    when one of those frames was longer than `MaxUpdateBytes` and was not
+    sent; it no longer returns an error for merging its updates.
+  - `Inject` returns `ErrUpdateTooLarge` exactly when the room did not send
+    the frame of what it kept, measured on that frame, joined with the
+    apply's error when the apply failed partway. After a committed apply it
+    no longer returns `ErrInvalidUpdate`, `ErrRoomNotFound`,
+    `ErrServerShutdown` or a context error, and the update is always sent.
+  - A room's frames are sent by one goroutine at a time: an `OnPeerSend`
+    call that does not return at once holds up every frame of the room
+    behind it. The room's queue is bounded as one peer's write queue is
+    (`PeerWriteQueueSize` frames, and `PeerWriteQueueBytes` when set): past
+    that, a peer's read loop waits after its apply until the room's sender
+    takes the queue. `Apply`, `Inject`, `BroadcastUpdate` and document
+    observers do not wait.
+
 ## [1.55.1-legion.25] — 2026-12-17
 
 Fork release: v1.55.1-legion.24 with two fixes, one of which adds a `crdt`

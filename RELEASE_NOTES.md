@@ -1,3 +1,93 @@
+## v1.55.1-legion.26
+
+### A room's peers receive its updates in the order the room committed them
+
+The room relayed a peer's update after the apply, in a loop over its peers
+that held no room lock. A relay that paused after reaching some peers was
+overtaken at the others by the relay of a later update. When the later
+update built on the first, because a peer received the first and edited
+after it, those other peers received an update before its predecessor. A
+guarded landing reached every peer before the relay of the commit that
+supplied its predecessor, since the landing runs inside that commit's apply.
+`Apply` and `Inject` sent their frame only once the call returned, so an
+update committed later could go out first.
+
+Each room now opens a `crdt.UpdateLog`. The document appends to it under its
+own lock, so its order is the commit order. Whoever drains the log, the
+room's update observer or an apply as it returns, turns each commit into its
+frame at once, chosen by the commit's origin, and queues it behind every
+frame queued before:
+
+- a peer's update goes to every other peer, and under `RelayIntegratedOnly`
+  to the sender as well when its apply's drain landed something (the new
+  `crdt.LoggedUpdate.Drained`);
+- an update `Inject` applied, `Apply`'s commits and a guarded landing go to
+  every peer;
+- an embedder's own commits go nowhere, as before.
+
+`BroadcastUpdate` goes out after every commit logged before the call. No
+frame waits for the apply that made it, so a slow observer of one commit
+holds up no other peer's updates. One goroutine sends a room's frames at a
+time: the goroutine that finds none sending sends the batch it took, and
+frames queued meanwhile go to a sender goroutine that runs until the queue is
+empty. The sender merges and frames the updates, so a committer only queues
+them. A panic while one frame is built or sent is recovered and logged, and
+loses only that frame. Queueing never waits on a socket, and a full queue is
+handled as before, `SlowPeerPolicy` for a relay and a close for a direct send.
+
+What changes for an embedder:
+
+- Without `RelayIntegratedOnly`, a peer's relay carries the room's encoding
+  of what the commit kept, what parked and what was guarded included, as one
+  Update message, instead of the client's sync message. For a single
+  client's update this is usually the same bytes. A peer's SyncStep2 is
+  relayed as an Update, so `OnPeerSend` sees `PeerSendUpdate` for it.
+- A commit an embedder makes with a peer's origin (`PeerUpdateInfo.Origin`)
+  is relayed to the room's other peers, as that peer's update is. Before, it
+  went nowhere.
+- Under `RelayIntegratedOnly`, `Inject` sends what the room integrated, not
+  the parked part of the update; that part goes out with the commit that
+  lands it.
+- `OnPeerUpdate`'s `apply`, `BroadcastUpdate`, `Apply` and `Inject` can
+  return before their frame is queued, and a relay can be queued by another
+  goroutine: another peer's read loop, the room's sender goroutine, or a
+  goroutine whose commit ran an update observer. `OnPeerSend` runs there. A
+  sender's SyncStatus can then reach it before the relay of what its own
+  apply drained.
+- One goroutine sends a room's frames, so an `OnPeerSend` call that does not
+  return at once holds up every frame of the room behind it.
+- The room's queue is bounded as one peer's write queue is:
+  `PeerWriteQueueSize` frames, and `PeerWriteQueueBytes` when set. Past
+  that, a peer's read loop waits after its apply until the room's sender
+  takes the queue, as it once waited for its own relay. `Apply`, `Inject`,
+  `BroadcastUpdate` and document observers do not wait, and can grow the
+  queue past the bound.
+- An update whose apply panics after its commit is relayed; it was dropped.
+- `Apply` sends its commits as one frame for each run of them that one drain
+  of the room's log takes: one frame unless a commit, an apply returning or
+  a `BroadcastUpdate` drains the log while `fn` runs. It returns
+  `ErrUpdateTooLarge` exactly when one of those frames was longer than
+  `MaxUpdateBytes` and was not sent. A `transact` call made after `fn`
+  returned goes out with the next drain, which in a quiet room can be much
+  later.
+- Each `Inject` call applies with a relay origin of its own, also with no
+  relay attached, so its update is relayed in commit order. It returns
+  `ErrUpdateTooLarge` exactly when the room did not send the frame of what
+  it kept, measured on that frame, joined with the apply's error when the
+  apply failed partway. After a committed apply it no longer returns
+  `ErrInvalidUpdate`, `ErrRoomNotFound`, `ErrServerShutdown` or a context
+  error, and the update is always sent.
+- Every room keeps an update log: a room's first commit encodes the
+  document's state once (the log's base, which is dropped), each commit that
+  parks encodes what it parked, and a room with no persistence now encodes
+  each commit's update.
+
+Awareness and broadcast Stateless messages are not ordered with document
+updates, as before. An update an embedder applies to the room's document and
+then passes to `BroadcastUpdate` is ordered by the call, not by its commit.
+With a cluster relay attached, the outbound publish still runs in an update
+observer, so a node can publish two close commits in either order.
+
 ## v1.55.1-legion.25
 
 This fork release is v1.55.1-legion.24 with two fixes for a commit whose
