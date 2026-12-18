@@ -8,10 +8,12 @@ presence and cursor reach nobody. `ConnectionConfig.AwarenessWhileReadOnly`
 applies only while `ReadOnly` is set: the peer's awareness updates are then
 applied and relayed as a read-write peer's are, under the same caps, and its
 clients are removed when it leaves. Its sync updates are still dropped and
-answered as before. A read-only connection to @hocuspocus/server shares
-awareness the same way. `Authorize` sets the field at the upgrade; the
-`ConnectionConfig` that `OnTokenAuth` or `OnTokenAuthContext` returns
-replaces it, so a token answer without it turns it off. A server that does
+answered as before. Like a read-write peer, such a viewer can also update or
+remove the presence of another connection's clients. A read-only connection
+to @hocuspocus/server shares awareness the same way. `Authorize` sets the
+field at the upgrade; the `ConnectionConfig` that `OnTokenAuth` or
+`OnTokenAuthContext` returns replaces it, so a token answer without it turns
+it off. A server that does
 not set it behaves exactly as before. There are no wire format changes.
 
 ## v1.55.1-sami.11

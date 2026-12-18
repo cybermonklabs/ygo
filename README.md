@@ -623,7 +623,7 @@ server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
 }
 ```
 
-To keep a read-only peer's presence, also set `AwarenessWhileReadOnly`. It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as above. A read-only connection to Hocuspocus shares awareness the same way. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off.
+To keep a read-only peer's presence, also set `AwarenessWhileReadOnly`. It applies only while `ReadOnly` is set: the peer's awareness updates are then applied and relayed as a read-write peer's are, under the same caps, so a viewer's cursor reaches the other peers, while its sync updates are still dropped and answered as [Hocuspocus sync status](#hocuspocus-sync-status) says for a read-only connection. A read-only connection to Hocuspocus shares awareness the same way. Like a read-write peer, such a viewer can also update or remove the presence of another connection's awareness clients. `OnTokenAuth` and `OnTokenAuthContext` can set it too: the `ConnectionConfig` they return replaces the one `Authorize` gave, so a token answer without it turns it off.
 
 ```go
 return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true

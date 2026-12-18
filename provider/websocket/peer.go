@@ -51,7 +51,7 @@ type peer struct {
 	closeCode         int           // #104: WS close code queued via enqueueClose (0 = none)
 	closeReason       string        // #104: WS close reason accompanying closeCode
 	limiter           *rate.Limiter // per-peer inbound-message rate limiter; nil = unlimited (#51)
-	readOnly          bool          // sync updates and awareness do not change the room; awareness gets an empty response
+	readOnly          bool          // sync updates do not change the room; nor does awareness, which gets an empty response, unless awarenessWhileRO
 	hocuspocusFraming bool          // #104: docName-prefixed framing for this connection
 	inputClosed       atomic.Bool   // set before the server closes, or starts to close, the connection while the read loop runs; the read loop drops input from then on
 	// ctx is the request context ServeHTTP served this connection on, which

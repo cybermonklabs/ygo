@@ -827,11 +827,13 @@ type ConnectionConfig struct {
 	// and relays the peer's awareness updates as a read-write peer's are,
 	// under the same caps, and removes the peer's clients when it leaves, so
 	// a viewer's presence and cursor reach the room while its sync updates are
-	// still dropped and answered as ReadOnly says. @hocuspocus/server shares a
-	// read-only connection's awareness the same way. The zero value keeps
-	// ReadOnly's behaviour. The ConnectionConfig that OnTokenAuth or
-	// OnTokenAuthContext returns replaces the connection's, so a token answer
-	// without it turns it off.
+	// still dropped and answered as ReadOnly says. Like a read-write peer, the
+	// viewer can then also update or remove the awareness state of another
+	// connection's clients. @hocuspocus/server shares a read-only
+	// connection's awareness the same way. The zero value keeps ReadOnly's
+	// behaviour. The ConnectionConfig that OnTokenAuth or OnTokenAuthContext
+	// returns replaces the connection's, so a token answer without it turns it
+	// off.
 	AwarenessWhileReadOnly bool
 }
 
