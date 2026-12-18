@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 
 	"github.com/reearth/ygo/crdt"
 	"github.com/reearth/ygo/encoding"
@@ -94,7 +94,7 @@ type StatelessHook func(info StatelessInfo)
 // applyOriginSentinel is the concrete type of the private per-call origin
 // Server.Apply stamps on its own transaction. Apply's doc.OnUpdate observer
 // compares an update's origin against ITS OWN instance of this type by == to
-// capture only the update(s) its own transact() calls produced — not a
+// note only the update(s) its own transact() calls produced — not a
 // concurrent relay injection or peer write landing on the same room.
 //
 // This type MUST stay a non-zero-size struct (the `_ byte` field is load-
@@ -110,7 +110,12 @@ type StatelessHook func(info StatelessInfo)
 // could be captured into the delta Apply returns to its caller, since `o !=
 // origin` below failed to exclude it. Distinct non-zero-size named types
 // for the two sentinels close both gaps structurally.
-type applyOriginSentinel struct{ _ byte }
+type applyOriginSentinel struct {
+	_ byte
+	// tooLarge is set when the room did not send a frame of this Apply's
+	// commits, for being longer than MaxUpdateBytes (roomFanout).
+	tooLarge atomic.Bool
+}
 
 // Error sentinels returned by BroadcastUpdate, Apply, and CloseRoom.
 // Callers should compare with errors.Is rather than ==.
@@ -240,8 +245,11 @@ func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte
 // Apply auto-creates the room if needed, runs fn with a bound transact
 // helper, and checks the update(s) produced by fn's transaction(s). The room
 // sends those commits to all connected peers from its log, in the order it
-// committed them (roomFanout): one frame for fn's commits when nothing else
-// commits between them, and otherwise one frame for each run of them.
+// committed them (roomFanout): one frame for each run of fn's commits that
+// one drain of the log takes. Apply drains the log once fn returns, so the
+// commits go out as one frame unless a drain while fn runs takes some of them
+// first: another commit's, an apply's or Inject's returning, or a
+// BroadcastUpdate.
 //
 // fn MUST call transact() to mutate the doc. Calls to doc.GetText,
 // doc.GetMap, doc.GetXmlFragment, etc. must happen OUTSIDE transact():
@@ -272,13 +280,13 @@ func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte
 // IMPORTANT: ErrUpdateTooLarge is post-hoc. The size check runs after
 // the transaction commits and after persistence has enqueued the
 // update. On this error the server's doc reflects fn's mutation and
-// the update IS persisted, but peers do NOT see it: the room sends no
-// frame of Apply's commits longer than MaxUpdateBytes. When another
-// commit lands between fn's commits, each run of them is checked on its
-// own. This creates the
-// same divergence hazard as a BroadcastUpdate without ApplyUpdateV1.
-// Callers who set MaxUpdateBytes should size-bound fn's effects
-// explicitly or prepare to reconcile via a sync step 1/2 exchange.
+// the update IS persisted, but peers do NOT see all of it: the room
+// sends no frame whose updates are together longer than MaxUpdateBytes,
+// and Apply returns ErrUpdateTooLarge exactly when it held back one of
+// the frames of fn's commits. A frame of them that fit was sent. This
+// creates the same divergence hazard as a BroadcastUpdate without
+// ApplyUpdateV1. Callers who set MaxUpdateBytes should size-bound fn's
+// effects explicitly or prepare to reconcile via a sync step 1/2 exchange.
 //
 // NOTE: a panic inside fn propagates to the caller. The OnUpdate
 // subscription is cleaned up via defer, so no listener leaks. Starting
@@ -327,21 +335,13 @@ func (s *Server) Apply(
 	defer s.markIdleIfEmpty(rm)
 
 	origin := &applyOriginSentinel{}
-	var (
-		captured   [][]byte
-		capturedMu sync.Mutex
-	)
-	unsub := rm.doc.OnUpdate(func(update []byte, o any) {
-		if o != origin {
-			return
+	// changed is set from any goroutine fn's transact runs on: fn may spawn
+	// one that calls transact concurrently with the main fn body.
+	var changed atomic.Bool
+	unsub := rm.doc.OnUpdate(func(_ []byte, o any) {
+		if o == origin {
+			changed.Store(true)
 		}
-		// Mutex guards against the (unusual but legal) case where fn
-		// spawns a goroutine that calls transact() concurrently with
-		// the main fn body. Also guards against deep-observer chains
-		// that re-enter transact.
-		capturedMu.Lock()
-		captured = append(captured, update)
-		capturedMu.Unlock()
 	})
 	defer unsub()
 
@@ -350,7 +350,8 @@ func (s *Server) Apply(
 	}
 
 	// The room sends fn's commits from its log (roomFanout), also those made
-	// before fn panicked; draining it here sends them now.
+	// before fn panicked; draining it here sends them now, and decides
+	// whether each frame of them is too long.
 	var fnPanic any
 	func() {
 		defer func() { fnPanic = recover() }()
@@ -360,27 +361,10 @@ func (s *Server) Apply(
 	if fnPanic != nil {
 		panic(fnPanic)
 	}
-
-	capturedMu.Lock()
-	capturedCopy := make([][]byte, len(captured))
-	copy(capturedCopy, captured)
-	capturedMu.Unlock()
-
-	if len(capturedCopy) == 0 {
+	if !changed.Load() {
 		return ErrNoChanges
 	}
-
-	var merged []byte
-	if len(capturedCopy) == 1 {
-		merged = capturedCopy[0]
-	} else {
-		m, err := crdt.MergeUpdatesV1(capturedCopy...)
-		if err != nil {
-			return fmt.Errorf("ygo/websocket: merging captured updates: %w", err)
-		}
-		merged = m
-	}
-	if len(merged) > s.effectiveMaxUpdateBytes() {
+	if origin.tooLarge.Load() {
 		return ErrUpdateTooLarge
 	}
 	return nil

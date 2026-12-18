@@ -1,7 +1,9 @@
 package websocket
 
 import (
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 
 	"github.com/reearth/ygo/crdt"
 )
@@ -12,12 +14,12 @@ import (
 //
 // The frames come from a document log (crdt.UpdateLog), which the document
 // appends to under its own lock, so the log's order is the commit order.
-// Whoever drains the log turns each commit into its frame at once, chosen by
-// the commit's origin (drainFanoutLocked), and queues it behind every frame
-// queued before; frames are sent from the head of the queue, each to every
-// target. A frame is made from the commit alone, so nothing waits for the
-// apply that made it: a commit is sent once any goroutine drains the log
-// after it, its own update observer or another apply's.
+// Whoever drains the log queues each commit's updates at once, chosen by the
+// commit's origin (drainFanoutLocked), behind every frame queued before;
+// frames are built and sent from the head of the queue, each to every target.
+// A frame is made from the commit alone, so nothing waits for the apply that
+// made it: a commit is sent once any goroutine drains the log after it, its
+// own update observer or another apply's.
 //
 // One goroutine sends a room's frames at a time, so they reach each peer's
 // write queue in order. The goroutine that finds no sender running sends the
@@ -25,34 +27,59 @@ import (
 // goroutine that runs until the queue is empty (sendBatch). Sending never
 // waits on a socket: a frame goes into a peer's write queue, and a full queue
 // is handled as the frame's path handles it (relayTo for a peer's update,
-// peer.write otherwise).
+// peer.write otherwise). An OnPeerSend call that does not return at once
+// holds up every frame of the room behind it.
+//
+// The queue is bounded as one peer's write queue is, by its frame count and,
+// when Server.PeerWriteQueueBytes is set, by its bytes: past that, a peer's
+// read loop waits after its apply until the sender takes the queue
+// (awaitFanout), as it waited for its own relay before. Server.Apply,
+// Server.Inject, Server.BroadcastUpdate and document observers do not wait,
+// so they can grow the queue past its bound.
 type roomFanout struct {
 	server *Server
+	room   string
 	mu     sync.Mutex
+	// cond wakes the read loops waiting in awaitFanout; its L is &mu.
+	cond sync.Cond
 	// log is the room's document's commits, in commit order, not yet drained.
 	log *crdt.UpdateLog
-	// queue is the frames not yet taken by a sender; spare is the backing
-	// array of the last batch sent, kept so a steady stream does not
-	// allocate.
-	queue   []fanoutFrame
-	spare   []fanoutFrame
-	sending bool
+	// queue is the frames not yet taken by a sender, and queuedBytes their
+	// length; spare is the backing array of the last batch sent, kept so a
+	// steady stream does not allocate.
+	queue       []fanoutFrame
+	queuedBytes int64
+	spare       []fanoutFrame
+	sending     bool
 }
 
 // fanoutFrame is one frame for the room's peers.
 type fanoutFrame struct {
-	data    []byte
-	exclude *peer // the peer the frame is not sent to, nil for none
-	relay   bool  // sent as a relay (relayTo), else as a direct send (peer.write)
+	// updates is the V1 updates the frame carries as one Update message,
+	// merged by the sender when there are several; nil when framed is set.
+	updates [][]byte
+	framed  []byte // a frame ready to send
+	exclude *peer  // the peer the frame is not sent to, nil for none
+	relay   bool   // sent as a relay (relayTo), else as a direct send (peer.write)
+}
+
+// size is the frame's length before it is framed.
+func (fr *fanoutFrame) size() int64 {
+	n := int64(len(fr.framed))
+	for _, u := range fr.updates {
+		n += int64(len(u))
+	}
+	return n
 }
 
 // openFanout starts the room's fan-out before the room is handed out: from
 // here on every commit is logged. Its update observer drains the log after
 // each commit that changes the document, except one of Server.Apply, whose
-// commits Apply drains once its callback returns so that they go out as one
-// frame when nothing commits between them (drainFanoutLocked).
-func (r *room) openFanout(s *Server) {
-	r.fanout.server = s
+// commits Apply drains once its callback returns, so that they go out as one
+// frame unless another drain takes some of them first (drainFanoutLocked).
+func (r *room) openFanout(s *Server, name string) {
+	r.fanout.server, r.fanout.room = s, name
+	r.fanout.cond.L = &r.fanout.mu
 	r.fanout.log = r.doc.OpenUpdateLog()
 	r.doc.OnUpdate(func(_ []byte, origin any) {
 		if _, apply := origin.(*applyOriginSentinel); apply {
@@ -76,6 +103,27 @@ func (r *room) post(frame []byte) {
 	r.fanoutWith(frame)
 }
 
+// awaitFanout waits, for a peer's read loop after its apply, while a sender
+// is running and the queue is past its bound (roomFanout).
+func (r *room) awaitFanout() {
+	f := &r.fanout
+	if f.cond.L == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for f.sending && f.overBoundLocked() {
+		f.cond.Wait()
+	}
+}
+
+func (f *roomFanout) overBoundLocked() bool {
+	if len(f.queue) > f.server.peerWriteQueueSize() {
+		return true
+	}
+	return f.server.PeerWriteQueueBytes > 0 && f.queuedBytes > f.server.PeerWriteQueueBytes
+}
+
 // fanoutWith drains the log, queues posted when it is not nil, and sends the
 // queue unless a sender is running, which then sends it.
 func (r *room) fanoutWith(posted []byte) {
@@ -97,19 +145,25 @@ func (r *room) takeFanout(posted []byte) []fanoutFrame {
 	defer f.mu.Unlock()
 	r.drainFanoutLocked()
 	if posted != nil {
-		f.queue = append(f.queue, fanoutFrame{data: posted})
+		f.queueLocked(fanoutFrame{framed: posted})
 	}
 	if f.sending || len(f.queue) == 0 {
 		return nil
 	}
 	f.sending = true
-	return r.takeBatchLocked()
+	return f.takeBatchLocked()
 }
 
-func (r *room) takeBatchLocked() []fanoutFrame {
-	f := &r.fanout
+func (f *roomFanout) queueLocked(fr fanoutFrame) {
+	f.queuedBytes += fr.size()
+	f.queue = append(f.queue, fr)
+}
+
+func (f *roomFanout) takeBatchLocked() []fanoutFrame {
 	batch := f.queue
 	f.queue, f.spare = f.spare[:0], nil
+	f.queuedBytes = 0
+	f.cond.Broadcast()
 	return batch
 }
 
@@ -122,22 +176,21 @@ func (r *room) sendBatches(batch []fanoutFrame) {
 
 // sendBatch sends batch, which its caller took with sending set, and returns
 // the frames queued meanwhile, keeping sending set, or nil once there are
-// none, clearing it. A panic while sending clears it too, so the next drain
-// sends what is queued.
+// none, clearing it.
 func (r *room) sendBatch(batch []fanoutFrame) (next []fanoutFrame) {
 	f := &r.fanout
-	sent := false
 	defer func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		clear(batch)
 		f.spare = batch[:0]
-		if !sent || len(f.queue) == 0 {
+		if len(f.queue) == 0 {
 			f.sending = false
+			f.cond.Broadcast()
 			next = nil
 			return
 		}
-		next = r.takeBatchLocked()
+		next = f.takeBatchLocked()
 	}()
 	r.mu.Lock()
 	targets := make([]*peer, 0, len(r.peers))
@@ -145,22 +198,54 @@ func (r *room) sendBatch(batch []fanoutFrame) (next []fanoutFrame) {
 		targets = append(targets, p)
 	}
 	r.mu.Unlock()
-	for _, frame := range batch {
-		if frame.relay {
-			relayTo(targets, frame.data, frame.exclude)
-			continue
-		}
-		for _, p := range targets {
-			if p != frame.exclude {
-				p.write(frame.data)
-			}
-		}
+	for i := range batch {
+		r.sendFrame(targets, &batch[i])
 	}
-	sent = true
 	return nil
 }
 
-// drainFanoutLocked queues the frame of each commit logged since the last
+// sendFrame builds fr and queues it for targets. A panic while it does is
+// logged, and loses only this frame, or what of it targets had not been
+// given.
+func (r *room) sendFrame(targets []*peer, fr *fanoutFrame) {
+	defer func() {
+		if v := recover(); v != nil {
+			r.fanout.server.log().Error("room fan-out frame panicked; dropped",
+				"room", r.fanout.room,
+				"panic", v,
+				"stack", string(debug.Stack()))
+		}
+	}()
+	switch {
+	case fr.framed != nil:
+		deliver(targets, fr.framed, fr)
+	case len(fr.updates) == 1:
+		deliver(targets, syncUpdateFrame(fr.updates[0]), fr)
+	default:
+		merged, err := crdt.MergeUpdatesV1(fr.updates...)
+		if err != nil {
+			for _, u := range fr.updates {
+				deliver(targets, syncUpdateFrame(u), fr)
+			}
+			return
+		}
+		deliver(targets, syncUpdateFrame(merged), fr)
+	}
+}
+
+func deliver(targets []*peer, data []byte, fr *fanoutFrame) {
+	if fr.relay {
+		relayTo(targets, data, fr.exclude)
+		return
+	}
+	for _, p := range targets {
+		if p != fr.exclude {
+			p.write(data)
+		}
+	}
+}
+
+// drainFanoutLocked queues the updates of each commit logged since the last
 // drain, in commit order, by its origin:
 //
 //   - a peer's update goes to every other peer as a relay, and to the sender
@@ -169,8 +254,7 @@ func (r *room) sendBatch(batch []fanoutFrame) (next []fanoutFrame) {
 //     the pending queue, which was relayed to nobody;
 //   - an update Server.Inject applied goes to every peer;
 //   - Server.Apply's commits go to every peer, one frame for each run of
-//     commits of one Apply call with nothing committed between them, unless
-//     that frame is longer than MaxUpdateBytes (Apply's ErrUpdateTooLarge);
+//     commits of one Apply call that one drain takes;
 //   - a guarded landing's commit goes to every peer: the sender of its
 //     predecessor and the original sender both need it, and the commit also
 //     carries the ordinary parked work the landing unblocked;
@@ -178,8 +262,10 @@ func (r *room) sendBatch(batch []fanoutFrame) (next []fanoutFrame) {
 //
 // A peer's or an injected update carries what the commit integrated under
 // RelayIntegratedOnly, and otherwise everything the commit kept, what parked
-// and what was guarded included (relayData). The log's base is not wanted.
-// f.mu must be held.
+// and what was guarded included (relayParts). An injected update or a run of
+// Apply's commits whose updates are together longer than MaxUpdateBytes is
+// not sent, and its call's origin records that, so the call returns
+// ErrUpdateTooLarge. The log's base is not wanted. f.mu must be held.
 func (r *room) drainFanoutLocked() {
 	f := &r.fanout
 	if f.log == nil {
@@ -194,38 +280,40 @@ func (r *room) drainFanoutLocked() {
 			if f.server.RelayIntegratedOnly && u.Drained {
 				exclude = nil
 			}
-			f.queueRelay(u, exclude)
+			if parts := f.relayParts(u); parts != nil {
+				f.queueLocked(fanoutFrame{updates: parts, exclude: exclude, relay: true})
+			}
 		case *relayOriginSentinel:
-			for _, data := range f.relayData(u) {
-				f.queueDirect(data)
+			if parts := f.relayParts(u); parts != nil {
+				f.queueCappedLocked(parts, &origin.tooLarge)
 			}
 		case *applyOriginSentinel:
 			j := i + 1
 			for j < len(logged) && logged[j].Origin == u.Origin {
 				j++
 			}
-			f.queueApply(logged[i:j])
+			var parts [][]byte
+			for _, a := range logged[i:j] {
+				if !changesNothing(a.Update) {
+					parts = append(parts, a.Update)
+				}
+			}
+			if parts != nil {
+				f.queueCappedLocked(parts, &origin.tooLarge)
+			}
 			i = j - 1
 		case *crdt.GuardedLanding:
 			if origin != nil && !changesNothing(u.Update) {
-				f.queue = append(f.queue, fanoutFrame{data: syncUpdateFrame(u.Update)})
+				f.queueLocked(fanoutFrame{updates: [][]byte{u.Update}})
 			}
 		}
 	}
 }
 
-// queueRelay queues the relay of u, a peer's update, to every peer but
-// exclude, if it carries anything (relayData).
-func (f *roomFanout) queueRelay(u crdt.LoggedUpdate, exclude *peer) {
-	for _, data := range f.relayData(u) {
-		f.queue = append(f.queue, fanoutFrame{data: syncUpdateFrame(data), exclude: exclude, relay: true})
-	}
-}
-
-// relayData is what the relay of u carries: what it integrated under
+// relayParts is what the relay of u carries: what it integrated under
 // Server.RelayIntegratedOnly, and otherwise what it integrated, parked and
-// guarded, as one update. Should those not merge, each goes as it is.
-func (f *roomFanout) relayData(u crdt.LoggedUpdate) [][]byte {
+// guarded, which the sender merges into one update; nil when that is nothing.
+func (f *roomFanout) relayParts(u crdt.LoggedUpdate) [][]byte {
 	if f.server.RelayIntegratedOnly {
 		if changesNothing(u.Update) {
 			return nil
@@ -242,47 +330,17 @@ func (f *roomFanout) relayData(u crdt.LoggedUpdate) [][]byte {
 	if u.Guarded != nil {
 		parts = append(parts, u.Guarded)
 	}
-	if len(parts) > 1 {
-		if merged, err := crdt.MergeUpdatesV1(parts...); err == nil {
-			return [][]byte{merged}
-		}
-	}
 	return parts
 }
 
-// queueApply queues one frame for run, the commits of one Server.Apply call
-// with nothing committed between them.
-func (f *roomFanout) queueApply(run []crdt.LoggedUpdate) {
-	var updates [][]byte
-	for _, u := range run {
-		if !changesNothing(u.Update) {
-			updates = append(updates, u.Update)
-		}
-	}
-	var data []byte
-	switch len(updates) {
-	case 0:
-		return
-	case 1:
-		data = updates[0]
-	default:
-		merged, err := crdt.MergeUpdatesV1(updates...)
-		if err != nil {
-			for _, u := range updates {
-				f.queueDirect(u)
-			}
-			return
-		}
-		data = merged
-	}
-	f.queueDirect(data)
-}
-
-// queueDirect queues update for every peer as a direct send, unless it is
-// longer than MaxUpdateBytes.
-func (f *roomFanout) queueDirect(update []byte) {
-	if len(update) > f.server.effectiveMaxUpdateBytes() {
+// queueCappedLocked queues parts as one frame for every peer as a direct
+// send, unless they are together longer than MaxUpdateBytes: then it queues
+// nothing and sets tooLarge.
+func (f *roomFanout) queueCappedLocked(parts [][]byte, tooLarge *atomic.Bool) {
+	fr := fanoutFrame{updates: parts}
+	if fr.size() > int64(f.server.effectiveMaxUpdateBytes()) {
+		tooLarge.Store(true)
 		return
 	}
-	f.queue = append(f.queue, fanoutFrame{data: syncUpdateFrame(update)})
+	f.queueLocked(fr)
 }

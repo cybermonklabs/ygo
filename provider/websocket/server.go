@@ -2423,7 +2423,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if s.relay != nil {
 		s.registerRelayObservers(r, name)
 	}
-	r.openFanout(s)
+	r.openFanout(s, name)
 	if hook := s.OnRoomReady; hook != nil {
 		s.safeHook("OnRoomReady", func() { hook(name, r.doc) })
 	}

@@ -323,6 +323,9 @@ func (p *peer) applySyncUpdate(subType int, update []byte) {
 	// commit, where the committer may hold what the worker waits on.
 	p.room.awaitPersistence()
 	applied, out, closeWith := p.applyPeerUpdate(update)
+	// The room's relays wait in its fan-out queue; a peer that sends faster
+	// than the room sends them waits here rather than grow the queue.
+	p.room.awaitFanout()
 	ok := applied && (!p.server.AnswerParkedNotApplied || !out.Parked)
 	if answer == nil {
 		// An immediate answer has no earlier answer to wait for, so the
@@ -1157,37 +1160,41 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 // checked (see enqueueLocked).
 func relayTo(targets []*peer, data []byte, exclude *peer) {
 	for _, other := range targets {
-		if other == exclude {
-			continue
+		if other != exclude {
+			other.relay(data)
 		}
-		// Guard against sending to a closed channel: check p.closed under
-		// wmu before attempting the channel send. handleDisconnect sets closed
-		// under wmu before closing writeCh, so this is race-free. A closing
-		// peer is skipped too (closingLocked).
-		other.wmu.Lock()
-		if other.closed || other.queueClosed || other.closingLocked() {
-			other.wmu.Unlock()
-			continue
+	}
+}
+
+// relay is relayTo for one target. wmu is released by a defer, so a panic
+// that a sender of the room's fan-out recovers leaves the peer usable.
+func (p *peer) relay(data []byte) {
+	// Guard against sending to a closed channel: check p.closed under
+	// wmu before attempting the channel send. handleDisconnect sets closed
+	// under wmu before closing writeCh, so this is race-free. A closing
+	// peer is skipped too (closingLocked).
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if p.closed || p.queueClosed || p.closingLocked() {
+		return
+	}
+	if full := p.enqueueLocked(data, "broadcast", false); full {
+		// Queue full.
+		if p.server.SlowPeerPolicy == SlowPeerResync {
+			// Drop this stale delta and flag an in-place resync; runWriter
+			// sends a full-state SyncStep2 once the queue drains, so the peer
+			// converges without a reconnect.
+			p.needsResync = true
+			p.server.log().Debug("peer write queue full; scheduling in-place resync",
+				"room", p.roomName,
+				"queueSize", cap(p.writeCh))
+		} else {
+			// Disconnect the slow peer; the read loop runs handleDisconnect.
+			p.server.log().Warn("peer write queue full; closing slow peer",
+				"room", p.roomName,
+				"queueSize", cap(p.writeCh))
+			p.closeQueueLocked()
 		}
-		if full := other.enqueueLocked(data, "broadcast", false); full {
-			// Queue full.
-			if other.server.SlowPeerPolicy == SlowPeerResync {
-				// Drop this stale delta and flag an in-place resync; runWriter
-				// sends a full-state SyncStep2 once the queue drains, so the peer
-				// converges without a reconnect.
-				other.needsResync = true
-				other.server.log().Debug("peer write queue full; scheduling in-place resync",
-					"room", other.roomName,
-					"queueSize", cap(other.writeCh))
-			} else {
-				// Disconnect the slow peer; the read loop runs handleDisconnect.
-				other.server.log().Warn("peer write queue full; closing slow peer",
-					"room", other.roomName,
-					"queueSize", cap(other.writeCh))
-				other.closeQueueLocked()
-			}
-		}
-		other.wmu.Unlock()
 	}
 }
 
@@ -1201,8 +1208,8 @@ func relayTo(targets []*peer, data []byte, exclude *peer) {
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
+	defer p.wmu.Unlock()
 	p.writeLocked(data, false)
-	p.wmu.Unlock()
 }
 
 // writeLocked is write with wmu held, leaving handshake frames outside the

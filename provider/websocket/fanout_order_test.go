@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -499,4 +500,112 @@ func TestFanout_TheSenderGetsWhatItsCommitDrainedWhileItsApplyIsHeld(t *testing.
 	texts := textsUntil(t, h.conns["b"], h.docs["b"], "abcd")
 	free()
 	assert.Equal(t, "abcd", texts[len(texts)-1], "B receives its own commit's relay with A's landed text")
+}
+
+// applyDocFrames applies to doc every document frame conn is sent before the
+// Pong that answers a Ping.
+func applyDocFrames(t *testing.T, conn *gws.Conn, doc *crdt.Doc) {
+	t.Helper()
+	for _, f := range framesBeforePong(t, conn) {
+		if f.document() {
+			_, err := ygsync.ApplySyncMessage(doc, f.body, nil)
+			require.NoError(t, err)
+		}
+	}
+}
+
+// Apply returns ErrUpdateTooLarge exactly when the room held back a frame of
+// its commits for being longer than MaxUpdateBytes. A BroadcastUpdate inside
+// fn drains the room's log, so fn's commits before and after it go out as two
+// frames, each measured on its own.
+func TestFanout_AnApplyIsTooLargeOnlyWhenAFrameOfItIsHeldBack(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second int // the characters each transact inserts
+		tooLarge      bool
+	}{
+		{name: "each frame fits, both together would not", first: 60, second: 60},
+		{name: "the second frame does not fit", first: 5, second: 200, tooLarge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := ygws.NewServer()
+			srv.MaxUpdateBytes = 100
+			ts := httptest.NewServer(srv)
+			t.Cleanup(ts.Close)
+			watcherDoc := crdt.New(crdt.WithClientID(20))
+			watcher := joinRoom(t, ts, watcherDoc)
+			bDoc := crdt.New(crdt.WithClientID(50))
+			bText := bDoc.GetText("b")
+			bDoc.Transact(func(txn *crdt.Transaction) { bText.Insert(txn, 0, "b", nil) })
+			b := crdt.EncodeStateAsUpdateV1(bDoc, nil)
+
+			err := srv.Apply(context.Background(), "room", func(doc *crdt.Doc, transact func(func(*crdt.Transaction))) {
+				txt := doc.GetText("t")
+				transact(func(txn *crdt.Transaction) { txt.Insert(txn, 0, strings.Repeat("x", tc.first), nil) })
+				require.NoError(t, crdt.ApplyUpdateV1(doc, b, "embedder"))
+				require.NoError(t, srv.BroadcastUpdate(context.Background(), "room", b))
+				transact(func(txn *crdt.Transaction) { txt.Insert(txn, tc.first, strings.Repeat("y", tc.second), nil) })
+			})
+			applyDocFrames(t, watcher, watcherDoc)
+			want := strings.Repeat("x", tc.first) + strings.Repeat("y", tc.second)
+			if tc.tooLarge {
+				assert.ErrorIs(t, err, ygws.ErrUpdateTooLarge)
+				want = strings.Repeat("x", tc.first)
+			} else {
+				assert.NoError(t, err, "every frame of fn's commits was sent")
+			}
+			assert.Equal(t, want, watcherDoc.GetText("t").ToString(), "the watcher holds the frames that fit")
+			assert.Equal(t, "b", watcherDoc.GetText("b").ToString())
+		})
+	}
+}
+
+// Inject returns ErrUpdateTooLarge exactly when the room held back the frame
+// of what it kept, measured as that frame is: an update long only for what
+// the room held already goes out, and the part a failed apply kept that is
+// too long to send is reported beside the apply's error.
+func TestFanout_AnInjectIsTooLargeOnlyWhenItsFrameIsHeldBack(t *testing.T) {
+	setup := func(t *testing.T) (*ygws.Server, *gws.Conn, *crdt.Doc) {
+		srv := ygws.NewServer()
+		srv.MaxUpdateBytes = 100
+		ts := httptest.NewServer(srv)
+		t.Cleanup(ts.Close)
+		watcherDoc := crdt.New(crdt.WithClientID(20))
+		return srv, joinRoom(t, ts, watcherDoc), watcherDoc
+	}
+	inject := func(srv *ygws.Server, data []byte) error {
+		return srv.Inject(context.Background(), cluster.Inbound{Room: "room", Kind: cluster.KindSync, Data: data})
+	}
+
+	t.Run("the room held most of it", func(t *testing.T) {
+		srv, watcher, watcherDoc := setup(t)
+		d := crdt.New(crdt.WithClientID(60))
+		require.NoError(t, inject(srv, textEdit(d, strings.Repeat("a", 80))))
+		textEdit(d, strings.Repeat("b", 30))
+		whole := crdt.EncodeStateAsUpdateV1(d, nil)
+		require.Greater(t, len(whole), srv.MaxUpdateBytes, "the update as sent is too long")
+		assert.NoError(t, inject(srv, whole), "what the room kept of it fits, and goes out")
+		applyDocFrames(t, watcher, watcherDoc)
+		assert.Equal(t, strings.Repeat("a", 80)+strings.Repeat("b", 30), watcherDoc.GetText("t").ToString())
+	})
+
+	t.Run("a failed apply kept a part too long to send", func(t *testing.T) {
+		srv, watcher, watcherDoc := setup(t)
+		d := crdt.New(crdt.WithClientID(1))
+		text := d.GetText("t")
+		d.Transact(func(txn *crdt.Transaction) { text.Insert(txn, 0, "hello", nil) })
+		require.NoError(t, inject(srv, crdt.EncodeStateAsUpdateV1(d, nil)))
+		sv := d.StateVector()
+		d.Transact(func(txn *crdt.Transaction) {
+			text.Insert(txn, 5, strings.Repeat("z", 200), nil)
+			text.Delete(txn, 1, 2)
+		})
+		whole := crdt.EncodeStateAsUpdateV1(d, sv)
+		err := inject(srv, whole[:len(whole)-1]) // its struct integrates, then its delete set fails to decode
+		require.ErrorIs(t, err, ygws.ErrUpdateTooLarge)
+		assert.NotEqual(t, ygws.ErrUpdateTooLarge, err, "the apply's own error is kept beside it")
+		assert.Equal(t, 205, srv.GetDoc("room").GetText("t").Len(), "the room keeps the part that integrated")
+		applyDocFrames(t, watcher, watcherDoc)
+		assert.Equal(t, "hello", watcherDoc.GetText("t").ToString(), "the part is not sent")
+	})
 }
