@@ -46,7 +46,9 @@ type PeerUpdateInfo struct {
 // since by then the peer has been answered and the update would reach no other
 // peer. The hook runs on the peer's read loop, so the peer's next frame waits
 // for it. apply takes the document's write lock, so calling it inside
-// info.Doc.Transact deadlocks the room.
+// info.Doc.Transact deadlocks the room. What apply commits goes to the room's
+// other peers from the room's log, in the order the room committed it,
+// possibly before apply returns, and whatever the hook returns after.
 //
 // A hook that refuses the update — returns without apply having applied it,
 // or panics before that — closes the peer: with the code and reason of a

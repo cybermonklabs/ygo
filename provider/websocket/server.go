@@ -715,6 +715,9 @@ type room struct {
 	doc       *crdt.Doc
 	awareness *awareness.Awareness
 	peers     map[*peer]struct{}
+	// fanout sends the room's document frames to its peers in the order the
+	// room committed them (roomFanout).
+	fanout roomFanout
 	// stores is, under Server.AnswerOnceStored, this room instance's record
 	// of the stores of its commits, which the peers' answers wait for
 	// (armStore, noteStored).
@@ -2420,7 +2423,7 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	if s.relay != nil {
 		s.registerRelayObservers(r, name)
 	}
-	s.observeGuardedLandings(r)
+	r.openFanout(s)
 	if hook := s.OnRoomReady; hook != nil {
 		s.safeHook("OnRoomReady", func() { hook(name, r.doc) })
 	}

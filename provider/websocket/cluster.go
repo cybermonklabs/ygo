@@ -59,6 +59,11 @@ type relayRoomLane struct {
 // value.
 type relayOriginSentinel struct{ _ byte }
 
+// unattachedRelayOrigin is the origin Inject applies a sync update with when
+// no relay is attached, so that the room's fan-out sends it as an injected
+// update rather than skipping it as an embedder's commit (roomFanout).
+var unattachedRelayOrigin any = &relayOriginSentinel{}
+
 // ErrRelayAlreadyAttached is returned by AttachRelay if a relay is already set.
 var ErrRelayAlreadyAttached = errors.New("ygo/websocket: relay already attached")
 
@@ -733,9 +738,12 @@ func (s *Server) teardownRelayRoom(r *room, name string) {
 }
 
 // Inject applies a relay-delivered change with the sentinel origin so it is not
-// re-published, and fans it out to local peers itself, unless the room already
-// held all of a sync update; a sync update that fails partway fans out only
-// what it left in the room (crdt.ApplyUpdateV1Held).
+// re-published, and the room sends what a sync update committed to local
+// peers from its log, in the order it committed it (roomFanout): nothing when
+// the room already held all of the update, and only what the room kept of one
+// that fails partway (crdt.ApplyUpdateV1Held). With no relay attached it
+// applies with an origin of the same kind, which the room also tells from an
+// embedder's own commits.
 //
 // Inject auto-creates the room if it is not yet resident, so a node that has no
 // local peers for a room still materialises the converged state (matching how a
@@ -767,28 +775,23 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		rm.clearIdle() // #183: relay activity mutates immediately; no registration delay.
 		// see markIdleIfEmpty
 		defer s.markIdleIfEmpty(rm)
-		landed, held, err := crdt.ApplyUpdateV1Held(rm.doc, in.Data, s.relaySentinel)
+		origin := s.relaySentinel
+		if origin == nil {
+			origin = unattachedRelayOrigin
+		}
+		defer rm.kickFanout()
+		_, held, err := crdt.ApplyUpdateV1Held(rm.doc, in.Data, origin)
 		if err != nil && updateStood(err) {
 			// Only the drain the room's apply check refused was taken back:
 			// the update stood, and goes out to local peers as an applied one.
 			s.log().Debug("relayed update stood; its drain was refused", "room", in.Room, "err", err)
 			err = nil
 		}
-		if err != nil || held {
-			// The room and its observers already hold landed, so local peers need it too.
-			if landed != nil {
-				if berr := s.broadcastUpdate(ctx, in.Room, landed, false); berr != nil {
-					return errors.Join(err, berr)
-				}
-			}
-			return err
+		if err == nil && !held && len(in.Data) > s.effectiveMaxUpdateBytes() {
+			// The room keeps it, but does not send a frame this long.
+			return ErrUpdateTooLarge
 		}
-		// Rebroadcast to locally-connected peers. broadcastUpdate re-validates
-		// and frames; it does not re-apply to the doc (already applied above).
-		// fireHook=false: OnInject governs LOCALLY-originated writes; firing it
-		// here could veto the fan-out after the doc was already mutated above,
-		// silently diverging this node from the cluster (FIX H).
-		return s.broadcastUpdate(ctx, in.Room, in.Data, false)
+		return err
 
 	case cluster.KindAwareness:
 		rm, _, err := s.getOrCreateRoom(ctx, in.Room)

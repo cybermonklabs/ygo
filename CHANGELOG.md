@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.26] — 2026-12-18
+
+### Added
+
+- **`crdt`: `LoggedUpdate.Drained`.** A logged commit of `ApplyUpdateV1Outcome`
+  says whether its drain of the pending queue landed something
+  (`ApplyOutcome.Drained`), so a reader of the log knows that the commit
+  carries content its sender lacks.
+
+### Fixed
+
+- **`provider/websocket`: a room's peers receive its updates in the order the
+  room committed them.** A peer's update was relayed after its apply by a
+  loop over the room's peers that held no room lock, so the relays of two
+  updates could interleave. A relay that paused after reaching some peers was
+  overtaken at the others by the relay of a later update, which could build
+  on the first. A guarded landing reached every peer before the relay of the
+  commit that supplied its predecessor, and `Apply` and `Inject` relayed only
+  once their call returned. Each room now opens a `crdt.UpdateLog` and sends
+  every commit's frame from it, in commit order, as soon as any goroutine
+  drains the log: a peer's update to the other peers (and to the sender under
+  `RelayIntegratedOnly` when its drain landed something), an injected update,
+  `Apply`'s commits and a guarded landing to every peer, an embedder's own
+  commits to nobody. `BroadcastUpdate` goes out after every commit logged
+  before the call. No apply waits for another, one goroutine sends a room's
+  frames at a time, and queueing never waits on a socket; a full queue is
+  handled as before. Without `RelayIntegratedOnly`, a relay carries the
+  room's encoding of what the commit kept, parked and guarded parts included,
+  instead of the client's sync message. A committed update whose apply
+  panics is now relayed.
+
 ## [1.55.1-legion.25] — 2026-12-17
 
 Fork release: v1.55.1-legion.24 with two fixes, one of which adds a `crdt`

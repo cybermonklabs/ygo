@@ -88,8 +88,10 @@ type PeerSendInfo struct {
 // and every message the hook holds from then on, unsent.
 //
 // The hook runs with the peer's write lock held, on whichever goroutine
-// queues the message: a peer's read loop, the persistence worker, the caller
-// of Server.Apply, Server.BroadcastUpdate or Server.Inject. It must return
+// queues the message: a peer's read loop, which can also send what other
+// commits of the room left queued (roomFanout), a room's fan-out goroutine, a
+// goroutine that commits to the room's document, the persistence worker, the
+// caller of Server.Apply, Server.BroadcastUpdate or Server.Inject. It must return
 // at once and must not call into the server: a send to the same peer
 // deadlocks. Locks it takes must never be held across a call into the
 // server. A hook that panics is recovered and logged, and the peer is closed
