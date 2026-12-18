@@ -50,10 +50,8 @@ func (s *Server) safeHook(name string, fn func()) {
 
 // defaultPeerWriteTimeout is the deadline on one WebSocket write when
 // Server.PeerWriteTimeout is not set. A peer that stops reading is detected
-// within this window and nothing more is written to it, so a slow reader
-// cannot block the broadcast loop for every other peer. A peer that stays
-// connected can keep its place in its room until the later read deadline a
-// failed write sets (failedWriteReadWait).
+// and disconnected within this window, so a slow reader cannot block the
+// broadcast loop for every other peer.
 const defaultPeerWriteTimeout = 10 * time.Second
 
 // defaultCloseFrameTimeout is the deadline on the close frame sent for a
@@ -197,21 +195,6 @@ func (s *Server) closeFrameTimeout() time.Duration {
 		return s.CloseFrameTimeout
 	}
 	return defaultCloseFrameTimeout
-}
-
-// failedWriteReadWait is how long the read loop goes on reading a peer after
-// a write to it failed (see writeToConn). A peer that has gone left what it
-// sent, its close frame among it, to be read at once, so the wait bounds only
-// a peer that stays connected, which keeps its place in its room until then.
-// It is closeHandshakeTimeout, the time a peer sent a close frame has to
-// answer it, so a peer the server stops writing to is waited for no longer
-// than one the server closes. A test may set readWaitAfterFailedWrite to
-// replace it.
-func (s *Server) failedWriteReadWait() time.Duration {
-	if s.readWaitAfterFailedWrite > 0 {
-		return s.readWaitAfterFailedWrite
-	}
-	return closeHandshakeTimeout
 }
 
 // SlowPeerPolicy selects how the server reacts when a peer's broadcast write
@@ -1467,12 +1450,9 @@ type Server struct {
 	// PeerWriteTimeout is the deadline on one write to a peer: each frame
 	// the writer goroutine takes off the queue (writeToConn) and the close
 	// frame a disconnect sends (sendCloseFrame). A write that passes it
-	// ends the connection, which the reader sees as 1006, with no close
-	// frame to say why: after a frame from the queue the server writes
-	// nothing more and closes the connection once it has read what the
-	// peer already sent, five seconds later at most, and after a close
-	// frame it closes the connection at once. Zero (the default) uses 10 s,
-	// the deadline this server used before the field existed.
+	// closes the connection, which the reader sees as 1006, with no close
+	// frame to say why. Zero (the default) uses 10 s, the deadline this
+	// server used before the field existed.
 	//
 	// It is a field because how slow a reader may be is the embedder's to
 	// say, and this package's constant disagrees with the embedder's own
@@ -1645,12 +1625,6 @@ type Server struct {
 	// clock creates timers for the persistence worker. nil in production
 	// (resolves to realClock). Tests inject a fake for deterministic debounce.
 	clock wsClock
-
-	// readWaitAfterFailedWrite replaces failedWriteReadWait when positive.
-	// Zero in production (resolves to closeHandshakeTimeout). Tests set a
-	// short one, so a peer whose write failed leaves its room without the
-	// five-second wait.
-	readWaitAfterFailedWrite time.Duration
 
 	// mergeFn merges a batch of V1 updates. nil in production (resolves to
 	// crdt.MergeUpdatesV1). Tests inject a failing merge to exercise fallback.
@@ -2717,10 +2691,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// indefinitely. After the first successful ReadMessage we clear the
 	// deadline; downstream slow-peer protection is handled by the writeCh
 	// disconnect-on-overflow path (see #19) and gorilla/websocket's pong
-	// handling. See #47. Neither deadline replaces the one a failed write
-	// sets, which ends the loop of a peer the server no longer writes to
-	// (setReadLoopDeadline).
-	if err := p.setReadLoopDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+	// handling. See #47.
+	if err := ws.SetReadDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
 		return
 	}
 	firstMessage := true
@@ -2750,7 +2722,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if firstMessage {
 			// Clear the handshake deadline; subsequent reads can take as long
 			// as the WebSocket protocol's own pong-timeout machinery allows.
-			if err := p.setReadLoopDeadline(time.Time{}); err != nil {
+			if err := ws.SetReadDeadline(time.Time{}); err != nil {
 				return
 			}
 			firstMessage = false
