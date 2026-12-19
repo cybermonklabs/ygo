@@ -2,16 +2,19 @@ package websocket
 
 import "github.com/reearth/ygo/encoding"
 
-// sendRefusalStateless is deliberately separate from sending the status: an
-// answer queue can call it only when all earlier answers have gone out.
+// sendRefusalStateless sends closeWith.Stateless to p as PeerSendRefusal, so
+// with Server.OnPeerSend set it goes ahead of the messages p holds: both
+// callers close p right after it, and that close drops the held messages
+// unsent. It is deliberately separate from sending the status: an answer
+// queue can call it only when all earlier answers have gone out.
 func (p *peer) sendRefusalStateless(closeWith *PeerClose) {
 	if closeWith.Stateless == "" {
 		return
 	}
-	p.write(encoding.EncodeBytes(func(enc *encoding.Encoder) {
+	p.writeKind(encoding.EncodeBytes(func(enc *encoding.Encoder) {
 		enc.WriteVarUint(msgStateless)
 		enc.WriteVarString(closeWith.Stateless)
-	}))
+	}), PeerSendRefusal)
 }
 
 // observeGuardedLandings forwards each guarded landing's commit, not the raw

@@ -1,3 +1,28 @@
+## v1.55.1-legion.28
+
+This fork release is v1.55.1-legion.27 with one `provider/websocket` fix.
+There are no wire format changes, and a server that does not set
+`Server.OnPeerSend` behaves exactly as before.
+
+### A refused peer that holds messages reads the refusal's message
+
+`PeerClose.Stateless` is the message a server sends a peer whose update
+`OnPeerUpdate` refuses, before the refusal's SyncStatus(0) and close. With
+`Server.OnPeerSend` set, a message for a peer that holds messages keeps its
+place behind them unless it is awareness, a Pong or an Auth answer, and the
+refusal's close drops every held message unsent. The refusal's message was
+offered as a plain Stateless message, so a peer that held a message when its
+update was refused lost the refusal's message with them and read the close
+alone.
+
+The message is now offered as the new kind `PeerSendRefusal` and, when the
+hook lets it go, goes ahead of the held messages. The close still drops
+them, the refusal's own SyncStatus(0) among them, so such a peer reads the
+refusal's message and then the close. A hook that holds the message on a
+wait loses it at the close with the rest. Only the refusal path offers
+`PeerSendRefusal`: a relayed BroadcastStateless and every other Stateless
+message stay `PeerSendOther` and keep their place behind held messages.
+
 ## v1.55.1-legion.27
 
 This fork release is v1.55.1-legion.26 with one opt-in `provider/websocket`

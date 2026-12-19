@@ -1312,10 +1312,11 @@ type Server struct {
 	// wait puts it at the end of the peer's own ordered list of held
 	// messages, which reach the peer's write queue in order once their wait
 	// is closed. A nil wait queues it now, ahead of held messages only for
-	// awareness, a Pong or an Auth answer; any other message keeps its place
-	// behind them, so answers keep the order of the frames they answer. Nil
-	// keeps the behaviour without a hook exactly. A server that sets it
-	// refuses SlowPeerResync. See PeerSendHook.
+	// awareness, a Pong, an Auth answer or a refusal's PeerClose.Stateless
+	// message, which the close that follows it would drop; any other message
+	// keeps its place behind them, so answers keep the order of the frames
+	// they answer. Nil keeps the behaviour without a hook exactly. A server
+	// that sets it refuses SlowPeerResync. See PeerSendHook.
 	OnPeerSend PeerSendHook
 
 	// OnTokenAuth, if non-nil, validates the token from a Hocuspocus in-band

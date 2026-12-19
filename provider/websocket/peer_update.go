@@ -87,7 +87,11 @@ type PeerClose struct {
 	Reason string
 	// Stateless, when nonempty, is sent to this peer as one Hocuspocus tag-5
 	// message after earlier answers and before this refusal's SyncStatus(0)
-	// and close frame. No message is sent when it is empty.
+	// and close frame. No message is sent when it is empty. With
+	// Server.OnPeerSend set it is offered as PeerSendRefusal and, let go,
+	// goes ahead of the messages the peer holds; the close drops those
+	// unsent, with this refusal's SyncStatus(0), which keeps its place behind
+	// them, so such a peer reads this message and then the close.
 	Stateless string
 }
 

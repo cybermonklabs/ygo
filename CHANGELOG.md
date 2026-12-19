@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.28] — 2026-12-19
+
+Fork release: v1.55.1-legion.27 with one `provider/websocket` fix for a
+server that sets `Server.OnPeerSend` and refuses peer updates with a
+`PeerClose` that carries `Stateless`. No wire format changes, and a server
+without `OnPeerSend` behaves exactly as before.
+
+### Added
+
+- **`provider/websocket`: `PeerSendRefusal`.** The kind `Server.OnPeerSend`
+  is told for a refusal's `PeerClose.Stateless` message. Every other
+  Stateless message is still `PeerSendOther`.
+
+### Fixed
+
+- **`provider/websocket`: a refused peer that holds messages reads the
+  refusal's `PeerClose.Stateless`.** The message was offered to `OnPeerSend`
+  as a plain Stateless message, so it kept its place behind the messages the
+  hook held for the peer, and the refusal's close, which drops every held
+  message unsent, dropped it with them: the peer read the close alone and
+  could not tell which of its edits were refused. Let go by the hook, it now
+  goes ahead of the held messages, as awareness, a Pong and an Auth answer
+  do. The close still drops them, with the refusal's SyncStatus(0), which
+  keeps its place behind them. A relayed BroadcastStateless and every other
+  message keep their place.
+
 ## [1.55.1-legion.27] — 2026-12-19
 
 Fork release: v1.55.1-legion.26 with one opt-in `provider/websocket` field. A

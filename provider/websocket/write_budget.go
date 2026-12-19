@@ -1,14 +1,15 @@
 package websocket
 
-// enqueueLocked queues data and charges it to the peer's byte budget, closing
-// a peer already over budget on a non-handshake frame because such a peer
-// drains only if it reads.
-func (p *peer) enqueueLocked(data []byte, path string, handshake bool) (full bool) {
+// enqueueLocked queues data, a message of kind (peerSendKindOfFrame: the kind
+// its bytes say), and charges it to the peer's byte budget, closing a peer
+// already over budget on a non-handshake frame because such a peer drains
+// only if it reads.
+func (p *peer) enqueueLocked(data []byte, kind PeerSendKind, path string, handshake bool) (full bool) {
 	if !handshake && p.overBudgetLocked() {
 		p.closeOverBudgetLocked(path, len(data))
 		return false
 	}
-	return p.pushLocked(data, handshake)
+	return p.pushLocked(data, kind, handshake)
 }
 
 // closeOverBudgetLocked closes a peer whose charged frames reach its budget,
@@ -26,10 +27,11 @@ func (p *peer) closeOverBudgetLocked(path string, frameBytes int) {
 
 // pushLocked queues data, charging its bytes unless it is a handshake frame,
 // and reports a full queue without closing the peer. With Server.OnPeerSend
-// set, a frame other than a handshake frame is offered to it first
-// (offerLocked), and one it holds or drops is not queued here.
-func (p *peer) pushLocked(data []byte, handshake bool) (full bool) {
-	if !handshake && p.server.OnPeerSend != nil && !p.offerLocked(data, nil) {
+// set, a frame other than a handshake frame is offered to it first, as a
+// message of kind (offerLocked), and one it holds or drops is not queued
+// here.
+func (p *peer) pushLocked(data []byte, kind PeerSendKind, handshake bool) (full bool) {
+	if !handshake && p.server.OnPeerSend != nil && !p.offerLocked(data, nil, kind) {
 		return false
 	}
 	return p.queueLocked(data, handshake)
@@ -74,7 +76,7 @@ func (p *peer) writeHandshake(frames ...[]byte) {
 	defer p.wmu.Unlock()
 	p.handshakeFrom = p.enqueued
 	for _, f := range frames {
-		p.writeLocked(f, true)
+		p.writeLocked(f, peerSendKindOfFrame, true)
 	}
 	p.handshakeTo = p.enqueued
 }
@@ -100,7 +102,7 @@ func (p *peer) writeSeries(frames ...[]byte) {
 		p.closeOverBudgetLocked("direct send", bytes)
 		return
 	}
-	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames) {
+	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames, peerSendKindOfFrame) {
 		return
 	}
 	for _, f := range frames {
