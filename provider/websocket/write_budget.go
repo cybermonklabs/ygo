@@ -29,7 +29,7 @@ func (p *peer) closeOverBudgetLocked(path string, frameBytes int) {
 // set, a frame other than a handshake frame is offered to it first
 // (offerLocked), and one it holds or drops is not queued here.
 func (p *peer) pushLocked(data []byte, handshake bool) (full bool) {
-	if !handshake && p.server.OnPeerSend != nil && !p.offerLocked(data, nil) {
+	if !handshake && p.server.OnPeerSend != nil && !p.offerLocked(data, nil, peerSendKindOfFrame) {
 		return false
 	}
 	return p.queueLocked(data, handshake)
@@ -100,7 +100,7 @@ func (p *peer) writeSeries(frames ...[]byte) {
 		p.closeOverBudgetLocked("direct send", bytes)
 		return
 	}
-	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames) {
+	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames, peerSendKindOfFrame) {
 		return
 	}
 	for _, f := range frames {

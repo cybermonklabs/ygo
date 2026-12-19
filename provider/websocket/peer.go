@@ -346,14 +346,17 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	}
 	ok := applied && (!p.server.AnswerParkedNotApplied || !out.Parked)
 	if answer == nil {
-		// An immediate answer has no earlier answer to wait for, so the
-		// refusal's stateless message goes out at once, before its status.
-		if closeWith != nil {
-			p.sendRefusalStateless(closeWith)
-		}
-		p.sendSyncStatus(ok)
-		if closeWith != nil {
-			p.enqueueClose(closeWith.Code, closeWith.Reason)
+		// An immediate answer has no earlier answer to wait for.
+		if closeWith != nil && p.server.OnPeerSend != nil {
+			p.sendRefusalAndClose(closeWith, true, ok, nil)
+		} else {
+			if closeWith != nil {
+				p.sendRefusalStateless(closeWith)
+			}
+			p.sendSyncStatus(ok)
+			if closeWith != nil {
+				p.enqueueClose(closeWith.Code, closeWith.Reason)
+			}
 		}
 		return
 	}
@@ -431,14 +434,19 @@ func (p *peer) sendSyncStatus(applied bool) {
 	if !p.hocuspocusFraming {
 		return
 	}
+	p.write(syncStatusFrame(applied))
+}
+
+// syncStatusFrame encodes the status without a connection's framing.
+func syncStatusFrame(applied bool) []byte {
 	var flag uint64
 	if applied {
 		flag = 1
 	}
-	p.write(encoding.EncodeBytes(func(enc *encoding.Encoder) {
+	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
 		enc.WriteVarUint(msgSyncStatus)
 		enc.WriteVarUint(flag)
-	}))
+	})
 }
 
 // discardMalformedSync drops a Sync or SyncReply frame whose sync message

@@ -40,7 +40,7 @@ func TestUnit_Peer_ACloseDropsAndUnchargesHeldMessages(t *testing.T) {
 
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
-	require.False(t, p.offerLocked(frame, nil), "held, not queued now")
+	require.False(t, p.offerLocked(frame, nil, peerSendKindOfFrame), "held, not queued now")
 	require.Len(t, p.held, 1)
 	assert.Equal(t, int64(len(frame)), p.queuedBytes, "charged when held")
 	select {
@@ -53,12 +53,12 @@ func TestUnit_Peer_ACloseDropsAndUnchargesHeldMessages(t *testing.T) {
 	assert.Empty(t, p.held, "a close drops the held message")
 	assert.Zero(t, p.queuedBytes, "and uncharges it")
 
-	assert.False(t, p.offerLocked(frame, nil), "a closing peer holds nothing more")
+	assert.False(t, p.offerLocked(frame, nil, peerSendKindOfFrame), "a closing peer holds nothing more")
 	assert.Empty(t, p.held)
 	assert.Zero(t, p.queuedBytes)
 
 	wait = nil
-	assert.True(t, p.offerLocked(frame, nil), "a message the hook lets go is still queued")
+	assert.True(t, p.offerLocked(frame, nil, peerSendKindOfFrame), "a message the hook lets go is still queued")
 }
 
 // A released message moves into the write queue whole, in order, only once
@@ -74,7 +74,7 @@ func TestUnit_Peer_AReleasedMessageMovesWholeOnceItFits(t *testing.T) {
 	defer p.wmu.Unlock()
 	p.writeCh <- []byte("a")
 	p.writeCh <- []byte("b")
-	require.False(t, p.offerLocked(nil, series), "held")
+	require.False(t, p.offerLocked(nil, series, peerSendKindOfFrame), "held")
 	p.releaseReadyLocked()
 	require.Len(t, p.held, 1, "two free slots cannot take three frames")
 	assert.Len(t, p.writeCh, 2, "nothing of the message is queued")
@@ -88,6 +88,36 @@ func TestUnit_Peer_AReleasedMessageMovesWholeOnceItFits(t *testing.T) {
 		assert.Equal(t, f, <-p.writeCh, "frame %d in order", i)
 	}
 	assert.Equal(t, uint64(3), p.enqueued, "each moved frame is numbered for the budget's credit")
+}
+
+// A refusal's Stateless message, offered as PeerSendRefusal, goes ahead of a
+// held message when the hook lets it go, and the hook is told its kind; the
+// same bytes offered by their own kind, PeerSendOther, keep their place
+// behind the held message, as every message but awareness, a Pong and an Auth
+// answer does. A refusal's message the hook holds is held like any other.
+func TestUnit_Peer_ARefusalStatelessGoesAheadOfHeldMessages(t *testing.T) {
+	open := make(<-chan struct{})
+	wait := open
+	p := heldTestPeer(t, 8, &wait)
+	var kinds []PeerSendKind
+	p.server.OnPeerSend = func(info PeerSendInfo) <-chan struct{} {
+		kinds = append(kinds, info.Kind)
+		return wait
+	}
+	stateless := []byte{byte(msgStateless), 1, 'x'}
+
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	require.False(t, p.offerLocked(syncFrame([]byte{byte(ygsync.MsgUpdate), 0}), nil, peerSendKindOfFrame), "the update is held")
+	wait = nil
+	assert.False(t, p.offerLocked(stateless, nil, peerSendKindOfFrame), "a Stateless message by its bytes keeps its place behind it")
+	assert.Len(t, p.held, 2)
+	assert.True(t, p.offerLocked(stateless, nil, PeerSendRefusal), "a refusal's goes ahead of both")
+	assert.Len(t, p.held, 2)
+	wait = open
+	assert.False(t, p.offerLocked(stateless, nil, PeerSendRefusal), "held when the hook holds it")
+	assert.Len(t, p.held, 3)
+	assert.Equal(t, []PeerSendKind{PeerSendUpdate, PeerSendOther, PeerSendRefusal, PeerSendRefusal}, kinds)
 }
 
 func TestUnit_PeerSendKind(t *testing.T) {

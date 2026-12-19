@@ -619,7 +619,14 @@ func newWhoServer(t *testing.T, hook ygws.PeerSendHook) *whoServer {
 // it serves.
 func newConfiguredWhoServer(t *testing.T, configure func(*ygws.Server)) *whoServer {
 	t.Helper()
-	ws := &whoServer{srv: ygws.NewServer(), cancels: map[string]context.CancelCauseFunc{}}
+	return serveWho(t, ygws.NewServer(), configure)
+}
+
+// serveWho serves srv, Hocuspocus-framed and set up by configure, as a
+// whoServer.
+func serveWho(t *testing.T, srv *ygws.Server, configure func(*ygws.Server)) *whoServer {
+	t.Helper()
+	ws := &whoServer{srv: srv, cancels: map[string]context.CancelCauseFunc{}}
 	ws.srv.HocuspocusFraming = true
 	configure(ws.srv)
 	ws.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -841,10 +848,10 @@ func tagsOf(seen []frameSeen) []uint64 {
 }
 
 // A message the hook lets go now does not overtake the peer's held messages
-// unless it is awareness, a Pong or an Auth answer: a SyncStatus keeps its
-// place behind a held SyncStatus or a held document message, so a client
-// still reads the answers in the order of the frames they answer. Awareness
-// and the Pong pass.
+// unless it is awareness, a Pong, an Auth answer or a refusal's Stateless:
+// a SyncStatus keeps its place behind a held SyncStatus or document message,
+// so a client still reads the answers in the order of the frames they answer.
+// Awareness and the Pong pass.
 func TestUnit_Server_OnPeerSend_ALetGoMessageKeepsItsPlaceBehindHeldOnes(t *testing.T) {
 	t.Run("behind a held SyncStatus", func(t *testing.T) {
 		release := make(chan struct{})

@@ -308,28 +308,31 @@ func TestInteg_CloseHandshake_RoomTrafficDoesNotCloseAPeerBeingClosed(t *testing
 	drainHandshake(t, sender, crdt.New())
 	watcher := dial(t, ts, "room")
 	drainHandshake(t, watcher, crdt.New())
-	go func() { // discards whatever the sender is sent
-		for {
-			if _, _, err := sender.ReadMessage(); err != nil {
-				return
-			}
-		}
-	}()
 
 	sendSync(t, closing, ygsync.EncodeUpdate(textUpdate(doc, "refused")))
 	readClose(t, closing)
 
-	// Each awareness frame the sender sends is broadcast to the closing peer
-	// too. Once the watcher has the last one, every broadcast before it has
-	// been offered to the closing peer: far more than its queue holds.
+	// Each awareness frame the sender sends is broadcast to all three peers.
+	// Wait for both live peers before sending another so the sender's echoed
+	// awareness cannot fill its own queue and close an unrelated connection.
+	// A Pong after the loop confirms the server finished each broadcast,
+	// including its offer to the closing peer.
 	presence := awareness.New(3)
 	for i := range 3 * queueSize {
 		presence.SetLocalState(map[string]any{"cursor": i})
 		sendAwareness(t, sender, presence.EncodeUpdate(nil))
-		for {
-			if outerType, _ := readOne(t, watcher, 2*time.Second); outerType == 1 { // msgAwareness
-				break
+		for _, conn := range []*gws.Conn{sender, watcher} {
+			for {
+				if outerType, _ := readOne(t, conn, 2*time.Second); outerType == 1 { // msgAwareness
+					break
+				}
 			}
+		}
+	}
+	sendPing(t, sender)
+	for {
+		if outerType, _ := readOne(t, sender, 2*time.Second); outerType == 10 { // msgPong
+			break
 		}
 	}
 	assert.NotContains(t, logs.String(), "closing slow peer", "a peer being closed must not be closed again as a slow peer")

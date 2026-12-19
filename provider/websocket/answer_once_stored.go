@@ -358,24 +358,31 @@ func (p *peer) resolveFrame(a *peerAnswer, frame []byte) {
 // turns it to 0, whichever goroutine released it; one logged after this read
 // is no part of what the answer claims (roomStores). A refusal's
 // PeerClose.Stateless message goes out here, once every earlier answer has,
-// and before this entry's SyncStatus and close.
+// and before this entry's SyncStatus and close; with Server.OnPeerSend set it
+// goes ahead of the messages p holds, which that close drops
+// (sendRefusalStateless).
 func (p *peer) sendReadyLocked() {
 	q := &p.answers
 	for len(q.queue) > 0 && q.queue[0].ready {
 		head := q.queue[0]
 		q.queue[0] = nil
 		q.queue = q.queue[1:]
-		if head.close != nil {
-			p.sendRefusalStateless(head.close)
-		}
-		if head.status {
-			p.sendSyncStatus(head.applied && !p.room.stores.unstoredNow())
-		}
-		if head.frame != nil {
-			p.write(head.frame)
-		}
-		if head.close != nil {
-			p.closeFromAnyGoroutine(head.close.Code, head.close.Reason)
+		if head.close != nil && p.server.OnPeerSend != nil {
+			applied := head.applied && !p.room.stores.unstoredNow()
+			p.sendRefusalAndClose(head.close, head.status, applied, head.frame)
+		} else {
+			if head.close != nil {
+				p.sendRefusalStateless(head.close)
+			}
+			if head.status {
+				p.sendSyncStatus(head.applied && !p.room.stores.unstoredNow())
+			}
+			if head.frame != nil {
+				p.write(head.frame)
+			}
+			if head.close != nil {
+				p.closeFromAnyGoroutine(head.close.Code, head.close.Reason)
+			}
 		}
 	}
 }

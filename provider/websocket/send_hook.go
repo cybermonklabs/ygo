@@ -11,8 +11,8 @@ import (
 type PeerSendKind int
 
 const (
-	// PeerSendOther is a message of no kind below: a Stateless message, a
-	// close request.
+	// PeerSendOther is a message of no kind below: a Stateless message other
+	// than a refusal's, a close request.
 	PeerSendOther PeerSendKind = iota
 	// PeerSendSyncStep1 is a SyncStep1: the room's state vector, which asks
 	// for state and carries no document content.
@@ -33,6 +33,15 @@ const (
 	PeerSendPong
 	// PeerSendAuth is an answer to a peer's Auth message.
 	PeerSendAuth
+	// PeerSendRefusal is PeerClose.Stateless: a refusal's Stateless message
+	// to the peer the server is about to close. It answers no frame. When
+	// let go and there is room for it and the close, it goes ahead of held
+	// messages; the close drops messages still held when it is decided.
+	// The message is dropped if the hook holds it, the peer has reached its
+	// byte budget, or the queue lacks room for both it and the close.
+	// Its bytes are a plain Stateless message's: only the refusal path
+	// offers this kind.
+	PeerSendRefusal
 )
 
 // PeerSendInfo is passed to Server.OnPeerSend for each message about to be
@@ -72,12 +81,16 @@ type PeerSendInfo struct {
 // ordered list of held messages, before the peer's write queue, and moves
 // into that queue, whole and in order, once its wait and the wait of every
 // message held before it are closed. A nil wait queues the message now when
-// the peer holds nothing, and when it is awareness, a Pong or an Auth answer,
-// which go ahead of held messages. Any other message for a peer that holds
-// messages keeps its place behind them, as if held on a wait already closed,
-// so a SyncStatus never overtakes a held SyncStatus or document message. Held
-// tells the hook how many messages the peer holds. The server's one writer
-// for the peer still writes every frame.
+// the peer holds nothing, and when it is awareness, a Pong, an Auth answer or
+// a refusal's Stateless message, which may go ahead of held messages. For a
+// refusal, the server drops messages still held when it decides the close;
+// the refusal's own SyncStatus keeps its place and is dropped with them. If
+// the queue cannot hold the refusal's message and the close, the close takes
+// precedence. Any other message for a peer that holds messages keeps its place
+// behind them, as if held on a wait already closed, so a SyncStatus never
+// overtakes a held SyncStatus or document message. Held tells the hook how
+// many messages the peer holds. The server's one writer for the peer still
+// writes every frame.
 //
 // Held messages count against Server.PeerWriteQueueBytes from the moment they
 // are held, so a peer whose queued and held bytes reach that budget is closed
@@ -138,11 +151,18 @@ func peerSendKind(frame []byte) PeerSendKind {
 	return PeerSendOther
 }
 
+// peerSendKindOfFrame asks offerLocked to read a message's kind from its
+// frames (peerSendKind), as for every message but a refusal's Stateless
+// message. No message is of this kind.
+const peerSendKindOfFrame PeerSendKind = -1
+
 // passesHeld is whether a message of kind k that the hook lets go goes ahead
 // of the messages its peer holds: awareness, a Pong and an Auth answer carry
-// no answer to a frame and no document content.
+// no answer to a frame and no document content, and a refusal's Stateless
+// message answers no frame and is followed by the close that drops every
+// held message unsent.
 func passesHeld(k PeerSendKind) bool {
-	return k == PeerSendAwareness || k == PeerSendPong || k == PeerSendAuth
+	return k == PeerSendAwareness || k == PeerSendPong || k == PeerSendAuth || k == PeerSendRefusal
 }
 
 // alreadyClosed is the wait of a message that keeps its place behind held
@@ -154,26 +174,36 @@ var alreadyClosed = func() <-chan struct{} {
 }()
 
 // offerLocked asks Server.OnPeerSend, with p's write lock held, about one
-// message about to be queued for p: frame, or series when it is cut into
-// several frames. It reports whether to queue the message now: false when
-// the hook held it, or it keeps its place behind held messages, at the end
-// of p.held and charged to p's byte budget, or when it was dropped (p is
-// closing, or the hook panicked and p is closing now). Messages held before
-// whose wait has closed are queued first, so Held counts only the ones still
-// waiting and nothing offered later overtakes them.
-func (p *peer) offerLocked(frame []byte, series [][]byte) (now bool) {
+// message of kind about to be queued for p: frame, or series when it is cut
+// into several frames. For peerSendKindOfFrame the kind is read from frame,
+// or from series' last frame. It reports whether to queue the message now:
+// false when the hook held it, or it keeps its place behind held messages,
+// at the end of p.held and charged to p's byte budget, or when it was
+// dropped (p is closing, or the hook panicked and p is closing now). Messages
+// held before whose wait has closed are queued first, so Held counts only the
+// ones still waiting and nothing offered later overtakes them.
+func (p *peer) offerLocked(frame []byte, series [][]byte, kind PeerSendKind) (now bool) {
 	p.releaseReadyLocked()
+	return p.offerWithoutReleaseLocked(frame, series, kind)
+}
+
+// offerWithoutReleaseLocked offers a message without moving released held
+// messages. A refusal uses it while it is closing the peer, after offering
+// its Stateless message and before dropping the held messages.
+func (p *peer) offerWithoutReleaseLocked(frame []byte, series [][]byte, kind PeerSendKind) (now bool) {
 	if p.closed || p.queueClosed {
 		return false
 	}
-	info := PeerSendInfo{Room: p.roomName, Doc: p.room.doc, Origin: p, Context: p.ctx, Held: len(p.held)}
-	if series == nil {
-		info.Kind, info.Bytes = peerSendKind(frame), len(frame)
-	} else {
-		info.Kind = peerSendKind(series[len(series)-1])
-		for _, f := range series {
-			info.Bytes += len(f)
+	if kind == peerSendKindOfFrame {
+		last := frame
+		if series != nil {
+			last = series[len(series)-1]
 		}
+		kind = peerSendKind(last)
+	}
+	info := PeerSendInfo{Room: p.roomName, Doc: p.room.doc, Origin: p, Context: p.ctx, Kind: kind, Bytes: len(frame), Held: len(p.held)}
+	for _, f := range series {
+		info.Bytes += len(f)
 	}
 	hook := p.server.OnPeerSend
 	var wait <-chan struct{}
