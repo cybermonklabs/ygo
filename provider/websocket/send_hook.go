@@ -37,9 +37,10 @@ const (
 	// to the peer the server is about to close. It answers no frame. When
 	// let go and there is room for it and the close, it goes ahead of held
 	// messages; the close drops messages still held when it is decided.
-	// The message is dropped if the hook holds it, or if the queue lacks
-	// room for both it and the close. Its bytes are a plain Stateless
-	// message's: only the refusal path offers this kind.
+	// The message is dropped if the hook holds it, the peer has reached its
+	// byte budget, or the queue lacks room for both it and the close.
+	// Its bytes are a plain Stateless message's: only the refusal path
+	// offers this kind.
 	PeerSendRefusal
 )
 

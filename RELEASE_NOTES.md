@@ -19,11 +19,11 @@ The message is now offered as the new kind `PeerSendRefusal` and, when the
 hook lets it go and the queue has room for it and the close, goes ahead of
 the held messages. The close drops messages still held when it is decided,
 the refusal's own SyncStatus(0) among them. A hook that holds the message on
-a wait loses it at the close with the rest. If the queue cannot hold both
-the message and the close, the close takes precedence. Only the refusal path
-offers `PeerSendRefusal`: a relayed BroadcastStateless and every other
-Stateless message stay `PeerSendOther` and keep their place behind held
-messages.
+a wait loses it at the close with the rest. If the peer has reached its byte
+budget, or the queue cannot hold both the message and the close, the close
+takes precedence. Only the refusal path offers `PeerSendRefusal`: a relayed
+BroadcastStateless and every other Stateless message stay `PeerSendOther`
+and keep their place behind held messages.
 
 ## v1.55.1-legion.27
 

@@ -91,8 +91,10 @@ type PeerClose struct {
 	// Server.OnPeerSend set it is offered as PeerSendRefusal and, let go,
 	// goes ahead of messages the peer still holds when the close is decided.
 	// The close drops those messages, including this refusal's SyncStatus(0),
-	// which keeps its place behind them. If the hook holds the message, or
-	// the write queue has no room for it and the close, it is dropped.
+	// which keeps its place behind them. If the hook holds the message, the
+	// peer has reached its byte budget, or the write queue has no room for
+	// it and the close, the message is dropped. A peer at its byte budget
+	// is closed without offering the message to the hook.
 	Stateless string
 }
 
