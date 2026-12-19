@@ -346,14 +346,17 @@ func (p *peer) applySyncUpdate(subType int, update, payload []byte) {
 	}
 	ok := applied && (!p.server.AnswerParkedNotApplied || !out.Parked)
 	if answer == nil {
-		// An immediate answer has no earlier answer to wait for, so the
-		// refusal's stateless message goes out at once, before its status.
-		if closeWith != nil {
-			p.sendRefusalStateless(closeWith)
-		}
-		p.sendSyncStatus(ok)
-		if closeWith != nil {
-			p.enqueueClose(closeWith.Code, closeWith.Reason)
+		// An immediate answer has no earlier answer to wait for.
+		if closeWith != nil && p.server.OnPeerSend != nil {
+			p.sendRefusalAndClose(closeWith, true, ok, nil)
+		} else {
+			if closeWith != nil {
+				p.sendRefusalStateless(closeWith)
+			}
+			p.sendSyncStatus(ok)
+			if closeWith != nil {
+				p.enqueueClose(closeWith.Code, closeWith.Reason)
+			}
 		}
 		return
 	}
@@ -431,14 +434,19 @@ func (p *peer) sendSyncStatus(applied bool) {
 	if !p.hocuspocusFraming {
 		return
 	}
+	p.write(syncStatusFrame(applied))
+}
+
+// syncStatusFrame encodes the status without a connection's framing.
+func syncStatusFrame(applied bool) []byte {
 	var flag uint64
 	if applied {
 		flag = 1
 	}
-	p.write(encoding.EncodeBytes(func(enc *encoding.Encoder) {
+	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
 		enc.WriteVarUint(msgSyncStatus)
 		enc.WriteVarUint(flag)
-	}))
+	})
 }
 
 // discardMalformedSync drops a Sync or SyncReply frame whose sync message
@@ -1217,7 +1225,7 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 			other.wmu.Unlock()
 			continue
 		}
-		if full := other.enqueueLocked(data, peerSendKindOfFrame, "broadcast", false); full {
+		if full := other.enqueueLocked(data, "broadcast", false); full {
 			// Queue full.
 			if p.server.SlowPeerPolicy == SlowPeerResync {
 				// Drop this stale delta and flag an in-place resync; runWriter
@@ -1249,26 +1257,17 @@ func (p *peer) broadcast(data []byte, excludeSelf bool) {
 // A frame over Server.PeerWriteQueueBytes closes it too (see enqueueLocked).
 func (p *peer) write(data []byte) {
 	p.wmu.Lock()
-	p.writeLocked(data, peerSendKindOfFrame, false)
+	p.writeLocked(data, false)
 	p.wmu.Unlock()
 }
 
-// writeKind is write for a message Server.OnPeerSend is asked about as kind,
-// a kind its bytes cannot say: a refusal's Stateless message is a plain
-// Stateless message by its bytes (sendRefusalStateless).
-func (p *peer) writeKind(data []byte, kind PeerSendKind) {
-	p.wmu.Lock()
-	p.writeLocked(data, kind, false)
-	p.wmu.Unlock()
-}
-
-// writeLocked is write with wmu held, for a message of kind (offerLocked),
-// leaving handshake frames outside the byte budget.
-func (p *peer) writeLocked(data []byte, kind PeerSendKind, handshake bool) {
+// writeLocked is write with wmu held, leaving handshake frames outside the
+// byte budget.
+func (p *peer) writeLocked(data []byte, handshake bool) {
 	if p.closed || p.queueClosed || p.closingLocked() {
 		return
 	}
-	if full := p.enqueueLocked(data, kind, "direct send", handshake); full {
+	if full := p.enqueueLocked(data, "direct send", handshake); full {
 		// Queue full during a direct send (e.g. handshake reply) — disconnect.
 		// Unlike a silent drop, closing the connection lets the CRDT
 		// pending-structs machinery recover via reconnect-and-resync.

@@ -33,13 +33,13 @@ const (
 	PeerSendPong
 	// PeerSendAuth is an answer to a peer's Auth message.
 	PeerSendAuth
-	// PeerSendRefusal is a refusal's Stateless message, PeerClose.Stateless,
-	// which the server sends the peer it is about to close with that
-	// refusal's code. It answers no frame. Let go, it goes ahead of the
-	// peer's held messages, which the close then drops unsent; held, it is
-	// dropped with them. Its bytes are a plain Stateless message's: only the
-	// server's refusal path offers this kind, and every other Stateless
-	// message is PeerSendOther.
+	// PeerSendRefusal is PeerClose.Stateless: a refusal's Stateless message
+	// to the peer the server is about to close. It answers no frame. When
+	// let go and there is room for it and the close, it goes ahead of held
+	// messages; the close drops messages still held when it is decided.
+	// The message is dropped if the hook holds it, or if the queue lacks
+	// room for both it and the close. Its bytes are a plain Stateless
+	// message's: only the refusal path offers this kind.
 	PeerSendRefusal
 )
 
@@ -81,10 +81,11 @@ type PeerSendInfo struct {
 // into that queue, whole and in order, once its wait and the wait of every
 // message held before it are closed. A nil wait queues the message now when
 // the peer holds nothing, and when it is awareness, a Pong, an Auth answer or
-// a refusal's Stateless message, which go ahead of held messages: the close
-// that follows a refusal's message drops every held message unsent, the
-// refusal's own SyncStatus among them, so the message must reach the peer
-// before it. Any other message for a peer that holds messages keeps its place
+// a refusal's Stateless message, which may go ahead of held messages. For a
+// refusal, the server drops messages still held when it decides the close;
+// the refusal's own SyncStatus keeps its place and is dropped with them. If
+// the queue cannot hold the refusal's message and the close, the close takes
+// precedence. Any other message for a peer that holds messages keeps its place
 // behind them, as if held on a wait already closed, so a SyncStatus never
 // overtakes a held SyncStatus or document message. Held tells the hook how
 // many messages the peer holds. The server's one writer for the peer still
@@ -182,6 +183,13 @@ var alreadyClosed = func() <-chan struct{} {
 // ones still waiting and nothing offered later overtakes them.
 func (p *peer) offerLocked(frame []byte, series [][]byte, kind PeerSendKind) (now bool) {
 	p.releaseReadyLocked()
+	return p.offerWithoutReleaseLocked(frame, series, kind)
+}
+
+// offerWithoutReleaseLocked offers a message without moving released held
+// messages. A refusal uses it while it is closing the peer, after offering
+// its Stateless message and before dropping the held messages.
+func (p *peer) offerWithoutReleaseLocked(frame []byte, series [][]byte, kind PeerSendKind) (now bool) {
 	if p.closed || p.queueClosed {
 		return false
 	}

@@ -89,9 +89,10 @@ type PeerClose struct {
 	// message after earlier answers and before this refusal's SyncStatus(0)
 	// and close frame. No message is sent when it is empty. With
 	// Server.OnPeerSend set it is offered as PeerSendRefusal and, let go,
-	// goes ahead of the messages the peer holds; the close drops those
-	// unsent, with this refusal's SyncStatus(0), which keeps its place behind
-	// them, so such a peer reads this message and then the close.
+	// goes ahead of messages the peer still holds when the close is decided.
+	// The close drops those messages, including this refusal's SyncStatus(0),
+	// which keeps its place behind them. If the hook holds the message, or
+	// the write queue has no room for it and the close, it is dropped.
 	Stateless string
 }
 

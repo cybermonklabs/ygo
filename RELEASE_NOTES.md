@@ -16,12 +16,14 @@ update was refused lost the refusal's message with them and read the close
 alone.
 
 The message is now offered as the new kind `PeerSendRefusal` and, when the
-hook lets it go, goes ahead of the held messages. The close still drops
-them, the refusal's own SyncStatus(0) among them, so such a peer reads the
-refusal's message and then the close. A hook that holds the message on a
-wait loses it at the close with the rest. Only the refusal path offers
-`PeerSendRefusal`: a relayed BroadcastStateless and every other Stateless
-message stay `PeerSendOther` and keep their place behind held messages.
+hook lets it go and the queue has room for it and the close, goes ahead of
+the held messages. The close drops messages still held when it is decided,
+the refusal's own SyncStatus(0) among them. A hook that holds the message on
+a wait loses it at the close with the rest. If the queue cannot hold both
+the message and the close, the close takes precedence. Only the refusal path
+offers `PeerSendRefusal`: a relayed BroadcastStateless and every other
+Stateless message stay `PeerSendOther` and keep their place behind held
+messages.
 
 ## v1.55.1-legion.27
 

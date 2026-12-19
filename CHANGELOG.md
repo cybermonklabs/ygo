@@ -26,10 +26,11 @@ without `OnPeerSend` behaves exactly as before.
   hook held for the peer, and the refusal's close, which drops every held
   message unsent, dropped it with them: the peer read the close alone and
   could not tell which of its edits were refused. Let go by the hook, it now
-  goes ahead of the held messages, as awareness, a Pong and an Auth answer
-  do. The close still drops them, with the refusal's SyncStatus(0), which
-  keeps its place behind them. A relayed BroadcastStateless and every other
-  message keep their place.
+  goes ahead of held messages when the queue has room for it and the close.
+  The close drops messages still held when it is decided, with the refusal's
+  SyncStatus(0), which keeps its place behind them. When the queue cannot
+  hold both the refusal and the close, the close takes precedence. A relayed
+  BroadcastStateless and every other message keep their place.
 
 ## [1.55.1-legion.27] — 2026-12-19
 
