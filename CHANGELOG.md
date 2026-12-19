@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.27] — 2026-12-19
+
+Fork release: v1.55.1-legion.26 with one opt-in `provider/websocket` field. A
+server that does not set it sends exactly the frames it sent before.
+
+### Added
+
+- **`provider/websocket`: `Server.StateAnswerStateless` marks where the
+  answer to a SyncStep1 starts.** When set, every answer to a peer's
+  SyncStep1 starts with one Stateless (tag 5) message carrying the field's
+  payload, queued in the same write as the answer's Updates and SyncStep2, so
+  no other frame comes between that message and the answer's first frame,
+  and the message is never sent without the answer. A client can then tell
+  an Update the room relayed before the answer from a part of the answer.
+  The server does not relay a peer's BroadcastStateless whose payload equals
+  the field; `OnStateless` still receives it. Empty, the default, sends no
+  such message.
+
 ## [1.55.1-legion.22] — 2026-12-16
 
 Adds one opt-in `provider/websocket` server hook. No wire format changes, and

@@ -75,7 +75,8 @@ type StatelessInfo struct {
 	// BroadcastStateless (tag 6) rather than plain Stateless (tag 5).
 	// When true the server has already fanned the payload out to all
 	// other peers in the room as a Stateless (tag 5) frame by the time
-	// the hook fires.
+	// the hook fires, unless the payload equals
+	// Server.StateAnswerStateless, which is not fanned out.
 	IsBroadcast bool
 }
 

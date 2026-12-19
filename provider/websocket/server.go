@@ -987,7 +987,8 @@ type Server struct {
 	// Stateless (tag 5) or BroadcastStateless (tag 6) message. The hook
 	// is purely informational — for BroadcastStateless the server has
 	// already fanned the payload out to other peers in the room by the
-	// time the hook fires. Use this to surface out-of-band signals
+	// time the hook fires, unless it equals StateAnswerStateless, which
+	// is not fanned out. Use this to surface out-of-band signals
 	// (Tiptap comments, custom presence metadata, application heartbeats)
 	// to the embedding application.
 	OnStateless StatelessHook
@@ -1018,6 +1019,27 @@ type Server struct {
 	// a hook exactly: the room answers every SyncStep1. See
 	// StateAnswerHook.
 	OnStateAnswer StateAnswerHook
+
+	// StateAnswerStateless, when nonempty, is sent as one Stateless (tag 5)
+	// message at the head of every answer to a peer's SyncStep1, in the same
+	// write as the answer's frames. So no other frame the server sends the
+	// peer can come between it and the answer's first frame, and it never
+	// goes out without the answer: a refused answer, or a SyncStep1 that
+	// cannot be answered, sends neither. A client that reads an answer cut
+	// into several frames as one series can start the series at this
+	// message, not at its own SyncStep1, and so never read a frame the
+	// server queued for it before the answer as part of the answer.
+	//
+	// A client tells this message apart by its payload alone, so the
+	// payload must differ from every other Stateless payload the server's
+	// clients read. A peer cannot make the server send it to another: the
+	// server does not relay a BroadcastStateless whose payload equals it,
+	// which OnStateless still receives. It is one more frame of the answer,
+	// which the peer's write queue must hold (PeerWriteQueueSize), and
+	// counts against PeerWriteQueueBytes with the answer. Empty (the
+	// default) sends no such message, and every answer is the frames it was
+	// without the field.
+	StateAnswerStateless string
 
 	// OnPeerSend, if non-nil, is asked about each message about to be queued
 	// for one peer, the connect frames excepted, and may hold it: a non-nil
@@ -1161,8 +1183,9 @@ type Server struct {
 	//
 	// It must hold the frames of one answer to a SyncStep1, which carry the
 	// room's state 64 KiB at a time and end with a SyncStep2 (see
-	// stateFrameBytes in peer.go); a peer whose answer does not fit is closed
-	// as a slow peer is.
+	// stateFrameBytes in peer.go), after the StateAnswerStateless message
+	// when one is set; a peer whose answer does not fit is closed as a slow
+	// peer is.
 	//
 	// Zero (the default) uses 512, sized for typical sync workloads: it holds
 	// the answer for a room of up to 32 MiB.

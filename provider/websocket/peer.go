@@ -204,10 +204,14 @@ func (p *peer) handleMessage(data []byte) {
 				"room", p.roomName, "err", err)
 			return
 		}
-		p.broadcast(encoding.EncodeBytes(func(enc *encoding.Encoder) {
-			enc.WriteVarUint(msgStateless)
-			enc.WriteVarString(payload)
-		}), true)
+		if marker := p.server.StateAnswerStateless; marker != "" && payload == marker {
+			// Relayed, it would tell the other peers that an answer to a
+			// SyncStep1 starts with their next frame.
+			p.server.log().Debug("did not relay a broadcast-stateless frame that carries StateAnswerStateless",
+				"room", p.roomName)
+		} else {
+			p.broadcast(statelessFrame(payload), true)
+		}
 		if hook := p.server.OnStateless; hook != nil {
 			p.server.safeHook("OnStateless", func() {
 				hook(StatelessInfo{Room: p.roomName, Payload: payload, IsBroadcast: true})
@@ -833,6 +837,15 @@ func awarenessFrame(awMsg []byte) []byte {
 	})
 }
 
+// statelessFrame wraps a payload as a Hocuspocus Stateless frame (outer type
+// 5, VarString payload).
+func statelessFrame(payload string) []byte {
+	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
+		enc.WriteVarUint(msgStateless)
+		enc.WriteVarString(payload)
+	})
+}
+
 // stateFrameBytes caps each frame the room's state is sent in, so that a
 // receiver applies one frame in one task. A browser applies one Yjs update in
 // one main-thread task, and one SyncStep2 of a megabyte is one task of
@@ -853,14 +866,19 @@ func (p *peer) stateMessageBytes() int {
 	return stateFrameBytes - len(frame)
 }
 
-// sendSyncSeries writes sync messages to this peer as one run of frames,
-// queued in the order given and with nothing between them, so a client that
-// reads the run's last message as the end of its sync has received every
-// message before it, and no answer to a frame it sends next arrives first.
-func (p *peer) sendSyncSeries(msgs [][]byte) {
-	frames := make([][]byte, len(msgs))
-	for i, msg := range msgs {
-		frames[i] = syncFrame(msg)
+// sendStateAnswer writes msgs, the sync messages that answer the peer's
+// SyncStep1, as one run of frames, queued in the order given and with
+// nothing between them, so a client that reads the run's last message as
+// the end of its sync has received every message before it, and no answer to
+// a frame it sends next arrives first. Server.StateAnswerStateless, when
+// set, heads the run.
+func (p *peer) sendStateAnswer(msgs [][]byte) {
+	frames := make([][]byte, 0, len(msgs)+1)
+	if marker := p.server.StateAnswerStateless; marker != "" {
+		frames = append(frames, statelessFrame(marker))
+	}
+	for _, msg := range msgs {
+		frames = append(frames, syncFrame(msg))
 	}
 	p.writeSeries(frames...)
 }

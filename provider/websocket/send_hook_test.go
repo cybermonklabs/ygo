@@ -612,9 +612,16 @@ type whoServer struct {
 
 func newWhoServer(t *testing.T, hook ygws.PeerSendHook) *whoServer {
 	t.Helper()
+	return newConfiguredWhoServer(t, func(srv *ygws.Server) { srv.OnPeerSend = hook })
+}
+
+// newConfiguredWhoServer is a whoServer whose server configure sets up before
+// it serves.
+func newConfiguredWhoServer(t *testing.T, configure func(*ygws.Server)) *whoServer {
+	t.Helper()
 	ws := &whoServer{srv: ygws.NewServer(), cancels: map[string]context.CancelCauseFunc{}}
 	ws.srv.HocuspocusFraming = true
-	ws.srv.OnPeerSend = hook
+	configure(ws.srv)
 	ws.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who := r.URL.Query().Get("who")
 		ctx, cancel := context.WithCancelCause(context.WithValue(r.Context(), sendHookContextKey{}, who))

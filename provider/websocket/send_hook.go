@@ -18,8 +18,9 @@ const (
 	// for state and carries no document content.
 	PeerSendSyncStep1
 	// PeerSendSyncStep2 is a SyncStep2: document content. The answer to a
-	// peer's SyncStep1, cut into Updates and a closing SyncStep2, is one
-	// message of this kind.
+	// peer's SyncStep1, cut into Updates and a closing SyncStep2 and headed
+	// by Server.StateAnswerStateless when it is set, is one message of this
+	// kind.
 	PeerSendSyncStep2
 	// PeerSendUpdate is an Update: document content.
 	PeerSendUpdate
