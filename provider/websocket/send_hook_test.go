@@ -619,7 +619,14 @@ func newWhoServer(t *testing.T, hook ygws.PeerSendHook) *whoServer {
 // it serves.
 func newConfiguredWhoServer(t *testing.T, configure func(*ygws.Server)) *whoServer {
 	t.Helper()
-	ws := &whoServer{srv: ygws.NewServer(), cancels: map[string]context.CancelCauseFunc{}}
+	return serveWho(t, ygws.NewServer(), configure)
+}
+
+// serveWho serves srv, Hocuspocus-framed and set up by configure, as a
+// whoServer.
+func serveWho(t *testing.T, srv *ygws.Server, configure func(*ygws.Server)) *whoServer {
+	t.Helper()
+	ws := &whoServer{srv: srv, cancels: map[string]context.CancelCauseFunc{}}
 	ws.srv.HocuspocusFraming = true
 	configure(ws.srv)
 	ws.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
