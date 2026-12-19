@@ -140,7 +140,7 @@ func TestInteg_StateAnswerStateless_HeadsEachAnswer(t *testing.T) {
 
 					without, with := answers(""), answers(answerMarker)
 					for i := range without {
-						var subs []int
+						subs := make([]int, 0, len(without[i]))
 						for _, frame := range without[i] {
 							tag, body := splitFrame(t, hocuspocus, frame)
 							require.Equal(t, tagSync, tag, "answer %d without the field is sync frames only", i+1)
