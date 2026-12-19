@@ -92,9 +92,10 @@ type StateAnswerHook func(info StateAnswerInfo) (release func(), err error)
 var errStateAnswerPanic = errors.New("ygo/websocket: OnStateAnswer panicked")
 
 // answerSyncStep1 answers step1, a peer's SyncStep1 message, with the series
-// of sync messages carrying what its sender is missing, through
-// Server.OnStateAnswer when one is set. A message the server cannot encode is
-// dropped and logged, as it is without a hook.
+// of sync messages carrying what its sender is missing, headed by
+// Server.StateAnswerStateless when it is set, through Server.OnStateAnswer
+// when one is set. A message the server cannot encode is dropped and logged,
+// as it is without a hook, and nothing is sent for it.
 func (p *peer) answerSyncStep1(step1 []byte) {
 	release, closeWith := p.beginStateAnswer(step1)
 	if closeWith != nil {
@@ -117,7 +118,7 @@ func (p *peer) answerSyncStep1(step1 []byte) {
 			"room", p.roomName, "err", err)
 		return
 	}
-	p.sendSyncSeries(reply)
+	p.sendStateAnswer(reply)
 }
 
 // beginStateAnswer runs Server.OnStateAnswer for the answer about to be

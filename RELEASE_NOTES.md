@@ -1,3 +1,34 @@
+## v1.55.1-legion.27
+
+This fork release is v1.55.1-legion.26 with one opt-in `provider/websocket`
+field. A server that does not set it sends exactly the frames it sent
+before.
+
+### A Stateless message marks where the answer to a SyncStep1 starts
+
+A server answers a peer's SyncStep1 with the room's state cut into frames of
+at most 64 KiB: Updates, and then a SyncStep2. The peer is in the room from
+its upgrade on, so an update of another peer that the room relays to it can
+arrive after the peer's SyncStep1 and before the first frame of the answer,
+and a client cannot tell that Update from a part of the answer.
+
+With `Server.StateAnswerStateless` set, every answer to a SyncStep1 starts
+with one Stateless (tag 5) message whose payload is the field's value. The
+server queues it in the same write as the answer's frames, so no other frame
+comes between it and the answer's first frame, and it never sends it without
+the answer: a refused answer, or a SyncStep1 that cannot be answered, sends
+neither. A client that reads the answer as one series can start the series
+at that message. A client that does not look for it receives one more
+Stateless message before each answer; this module's `provider/client`
+drops it.
+
+The payload must differ from every other Stateless payload the server's
+clients read, `PeerClose.Stateless` included. The server does not relay a
+peer's BroadcastStateless whose payload equals the field, so no peer can
+send the message to another; `OnStateless` still receives it. The message is
+one more frame of each answer in the peer's write queue, and counts against
+`PeerWriteQueueBytes` with the answer.
+
 ## v1.55.1-legion.22
 
 This fork release adds one opt-in `provider/websocket` server hook. There are
