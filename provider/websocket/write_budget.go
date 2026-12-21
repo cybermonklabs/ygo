@@ -84,9 +84,10 @@ func (p *peer) writeHandshake(frames ...[]byte) {
 // a single frame of the same bytes would have got: a peer already over budget
 // is closed and none of them is queued, and a peer under it takes them all.
 // One answer stays one answer however many frames it is cut into, also for
-// Server.OnPeerSend, which is asked about the frames once, as one message,
-// and holds or queues them together.
-func (p *peer) writeSeries(frames ...[]byte) {
+// Server.OnPeerSend, which is asked about the frames once, as one message of
+// kind (peerSendKindOfFrame reads it from the last frame), and holds or
+// queues them together.
+func (p *peer) writeSeries(kind PeerSendKind, frames ...[]byte) {
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
 	if p.closed || p.queueClosed || p.closingLocked() {
@@ -100,7 +101,7 @@ func (p *peer) writeSeries(frames ...[]byte) {
 		p.closeOverBudgetLocked("direct send", bytes)
 		return
 	}
-	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames, peerSendKindOfFrame) {
+	if p.server.OnPeerSend != nil && len(frames) > 0 && !p.offerLocked(nil, frames, kind) {
 		return
 	}
 	for _, f := range frames {

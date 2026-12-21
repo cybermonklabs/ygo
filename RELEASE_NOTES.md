@@ -1,3 +1,61 @@
+## v1.55.1-legion.30
+
+This fork release is v1.55.1-legion.28 with one opt-in `provider/websocket`
+field, `ConnectionConfig.AuthenticatedStateless`. There are no wire format
+changes, and a server that does not set it behaves exactly as before. The
+library code is v1.55.1-legion.29's, described below; this release adds
+tests of it.
+
+### What the field orders
+
+With the field set in a token answer, the server sends the peer one
+Stateless message carrying it right after the Authenticated message, in the
+same write, so no frame the server sends the peer comes between the two.
+The field orders only that frame. The room's state and room broadcasts can
+still reach the peer before Authenticated, as without the field: a token
+answer is not a gate on what the peer reads before it.
+
+### The tests this release adds
+
+A peer whose write queue or byte budget cannot take both messages is closed
+as for any frame that does not fit, and nothing is queued after
+Authenticated. An `OnPeerSend` hook that holds the pair holds both frames,
+and they go out together, in order, on its release. An answer from
+`OnTokenAuthContext` sends the pair as one from `OnTokenAuth` does. A
+payload with several invalid UTF-8 runs arrives with each run as one U+FFFD.
+When only `Authorize` sets the field, the connect frames are the frames sent
+without it.
+
+## v1.55.1-legion.29
+
+This fork release is v1.55.1-legion.28 with one opt-in `provider/websocket`
+field. There are no wire format changes, and a server that does not set it
+behaves exactly as before.
+
+### A Stateless message can come with Authenticated
+
+A server that answers a peer's in-band token with `OnTokenAuth` or
+`OnTokenAuthContext` could send nothing with the Authenticated message, and
+a message it sent later could reach the peer after a room broadcast, so the
+peer could act on the room before it read that message.
+
+With `ConnectionConfig.AuthenticatedStateless` set in the token answer, the
+server sends the peer one Stateless (tag 5) message whose payload is the
+field's value, right after the Authenticated message and in the same write,
+so no other frame the server sends the peer comes between them: a client
+can read it as the frame that follows Authenticated. This holds for a
+read-only answer as for a read-write one. A PermissionDenied is never
+followed by it, and invalid UTF-8 in the field is replaced with U+FFFD, as
+in the Authenticated message. The message is one more frame in the peer's
+write queue, and counts against `PeerWriteQueueBytes` with the Authenticated
+message. With `Server.OnPeerSend` set, the two are offered as one
+`PeerSendAuth` message, which goes ahead of held messages as the
+Authenticated message alone does.
+
+Only a token answer sends the message, and the `ConnectionConfig` that a
+token answer returns replaces the connection's: a token answer without the
+field sends none, whatever `Authorize` or an earlier token answer set.
+
 ## v1.55.1-legion.28
 
 This fork release is v1.55.1-legion.27 with one `provider/websocket` fix.

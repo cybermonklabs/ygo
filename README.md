@@ -629,6 +629,12 @@ To keep a read-only peer's presence, also set `AwarenessWhileReadOnly`. It appli
 return ygws.ConnectionConfig{ReadOnly: !isEditor(r), AwarenessWhileReadOnly: true}, true
 ```
 
+To send a peer one message with the answer to its in-band token, set `AuthenticatedStateless` in the `ConnectionConfig` that `OnTokenAuth` or `OnTokenAuthContext` returns. The server then sends one Stateless (tag 5) message carrying it right after the Authenticated message, in the same write, so no other frame the server sends the peer comes between them, and a client can read the frame after Authenticated as this message. A read-only answer sends it as a read-write one does, and a PermissionDenied never does. The `ConnectionConfig` a token answer returns replaces the connection's, so a token answer without the field sends none, and the field in `Authorize`'s answer sends nothing. With `Server.OnPeerSend` set, the two are offered as one `PeerSendAuth` message.
+
+```go
+return ygws.ConnectionConfig{ReadOnly: !isEditor(token), AuthenticatedStateless: admission(room)}, nil
+```
+
 ### Graceful shutdown
 
 `Server.Shutdown(ctx)` drains pending writes and closes peers. Adapters that implement `PersistenceAdapterContext` (v1.7.0) receive a context derived from the shutdown signal so they can abort in-flight DB calls instead of waiting for the driver's timeout.

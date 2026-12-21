@@ -505,7 +505,14 @@ func (p *peer) handleAuth(dec *encoding.Decoder) {
 	if cfg.ReadOnly {
 		scope = "readonly"
 	}
-	p.write(encodeAuthMessage(authTypeAuthenticated, scope))
+	authenticated := encodeAuthMessage(authTypeAuthenticated, scope)
+	if cfg.AuthenticatedStateless == "" {
+		p.write(authenticated)
+		return
+	}
+	// The payload is the token hook's string, coerced as encodeAuthMessage
+	// coerces the hook's other strings.
+	p.writeSeries(PeerSendAuth, authenticated, statelessFrame(strings.ToValidUTF8(cfg.AuthenticatedStateless, "\uFFFD")))
 }
 
 // safeTokenAuth calls hook, converting a panic into a denial.
@@ -1138,7 +1145,7 @@ func (p *peer) sendStateAnswer(msgs [][]byte) {
 	for _, msg := range msgs {
 		frames = append(frames, syncFrame(msg))
 	}
-	p.writeSeries(frames...)
+	p.writeSeries(peerSendKindOfFrame, frames...)
 }
 
 // sendAwareness writes an awareness message (outer type 1, VarBytes payload)
