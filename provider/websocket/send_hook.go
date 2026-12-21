@@ -12,7 +12,7 @@ type PeerSendKind int
 
 const (
 	// PeerSendOther is a message of no kind below: a Stateless message other
-	// than a refusal's, a close request.
+	// than a refusal's or one sent with an Auth answer, a close request.
 	PeerSendOther PeerSendKind = iota
 	// PeerSendSyncStep1 is a SyncStep1: the room's state vector, which asks
 	// for state and carries no document content.
@@ -31,7 +31,9 @@ const (
 	PeerSendAwareness
 	// PeerSendPong is the answer to a peer's Ping.
 	PeerSendPong
-	// PeerSendAuth is an answer to a peer's Auth message.
+	// PeerSendAuth is an answer to a peer's Auth message: with
+	// ConnectionConfig.AuthenticatedStateless set, the Authenticated message
+	// and the Stateless message after it are one message of this kind.
 	PeerSendAuth
 	// PeerSendRefusal is PeerClose.Stateless: a refusal's Stateless message
 	// to the peer the server is about to close. It answers no frame. When
@@ -70,12 +72,14 @@ type PeerSendInfo struct {
 // PeerSendHook is the signature of Server.OnPeerSend. It is called for each
 // message the server is about to queue for one peer: the relay of another
 // peer's update or awareness, the answer to the peer's SyncStep1 (one message
-// however many frames it is cut into), Server.BroadcastUpdate, the fan-out of
-// Server.Apply and of an injected update, a SyncStatus, a Pong and every other
-// message, but not the frames the server sends a peer on connect, which a
-// peer cannot ask for again. Messages to the peer go out in the order they
-// were queued, and the answers to a peer's frames in the order of its frames,
-// which is how a client pairs each SyncStatus with the frame it answers.
+// however many frames it is cut into), an Auth answer (one message with
+// ConnectionConfig.AuthenticatedStateless's Stateless message when that is
+// set), Server.BroadcastUpdate, the fan-out of Server.Apply and of an injected
+// update, a SyncStatus, a Pong and every other message, but not the frames
+// the server sends a peer on connect, which a peer cannot ask for again.
+// Messages to the peer go out in the order they were queued, and the answers
+// to a peer's frames in the order of its frames, which is how a client pairs
+// each SyncStatus with the frame it answers.
 //
 // A non-nil wait holds the message: it goes at the end of the peer's own
 // ordered list of held messages, before the peer's write queue, and moves

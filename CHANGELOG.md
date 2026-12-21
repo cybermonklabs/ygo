@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.29] — 2026-12-21
+
+Fork release: v1.55.1-legion.28 with one opt-in `provider/websocket` field.
+No wire format changes, and a server that does not set it behaves exactly
+as before.
+
+### Added
+
+- **`provider/websocket`: `ConnectionConfig.AuthenticatedStateless`.** When
+  the `ConnectionConfig` that `OnTokenAuth` or `OnTokenAuthContext` returns
+  sets it, the server sends the peer one Stateless message carrying it right
+  after the Authenticated message, in the same write, so no other frame the
+  server sends the peer comes between them. A read-only peer gets it as a
+  read-write one does, and a PermissionDenied is never followed by it. With
+  `Server.OnPeerSend` set, the two are offered as one `PeerSendAuth`
+  message, which goes ahead of held messages as the Authenticated message
+  alone does. A token answer without the field sends no such message.
+
 ## [1.55.1-legion.28] — 2026-12-19
 
 Fork release: v1.55.1-legion.27 with one `provider/websocket` fix for a

@@ -1,3 +1,33 @@
+## v1.55.1-legion.29
+
+This fork release is v1.55.1-legion.28 with one opt-in `provider/websocket`
+field. There are no wire format changes, and a server that does not set it
+behaves exactly as before.
+
+### A Stateless message can come with Authenticated
+
+A server that answers a peer's in-band token with `OnTokenAuth` or
+`OnTokenAuthContext` could send nothing with the Authenticated message, and
+a message it sent later could reach the peer after a room broadcast, so the
+peer could act on the room before it read that message.
+
+With `ConnectionConfig.AuthenticatedStateless` set in the token answer, the
+server sends the peer one Stateless (tag 5) message whose payload is the
+field's value, right after the Authenticated message and in the same write,
+so no other frame the server sends the peer comes between them: a client
+can read it as the frame that follows Authenticated. This holds for a
+read-only answer as for a read-write one. A PermissionDenied is never
+followed by it, and invalid UTF-8 in the field is replaced with U+FFFD, as
+in the Authenticated message. The message is one more frame in the peer's
+write queue, and counts against `PeerWriteQueueBytes` with the Authenticated
+message. With `Server.OnPeerSend` set, the two are offered as one
+`PeerSendAuth` message, which goes ahead of held messages as the
+Authenticated message alone does.
+
+Only a token answer sends the message, and the `ConnectionConfig` that a
+token answer returns replaces the connection's: a token answer without the
+field sends none, whatever `Authorize` or an earlier token answer set.
+
 ## v1.55.1-legion.28
 
 This fork release is v1.55.1-legion.27 with one `provider/websocket` fix.

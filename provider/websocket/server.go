@@ -1006,6 +1006,22 @@ type ConnectionConfig struct {
 	// returns replaces the connection's, so a token answer without it turns it
 	// off.
 	AwarenessWhileReadOnly bool
+
+	// AuthenticatedStateless, when nonempty, is sent to the peer as one
+	// Stateless (tag 5) message right after each Authenticated message of a
+	// token answer that sets it, in the same write, so no other frame the
+	// server sends the peer can come between them: a client can read the
+	// frame that follows Authenticated as this message. A read-only answer
+	// sends it as a read-write one does, and a PermissionDenied never does.
+	// Invalid UTF-8 in it is replaced with U+FFFD, as in the Authenticated
+	// message. It is one more frame in the peer's write queue, charged to
+	// PeerWriteQueueBytes with the Authenticated message. With
+	// Server.OnPeerSend set, the hook is asked about the two once, as one
+	// PeerSendAuth message. The ConnectionConfig a token answer returns
+	// replaces the connection's, so a token answer without the field sends
+	// none, and the field in Authorize's answer sends nothing. The zero
+	// value sends no such message.
+	AuthenticatedStateless string
 }
 
 // Server is a net/http-compatible WebSocket handler.
@@ -1323,9 +1339,10 @@ type Server struct {
 	// Auth message (tag 2). A nil error accepts the connection and replies
 	// Authenticated (scope from the returned ConnectionConfig.ReadOnly; the
 	// returned ConnectionConfig, its AwarenessWhileReadOnly included, replaces
-	// the one Authorize gave the connection); a non-nil error replies
-	// PermissionDenied(err) and closes with WS 4401. When OnTokenAuth and
-	// OnTokenAuthContext are both nil, tag-2 frames are silently ignored
+	// the one Authorize gave the connection), followed in the same write by
+	// its AuthenticatedStateless message when that is set; a non-nil error
+	// replies PermissionDenied(err) and closes with WS 4401. When OnTokenAuth
+	// and OnTokenAuthContext are both nil, tag-2 frames are silently ignored
 	// (unchanged legacy behavior).
 	//
 	// OnTokenAuth complements the HTTP-boundary AuthFunc/Authorize; it does not
