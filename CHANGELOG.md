@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.30] — 2026-12-21
+
+Fork release: v1.55.1-legion.28 with one opt-in `provider/websocket` field,
+`ConnectionConfig.AuthenticatedStateless`. No wire format changes, and a
+server that does not set it behaves exactly as before. The library code is
+v1.55.1-legion.29's; this release adds tests of it.
+
+### Changed
+
+- **`provider/websocket`: tests of `ConnectionConfig.AuthenticatedStateless`.**
+  They cover a write queue or byte budget that cannot take the Authenticated
+  message and the Stateless message (the peer is closed and nothing follows
+  Authenticated), an `OnPeerSend` hook that holds the pair (neither frame
+  goes out before its release), an answer from `OnTokenAuthContext`, a
+  payload with several invalid UTF-8 runs, and the connect frames when only
+  `Authorize` sets the field. The field orders only the frame right after
+  Authenticated: the room's state and its broadcasts can still reach the
+  peer before Authenticated.
+
 ## [1.55.1-legion.29] — 2026-12-21
 
 Fork release: v1.55.1-legion.28 with one opt-in `provider/websocket` field.

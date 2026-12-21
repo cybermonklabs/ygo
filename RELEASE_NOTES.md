@@ -1,3 +1,31 @@
+## v1.55.1-legion.30
+
+This fork release is v1.55.1-legion.28 with one opt-in `provider/websocket`
+field, `ConnectionConfig.AuthenticatedStateless`. There are no wire format
+changes, and a server that does not set it behaves exactly as before. The
+library code is v1.55.1-legion.29's, described below; this release adds
+tests of it.
+
+### What the field orders
+
+With the field set in a token answer, the server sends the peer one
+Stateless message carrying it right after the Authenticated message, in the
+same write, so no frame the server sends the peer comes between the two.
+The field orders only that frame. The room's state and room broadcasts can
+still reach the peer before Authenticated, as without the field: a token
+answer is not a gate on what the peer reads before it.
+
+### The tests this release adds
+
+A peer whose write queue or byte budget cannot take both messages is closed
+as for any frame that does not fit, and nothing is queued after
+Authenticated. An `OnPeerSend` hook that holds the pair holds both frames,
+and they go out together, in order, on its release. An answer from
+`OnTokenAuthContext` sends the pair as one from `OnTokenAuth` does. A
+payload with several invalid UTF-8 runs arrives with each run as one U+FFFD.
+When only `Authorize` sets the field, the connect frames are the frames sent
+without it.
+
 ## v1.55.1-legion.29
 
 This fork release is v1.55.1-legion.28 with one opt-in `provider/websocket`

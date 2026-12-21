@@ -156,8 +156,7 @@ func peerSendKind(frame []byte) PeerSendKind {
 }
 
 // peerSendKindOfFrame asks offerLocked to read a message's kind from its
-// frames (peerSendKind), as for every message but a refusal's Stateless
-// message. No message is of this kind.
+// frames (peerSendKind). No message is of this kind.
 const peerSendKindOfFrame PeerSendKind = -1
 
 // passesHeld is whether a message of kind k that the hook lets go goes ahead

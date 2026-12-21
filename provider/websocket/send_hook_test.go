@@ -645,10 +645,17 @@ func serveWho(t *testing.T, srv *ygws.Server, configure func(*ygws.Server)) *who
 // join dials the room as who and drains its handshake.
 func (ws *whoServer) join(t *testing.T, who string) *gws.Conn {
 	t.Helper()
+	conn := ws.dial(t, who)
+	hpDrainHandshake(t, conn, "room", crdt.New())
+	return conn
+}
+
+// dial dials the room as who and reads nothing.
+func (ws *whoServer) dial(t *testing.T, who string) *gws.Conn {
+	t.Helper()
 	conn, _, err := gws.DefaultDialer.Dial(wsURL(ws.ts, "room")+"?who="+who, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	hpDrainHandshake(t, conn, "room", crdt.New())
 	return conn
 }
 
