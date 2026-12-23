@@ -153,7 +153,7 @@ func (rs *roomStores) openLog(doc *crdt.Doc) {
 // not handed to any observer either, the persistence's included, so no store
 // will hold what it changed: it is settled at once, as not stored, so every
 // answer whose verdict the room instance reads from then on is 0, as after a
-// store that failed (roomStores). The log's base is not wanted.
+// store that failed (roomStores). The log records no base (openLog).
 func (rs *roomStores) armLoggedLocked() {
 	if rs.log == nil {
 		return

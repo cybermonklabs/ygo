@@ -126,13 +126,13 @@ func (l *UpdateLog) Pending() int {
 	return len(l.updates)
 }
 
-// Reset hands over every logged update no Drain has taken, drops a recorded
-// base no Drain has taken, and makes the next transaction to commit record a
-// fresh base (none for a log opened without one), so a reader whose replica
-// can no longer follow the log can start again from that base. It runs under
-// d's lock, so every transaction
-// commits either before Reset, and its update is in the returned slice (or
-// was drained before), or after it, and is logged after the fresh base.
+// Reset hands over every logged update no Drain has taken and drops any
+// recorded base. The next commit records a fresh base so a reader can
+// rebuild its replica. A log opened without a base still records none.
+//
+// Reset runs under d's lock. An update committed before Reset is either
+// returned or was drained earlier. An update committed after Reset is
+// logged after the fresh base, if the log records one.
 //
 // Reset takes d's lock: call it from an observer or any other goroutine, but
 // never from inside a Transact callback. On a closed log it returns nil.
