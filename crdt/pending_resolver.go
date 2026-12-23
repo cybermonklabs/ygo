@@ -282,7 +282,22 @@ func parkWithinUpdatePending(txn *Transaction, pending []*Item) error {
 		// document holds as a range record, not as bytes of content. A widened
 		// range is no heap, so the grown span is not charged; the arriving GC
 		// struct is bounded like any other, by Decoded and Structs.
+		// A merge can park more clocks by extending a held GC struct
+		// without appending any arrival. Include the extension in the
+		// commit note and its log.
+		var grown []*Item
+		if txn.doc.commitNote != nil {
+			for i, held := range pl.held {
+				keep := pl.keepHeld[i]
+				if keep.kept() && keep.end > held.ID.Clock+held.Content.Len() {
+					grown = append(grown, held.Item)
+				}
+			}
+		}
 		pending = s.pending.apply(pl, pending, s.parked != nil && len(s.parked.items) > 0)
+		if len(grown) != 0 {
+			txn.noteParked(grown)
+		}
 	}
 	from := 0
 	if s.pending != nil {

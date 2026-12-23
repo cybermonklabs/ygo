@@ -90,14 +90,18 @@ type Transaction struct {
 	// refused marks a remote apply that failed before integrating, so the
 	// commit fires nothing.
 	refused bool
+	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
+	// or a Doc.Speculate prior's.
+	apply applyOptions
 }
 
 // transactionParked is what one transaction parked, which a failed apply's
 // landed update carries (encodeTxnV1Locked); each document keeps one, since
 // its transactions run one at a time.
 type transactionParked struct {
-	items   []*Item     // the first run is a view of the pending queue
-	deletes []DeleteSet // sharing ranges that nothing changes
+	items      []*Item     // the first run is a view of the pending queue
+	deletes    []DeleteSet // sharing ranges that nothing changes
+	newDeletes bool        // whether a commit note needs to report a change to the pending delete set
 	// left is what a drain took out of the queue after the park, so the
 	// structs still parked are found without a pass over the queue; a merge
 	// runs before the transaction's one park and cannot take them.
@@ -123,10 +127,13 @@ func (t *Transaction) noteParked(run []*Item) {
 	p.items = append(p.items, run...)
 }
 
-// noteParkedDeletes records ds, which this transaction parked.
+// noteParkedDeletes records ds before it is merged into the pending deletes.
 func (t *Transaction) noteParkedDeletes(ds DeleteSet) {
 	p := t.parkRecord()
 	p.deletes = append(p.deletes, ds)
+	if !p.newDeletes && t.doc.commitNote != nil {
+		p.newDeletes = ds.extends(t.doc.store.pendingDs)
+	}
 }
 
 // changesDoc reports whether t deleted something or added structs, the
@@ -137,6 +144,23 @@ func (t *Transaction) changesDoc() bool {
 		return true
 	}
 	for client := range t.doc.store.clients {
+		if t.doc.store.NextClock(client) != t.beforeState.Clock(client) {
+			return true
+		}
+	}
+	return false
+}
+
+// changesDocAmong is changesDoc for a transaction that knows the clients it
+// can have added structs for: it reads only their clocks, so it costs what
+// the transaction touched and not the store's client count. clients may name
+// a client twice, or one whose structs only parked; it must name every client
+// the transaction added a struct for, or the answer is changesDoc's no longer.
+func (t *Transaction) changesDocAmong(clients []ClientID) bool {
+	if len(t.deleteSet.clients) > 0 {
+		return true
+	}
+	for _, client := range clients {
 		if t.doc.store.NextClock(client) != t.beforeState.Clock(client) {
 			return true
 		}
@@ -242,6 +266,7 @@ func (t *Transaction) assertLive(method string) {
 func (t *Transaction) GetText(name string) *YText {
 	checkUTF8("Transaction.GetText", "name", name)
 	t.assertLive("GetText")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getTextLocked(name)
 }
 
@@ -251,6 +276,7 @@ func (t *Transaction) GetText(name string) *YText {
 func (t *Transaction) GetMap(name string) *YMap {
 	checkUTF8("Transaction.GetMap", "name", name)
 	t.assertLive("GetMap")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getMapLocked(name)
 }
 
@@ -260,6 +286,7 @@ func (t *Transaction) GetMap(name string) *YMap {
 func (t *Transaction) GetArray(name string) *YArray {
 	checkUTF8("Transaction.GetArray", "name", name)
 	t.assertLive("GetArray")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getArrayLocked(name)
 }
 
@@ -269,6 +296,7 @@ func (t *Transaction) GetArray(name string) *YArray {
 func (t *Transaction) GetXmlFragment(name string) *YXmlFragment {
 	checkUTF8("Transaction.GetXmlFragment", "name", name)
 	t.assertLive("GetXmlFragment")
+	t.keepSpeculativeRoot(name)
 	return t.doc.getXmlFragmentLocked(name)
 }
 
@@ -738,6 +766,13 @@ type boundedApplyState struct {
 	// (noteApplyReport, reportApply).
 	report    ApplyReport
 	reportDue bool
+	// drainRefused is the apply's error when the document's apply check
+	// refused what the drain landed and the drain was taken back while the
+	// update stands, and checkPanic is what the check panicked with, raised
+	// to the caller once the transaction has committed (checkDrain,
+	// runCheck).
+	drainRefused error
+	checkPanic   any
 }
 
 // beginBoundedApply returns txn's bounded apply state, made on first use.

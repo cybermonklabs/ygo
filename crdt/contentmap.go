@@ -83,13 +83,7 @@ func DeleteSetFromDoc(doc *Doc) *IDSet {
 	doc.mu.Lock()
 	ds := buildDeleteSet(doc.store)
 	doc.mu.Unlock()
-	out := NewIDSet()
-	for client, ranges := range ds.clients {
-		for _, r := range ranges {
-			out.Add(client, r.Clock, r.Len)
-		}
-	}
-	return out
+	return idSetOfDeleteSet(ds)
 }
 
 // CreateContentMapFromContentIDs stamps every insert range with insertAttrs and

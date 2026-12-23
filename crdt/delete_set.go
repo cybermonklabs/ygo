@@ -133,6 +133,21 @@ func (ds *DeleteSet) IsDeleted(id ID) bool {
 	return false
 }
 
+// extends reports whether ds adds any clock not already covered by prior.
+// prior's ranges are sorted and compacted, as the pending delete set's are.
+func (ds DeleteSet) extends(prior DeleteSet) bool {
+	for client, ranges := range ds.clients {
+		held := prior.clients[client]
+		for _, r := range ranges {
+			i := sort.Search(len(held), func(i int) bool { return held[i].Clock+held[i].Len > r.Clock })
+			if i == len(held) || held[i].Clock > r.Clock || held[i].Clock+held[i].Len < r.Clock+r.Len {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Merge incorporates all ranges from other into ds, appending other's new
 // clients after ds's (Yjs mergeDeleteSets order).
 func (ds *DeleteSet) Merge(other DeleteSet) {
@@ -230,8 +245,8 @@ func applyDecodedDeleteSet(txn *Transaction, ds DeleteSet, err error) error {
 		return wrapUpdateErr(err)
 	}
 	if len(unresolvable.clients) > 0 {
-		parkDeletes(txn, unresolvable)
 		txn.noteParkedDeletes(unresolvable)
+		parkDeletes(txn, unresolvable)
 	}
 	return nil
 }

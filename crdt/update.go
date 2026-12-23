@@ -51,7 +51,7 @@ var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass more items 
 // RefusedUpdateError is the error ApplyUpdateV1 and ApplyUpdateV2 return for a
 // remote update a bounded document (WithMaxIntegrateScan,
 // WithIntegrateScanBudget, WithApplyBudget, WithAllowedRoots,
-// WithRefusedContent) refused and took
+// WithRefusedContent, WithApplyCheck) refused and took
 // back. The refused apply commits no transaction an observer sees, so this
 // error is what reports the work it did.
 //
@@ -59,7 +59,9 @@ var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass more items 
 // reached the apply's limit, ErrApplyBudget when it decoded or added more than
 // its budget allows, ErrRootNotAllowed when it named a root the document does
 // not allow, ErrContentNotAllowed when it carried a kind of content the
-// document does not take, otherwise an error wrapping ErrInvalidUpdate.
+// document does not take, an error wrapping both ErrApplyCheck and the
+// check's own error when the document's apply check refused what it left,
+// otherwise an error wrapping ErrInvalidUpdate.
 // Unwrap returns it, so errors.Is matches either, and Error is its message.
 //
 // Scanned is the number of items the refused apply's conflict scans passed,
@@ -147,9 +149,20 @@ func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
 // follow it, once its observers have fired, to clean up the format markers it
 // left redundant, as in Yjs, with its own update and observer callbacks.
 func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
+	return ApplyUpdateV1With(doc, update, origin)
+}
+
+// ApplyUpdateV1With is ApplyUpdateV1 with options for this apply
+// (WithoutFormatCleanup, WithoutPendingRetry). With none it is ApplyUpdateV1.
+func ApplyUpdateV1With(doc *Doc, update []byte, origin any, opts ...ApplyOption) error {
+	var o applyOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
+		txn.apply = o
 		applyErr = applyV1Txn(txn, update)
 	}, origin)
 	return applyErr
@@ -278,6 +291,15 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 	if s.pending == nil && len(s.pendingDs.clients) == 0 {
 		return state
 	}
+	return mergeParts(state, parkedParts(doc, sv, encode), merge)
+}
+
+// parkedParts encodes, for a receiver whose state vector is sv, each struct
+// still parked as an update of its own, and each client's parked delete
+// ranges as another, so that a merge leaves out a part that does not merge
+// alone (withParked, mergeParts).
+func parkedParts(doc *Doc, sv StateVector, encode func(map[ClientID][]*Item, DeleteSet, StateVector) []byte) [][]byte {
+	s := doc.store
 	var parts [][]byte
 	if s.pending != nil {
 		// One update per item, so one that does not merge is left out alone.
@@ -292,7 +314,7 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 		ds.clients[client] = ranges
 		parts = append(parts, encode(nil, ds, sv))
 	}
-	return mergeParts(state, parts, merge)
+	return parts
 }
 
 // mergeParts merges parts into state, leaving out each part that does not
@@ -361,7 +383,10 @@ func UpdateV2ToV1(v2 []byte) ([]byte, error) {
 func EncodeStateVectorV1(doc *Doc) []byte {
 	doc.mu.Lock()
 	defer doc.mu.Unlock()
-	sv := doc.store.StateVector()
+	return encodeStateVector(doc.store.StateVector())
+}
+
+func encodeStateVector(sv StateVector) []byte {
 	clients := clientsSorted(sv)
 	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
 		enc.WriteVarUint(uint64(len(clients)))
@@ -404,6 +429,10 @@ func DecodeStateVectorV1(data []byte) (StateVector, error) {
 // encodeV1Locked encodes the structs of doc newer than sv, and ds, as a V1
 // update. Called with the document lock held.
 func encodeV1Locked(doc *Doc, sv StateVector, ds DeleteSet) []byte {
+	return encodeV1LockedWithDeletes(doc, sv, ds, nil)
+}
+
+func encodeV1LockedWithDeletes(doc *Doc, sv StateVector, ds DeleteSet, projection *speculativeDeletes) []byte {
 	type clientGroup struct {
 		client     ClientID
 		items      []*Item
@@ -435,6 +464,9 @@ func encodeV1Locked(doc *Doc, sv StateVector, ds DeleteSet) []byte {
 				offset := uint64(0)
 				if i == 0 && g.startClock > item.ID.Clock {
 					offset = g.startClock - item.ID.Clock
+				}
+				if projection != nil && projection.encode(enc, item, offset) {
+					continue
 				}
 				encodeItem(enc, item, offset)
 			}
@@ -762,8 +794,9 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 			return
 		}
 		// A bounded document rolls a failed apply back whole, so it drains
-		// only an apply that succeeded.
-		if retErr == nil || txn.applyJournal() == nil {
+		// only an apply that succeeded. An apply made WithoutPendingRetry
+		// drains nothing.
+		if !txn.apply.noPendingRetry && (retErr == nil || txn.applyJournal() == nil) {
 			retErr = drainAfterApply(txn, retErr)
 		}
 		retErr = endRemoteApply(txn, retErr)
@@ -843,7 +876,9 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 		return err
 	}
 
-	return nil
+	// 4. The document's apply check judges what the update left, before the
+	//    drain, where a refusal still rolls the whole apply back (checkApply).
+	return checkApply(txn)
 }
 
 // drainAfterApply drains the pending queue last in every apply that began to
@@ -873,7 +908,7 @@ func drainAfterApply(txn *Transaction, err error) (retErr error) {
 	// the update's: refusing the update would roll the drop back too and put
 	// the struct back in the queue, so every later update that fills its gap
 	// would be refused. The update stands, and the struct stays dropped.
-	if retErr == nil && txn.applyJournal() == nil {
+	if retErr == nil && (txn.applyJournal() == nil || txn.isSpeculative() && !txn.doc.scanBounded()) {
 		retErr = drainErr
 	}
 	return retErr

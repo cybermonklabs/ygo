@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-sami.43] — 2026-12-03
+
+Adds reads inside a transaction, a struct count for `Doc.Speculate`, and two
+options for one apply. No wire format changes, and a document that does not
+use the new APIs behaves as before.
+
+### Added
+
+- **`crdt.Transaction.MapGet`, `MapEntries`, `StateVector`,
+  `PendingDeleteRanges` and `EncodePendingAsUpdateV1`** — read a map, the
+  state vector and the parked work inside a `Transact` or `Doc.Speculate`
+  callback, where the locking reads deadlock. They panic once the
+  transaction has committed.
+- **`crdt.Transaction.EachXMLAttribute`** — calls a function with each
+  attribute `GetAttributeValues` returns, with no map.
+- **`crdt.YText.EachContentKind`** — calls a function with the content kind of
+  each live item of a text, with no lock and no allocation.
+- **`crdt.WithEncodeStructCount`** — a `Doc.Speculate` option that reports how
+  many structs the full V1 encode would write once the function's transaction
+  has finished, parked structs and skips included, without encoding.
+- **`crdt.ApplyUpdateV1With`, `WithoutFormatCleanup` and
+  `WithoutPendingRetry`** — options for one apply, which `Doc.Speculate` also
+  applies to its priors: no format cleanup after the apply, and no retry of
+  the structs and delete ranges parked before it.
+
+Tests: `TestSpeculateReadsTheMapInsideItsFunction`,
+`TestSpeculateReadsTheStateVectorInsideItsFunction`,
+`TestElementAttributeWalkAnswersAsGetAttributeValues`,
+`TestSpeculateReportsTheStructCountItsEncodeWouldWrite`,
+`TestTextItemWalkReportsEachContentKind`,
+`TestSpeculateReadsThePendingWorkInsideItsFunction`,
+`TestSpeculateAppliesPriorsWithoutFormatCleanup`,
+`TestSpeculateLeavesAnExistingQueueParkedUnderTheOption`, and
+`TestApplyUpdateLeavesTheExistingQueueParkedUnderTheOption`.
+
+## [1.55.1-sami.42] — 2026-12-02
+
+Adds three opt-in document APIs. No wire format changes, and a document that
+does not use the new APIs behaves as before.
+
+### Added
+
+- **`crdt.Doc.View`** — reads one version of the live document under a read
+  lock. The view can clone the document, encode its full V1 state, and read
+  its state vector without taking a second lock. Read the view only on the
+  callback's goroutine. A read after the callback returns panics on any
+  goroutine. A read already running on another goroutine is not protected.
+- **`crdt.WithCommitNote`, `Doc.SetCommitNote`, and `LoggedUpdate.Note`** —
+  run a callback once under the write lock for each changed commit. This
+  includes updates that only park data, updates that drain parked data, and
+  format cleanup. Refused updates and no-op transactions produce no note.
+  Each open update log receives the same note for that commit.
+- **`crdt.Doc.Speculate`** — applies prior V1 updates in order, then returns
+  only the local transaction's V1 delta for the requested client ID. It
+  keeps a prior update that a bounded apply accepts even if the apply rolls
+  back its drain of parked data. It restores the document on success, error,
+  or panic, including its clocks, deletions, and pending queue. It runs no
+  observers, update logs, commit notes, or garbage collection.
+  Apply bounds judge prior updates without garbage collection between them.
+  A prior can exceed a bound here even if `ApplyUpdate` would accept it
+  after collecting. `Speculate` returns the bound's error and restores the
+  document.
+
+Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
+`TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,
+`TestSpeculateLeavesTheDocumentByteIdentical`, and
+`TestSpeculateWritesWhatACloneWrites`.
+
 ## [1.55.1-sami.41] — 2026-12-02
 
 Fork release on [1.55.1-sami.11](https://github.com/sjawhar/ygo/releases/tag/v1.55.1-sami.11).
@@ -38,6 +106,77 @@ and a server that does not set it behaves exactly as before.
   and the peer sees 1006 instead of the code; an embedder whose peers may
   still be taking a large frame when their session is revoked can set a
   longer one so the code reaches them.
+
+## [1.55.1-sami.32] — 2026-11-20
+
+Adds `ApplyView.Drained`. No wire format changes, and a check that does not
+call it behaves exactly as before.
+
+### Added
+
+- **`crdt.ApplyView.Drained() bool`** — whether the apply check's run judges
+  what the drain of the pending queue landed (true) or what the update itself
+  left (false). The check runs on the update where the update changed the
+  document and on the drain where the drain landed something, so the one run
+  of an apply whose update changed nothing, or only parked, is the drain's.
+
+## [1.55.1-sami.24] — 2026-11-18
+
+Makes the apply check cost each apply what the apply touched. No API or wire
+format changes, and the check runs, sees and refuses exactly as before.
+
+### Changed
+
+- **`crdt.WithApplyCheck` no longer walks every client the document holds on
+  each remote apply.** Whether an apply changed the document, which decides
+  whether its check runs, was answered by comparing the clock of every client
+  the store holds with the transaction's, and whether the drain of the
+  pending queue landed anything by a second such walk, on every apply and
+  whatever the check answered. The apply now asks its delete set and the
+  clocks of the clients it added or parked a struct for, the only clients
+  whose clocks it can have moved, and a drain that finds neither parked
+  structs nor parked deletes lands nothing and is not judged. A drain that
+  finds either is judged as before.
+
+## [1.55.1-sami.17] — 2026-11-17
+
+Adds one opt-in document option. No wire format changes, and a document that
+sets no check behaves exactly as before.
+
+### Added
+
+- **`crdt.WithApplyCheck` / `Doc.SetApplyCheck`** — a check that refuses a
+  remote update by what it leaves the document holding, for a bound the
+  update's bytes do not show and only the integrated result can be measured
+  against. As each remote apply has integrated the update's structs and
+  applied its delete set, and before its transaction commits, the document
+  calls the check with the apply's origin and an `ApplyView` of the document
+  as the update left it. An error refuses the update: the apply is rolled back
+  whole, the document is left byte for byte as it was, no observer fires, and
+  the apply returns a `RefusedUpdateError` wrapping `ErrApplyCheck` and the
+  check's error. The drain of the pending queue is checked on its own, since
+  what it lands was parked by other updates: a refusal there takes back the
+  drain alone, the update that filled the gap stands, and the apply returns an
+  error wrapping `ErrApplyCheckDrain` and the check's error, which is not a
+  `RefusedUpdateError`. A check that panics has the apply, or its drain, taken
+  back the same way, and the panic then reaches the caller once the
+  transaction has committed. `ApplyView` reads without the document's lock,
+  which the apply holds (`TextString`, `TextDelta`, `MapGet`, `MapEntries`,
+  `ArraySlice`, `ChangedTypes`), holds no transaction to write with, reads only
+  its own document and reads nothing once the check has returned. The check
+  runs under the document's write lock, once for each remote apply that
+  changes the document and once more for a drain that lands parked content,
+  so it must cost in proportion to the change. A document with a check is a
+  bounded document: it applies every remote update whole or not at all, and
+  refuses a remote update carrying a subdocument or a move.
+- **`provider/websocket` and `provider/http` treat a refused drain as an
+  applied update.** An apply error wrapping `crdt.ErrApplyCheckDrain` means
+  the update stood, so the sending peer is answered `SyncStatus(1)` and its
+  update is relayed to the room's other peers, as for any applied update. An
+  `OnPeerUpdate` hook's `apply` still returns the error, and the peer is
+  answered as applied. An update the cluster relay delivers goes out to
+  local peers and `Inject` returns no error, and the HTTP provider answers
+  204. What the drain would have landed is neither applied nor relayed.
 
 ## [1.55.1-sami.10] — 2026-11-12
 

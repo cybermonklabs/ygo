@@ -1,3 +1,101 @@
+## v1.55.1-sami.43
+
+This release adds reads that run inside a transaction, a struct count for
+`Doc.Speculate`, and two options for one apply of an update. There are no
+wire format changes, and a document that does not use them behaves as before.
+
+### Read the document inside a transaction
+
+`YMap.Get`, `YMap.Entries`, `Doc.StateVector` and `Doc.PendingStats` take the
+document's lock, so inside a `Transact` or `Doc.Speculate` callback they
+deadlock. The transaction now gives the same answers without a lock:
+`Transaction.MapGet`, `Transaction.MapEntries`, `Transaction.StateVector`,
+and `Transaction.PendingDeleteRanges`, the number of parked delete ranges.
+`Transaction.EncodePendingAsUpdateV1` encodes the parked structs and delete
+ranges as one update, as the full encode merges them, and returns nil when
+nothing is parked. `Transaction.EachXMLAttribute` calls a function with each
+attribute `GetAttributeValues` returns, the preliminary attributes of a
+detached element included, and builds no map. Each read panics once the
+transaction has committed.
+
+`YText.EachContentKind` calls a function with the content kind of each live
+item of a text, the value's kind for an embed, in document order. It takes no
+lock and allocates nothing, so it runs inside a transaction and inside a
+`Doc.View` callback.
+
+### Count the structs of a full encode
+
+`WithEncodeStructCount` makes `Doc.Speculate` report, after its function's
+transaction has finished and before the document is restored, how many
+structs `EncodeStateAsUpdateV1` would write: the store's structs, the parked
+ones, and a skip struct before each parked struct past a gap. An apply of
+that update compares the same count with its cap of 1<<20 structs. The count
+is made without encoding.
+
+### Apply an update without its cleanup or its retry
+
+`ApplyUpdateV1With` takes options for one apply, and `Doc.Speculate` applies
+the same options to each of its prior updates. `WithoutFormatCleanup` runs no
+format cleanup after the apply. `WithoutPendingRetry` does not retry what the
+document held parked before the apply, neither its pending structs nor its
+pending delete ranges, so they stay parked until a later apply retries them.
+With neither option, an apply and `Doc.Speculate` behave as before.
+
+Tests: `TestSpeculateReadsTheMapInsideItsFunction`,
+`TestSpeculateReadsTheStateVectorInsideItsFunction`,
+`TestElementAttributeWalkAnswersAsGetAttributeValues`,
+`TestSpeculateReportsTheStructCountItsEncodeWouldWrite`,
+`TestTextItemWalkReportsEachContentKind`,
+`TestSpeculateReadsThePendingWorkInsideItsFunction`,
+`TestSpeculateAppliesPriorsWithoutFormatCleanup`,
+`TestSpeculateLeavesAnExistingQueueParkedUnderTheOption`, and
+`TestApplyUpdateLeavesTheExistingQueueParkedUnderTheOption`.
+
+## v1.55.1-sami.42
+
+This release adds three opt-in document APIs. There are no wire format
+changes, and a document that does not use them behaves as before.
+
+### Read one version of the live document
+
+`Doc.View` holds the read lock for the callback. Use its `ApplyView` to read
+text, maps, arrays, and XML without taking another lock. The view can also
+clone the document, encode its full V1 state, or return its state vector
+while a writer waits. Read the view only on the callback's goroutine. A read
+after the callback returns panics on any goroutine. A read already running on
+another goroutine when the callback returns is not protected.
+
+### Attach a note to a commit
+
+`crdt.WithCommitNote` and `Doc.SetCommitNote` install a callback that reads the
+committed state under the write lock, before any observer runs. It runs once
+per changed transaction. A remote apply can park data, drain parked data, or
+do both within one transaction. Format cleanup, if it changes the document,
+is a separate commit. A refusal or a no-op produces no note. Every open
+update log stores the callback's result as `LoggedUpdate.Note`.
+
+### Encode a transaction without committing it
+
+`Doc.Speculate` temporarily applies the given prior V1 updates in order under
+the write lock. It then runs a local transaction using the given client ID
+and encodes only that transaction's V1 update. It uses a journal, not a copy
+of the document. If a bounded apply accepts a prior update but rolls back its
+drain of parked data, the local transaction sees the accepted update without
+the drain's changes. The journal restores the original state and pending
+queue. An error returns no update. A panic continues after restoration.
+Speculation never changes the document's client ID, calls an observer, logs
+an update, makes a commit note, or runs garbage collection.
+
+Apply bounds judge the prior updates without garbage collection between
+them. A prior can exceed a bound here even if `ApplyUpdate` would accept it
+after collecting. `Speculate` returns the bound's error and restores the
+original state.
+
+Tests: `TestViewReadsBesideTransactions`, `TestViewRefusesAReadAfterItReturns`,
+`TestViewCopiesWhileAWriterWaits`, `TestCommitNoteSeesEveryCommit`,
+`TestSpeculateLeavesTheDocumentByteIdentical`, and
+`TestSpeculateWritesWhatACloneWrites`.
+
 ## v1.55.1-sami.41
 
 This fork release retains the complete
@@ -43,6 +141,101 @@ close as 1006 rather than the code. An embedder that revokes sessions of peers
 that may still be taking a large frame on a slow link can set a longer
 deadline so the code reaches them. The connection stays open, with the peer's
 input dropped, while the frame waits.
+
+## v1.55.1-sami.32
+
+This release adds one read method to the apply check's view. There are no
+wire format changes, and a check that does not call it behaves as before.
+
+### Which run of the apply check judges the drain
+
+A document's apply check (`crdt.WithApplyCheck`) runs at most twice on one
+remote apply: on the update, before the drain of the pending queue, where
+the update changed the document, and on the drain, where the drain landed
+something an earlier apply parked. Both runs received the same origin and a
+view, so a check that judges them differently could only count runs, and an
+apply whose update changed nothing - the document held all of it, or its
+structs only parked - has one run, the drain's.
+
+`ApplyView.Drained` now says which run the check is in: false on the
+update's, true on the drain's, for V1 and V2 applies and sync step 2 alike.
+
+## v1.55.1-sami.24
+
+This release changes what the apply check costs, and nothing it does. There
+are no API or wire format changes.
+
+### The apply check costs what each apply touched
+
+A document with an apply check (`crdt.WithApplyCheck`, `Doc.SetApplyCheck`)
+decides for each remote apply whether the apply changed the document, which
+is when its check runs, and whether the drain of the pending queue that ends
+the apply landed anything, which is when the check runs again. Each answer
+was a walk of every client the document holds, made on every apply whatever
+the check then answered, so the cost of one keystroke grew with the number of
+clients that ever wrote to the document.
+
+The apply now reads its delete set and the clocks of the clients it added or
+parked a struct for, which are the only clients whose clocks it can have
+moved. A drain that finds neither parked structs nor parked deletes lands
+nothing, so it is not judged; a drain that finds either is judged as before.
+The check is called for the same applies and the same drains as before, sees
+the same state and refuses the same updates.
+
+## v1.55.1-sami.17
+
+This release adds one opt-in document option. There are no wire format
+changes, and a document that sets no check behaves exactly as before.
+
+### A check of what a remote update leaves the document holding
+
+An update's bytes do not show what it does to a document: where each item
+lands, and what a deleted format item leaves formatted, depend on what the
+document already holds. A bound on the document's shape can therefore only be
+measured after the update integrates, and by then the update had committed,
+its observers had run and it had been relayed.
+
+`crdt.WithApplyCheck` and `Doc.SetApplyCheck` set a check that runs after a
+remote apply integrates and before its transaction commits. It receives the
+apply's origin, so an owner can pass its own loads without measuring them, and
+an `ApplyView` of the document as the update left it. An error refuses the
+update: the apply is rolled back whole, as every refusal of a bounded document
+is, so the document is left byte for byte as it was, no observer fires and
+nothing is relayed, and the apply returns a `RefusedUpdateError` wrapping
+`ErrApplyCheck` and the check's own error.
+
+The drain of the pending queue is judged on its own. What it lands was parked
+by other updates, under client IDs no peer has to prove are its own, so
+refusing the update that fills their gap would let one peer have every such
+update refused. A refusal of the drain takes back the drain alone: the update
+stands and commits, and the apply returns an error wrapping
+`ErrApplyCheckDrain` and the check's error, which is not a
+`RefusedUpdateError`. The parked structs are parked again, and each later
+apply that retries them is checked again and stands.
+
+The providers read a refused drain the same way. In `provider/websocket`, the
+peer that sent such an update is answered `SyncStatus(1)` and the update is
+relayed to the room's other peers, so its client does not hold an edit that
+landed as unsent and send it again. An `OnPeerUpdate` hook's `apply` returns
+the error, and the peer is still answered as applied. An update the cluster
+relay delivers goes out to local peers and `Inject` returns no error. The HTTP
+provider answers 204. What the drain would have landed is neither applied nor
+relayed.
+
+A check that panics has the apply, or its drain, taken back the same way, and
+the panic then reaches the caller once the transaction has committed and the
+document's lock is released.
+
+The check runs under the document's write lock, which every content read of
+the document's types takes, so it reads through the view: `TextString`,
+`TextDelta`, `MapGet`, `MapEntries`, `ArraySlice` and `ChangedTypes` take no
+lock and fill no cache, the view holds no transaction to write with, reads only
+its own document, and reads nothing once the check has returned. The check
+runs once for each remote apply that changes the document and once more for a
+drain that lands parked content, so it must cost in proportion to the change.
+A document with a check is a bounded document: it applies every remote update
+whole or not at all, and refuses a remote update carrying a subdocument or a
+move.
 
 ## v1.55.1-sami.10
 
