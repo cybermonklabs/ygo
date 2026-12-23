@@ -383,7 +383,10 @@ func UpdateV2ToV1(v2 []byte) ([]byte, error) {
 func EncodeStateVectorV1(doc *Doc) []byte {
 	doc.mu.Lock()
 	defer doc.mu.Unlock()
-	sv := doc.store.StateVector()
+	return encodeStateVector(doc.store.StateVector())
+}
+
+func encodeStateVector(sv StateVector) []byte {
 	clients := clientsSorted(sv)
 	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
 		enc.WriteVarUint(uint64(len(clients)))
