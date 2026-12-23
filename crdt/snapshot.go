@@ -160,9 +160,20 @@ func SnapshotContainsUpdateV1(snap *Snapshot, update []byte) (bool, error) {
 // doc is held under its read lock only, its structs are compared against
 // doc's clocks, and its deletion ranges are checked against doc's store in
 // one forward pass per client. update is not integrated; one that does not
-// decode returns an error wrapping ErrInvalidUpdate.
+// decode returns an error wrapping ErrInvalidUpdate. The decode is not
+// bounded: DocContainsUpdateV1Limit bounds it.
 func DocContainsUpdateV1(doc *Doc, update []byte) (bool, error) {
-	structs, ds, err := decodeStructsV1(New(), update)
+	return DocContainsUpdateV1Limit(doc, update, -1)
+}
+
+// DocContainsUpdateV1Limit is DocContainsUpdateV1 whose decode of update into
+// a scratch document may decode at most values values, counted as
+// ApplyBudget.Decoded counts an apply's: each struct, each delete range, each
+// lib0 Any value at any depth and each JSON value. Past it the decode stops
+// before the value past it is allocated and returns an error wrapping
+// ErrValueLimit. values below zero bounds nothing.
+func DocContainsUpdateV1Limit(doc *Doc, update []byte, values int) (bool, error) {
+	structs, ds, err := decodeLimitedV1(update, values)
 	if err != nil {
 		return false, err
 	}
@@ -369,6 +380,10 @@ func encodeFromSnapshotLocked(doc *Doc, snap *Snapshot) []byte {
 // whole-document RunGC entry point.
 func gcTxnDeleteSet(doc *Doc, txn *Transaction) {
 	var contents gcContents
+	// A report's encoded state loses what the collection takes out: a
+	// collected item's content becomes its length, and an item under a
+	// collected type a GC struct (stateDue).
+	state := txn.stateDue()
 	for client, ranges := range txn.deleteSet.clients {
 		items := doc.store.clients[client]
 		if len(items) == 0 {
@@ -397,8 +412,11 @@ func gcTxnDeleteSet(doc *Doc, txn *Transaction) {
 					continue
 				case *ContentType:
 					if c.Type != nil {
-						gcTypeItems(c.Type, &contents)
+						gcTypeItems(c.Type, &contents, state, doc.store)
 					}
+				}
+				if state != nil {
+					*state += collectedGrowth(doc.store, item, false)
 				}
 				item.Content = contents.get(item.Content.Len())
 			}
@@ -429,7 +447,8 @@ func (g *gcContents) get(length uint64) *ContentDeleted {
 }
 
 // gcTypeItems turns every item under root into a GC struct without recursion, so nesting depth does not grow the stack.
-func gcTypeItems(root *abstractType, contents *gcContents) {
+// A non-nil state is the report's StateBytes, which each item's collection shrinks (collectedGrowth).
+func gcTypeItems(root *abstractType, contents *gcContents, state *int, s *StructStore) {
 	t, child := root, root.start
 	for {
 		if child == nil {
@@ -448,6 +467,9 @@ func gcTypeItems(root *abstractType, contents *gcContents) {
 			continue
 		}
 		next := child.Right
+		if state != nil {
+			*state += collectedGrowth(s, child, true)
+		}
 		if _, ok := child.Content.(*ContentDeleted); !ok {
 			child.Content = contents.get(child.Content.Len())
 		}
