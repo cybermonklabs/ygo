@@ -316,6 +316,22 @@ type PersistenceAdapterLoadContext interface {
 	LoadDocContext(ctx context.Context, room string) ([]byte, error)
 }
 
+// PersistenceAdapterLoadDocument is an optional extension of PersistenceAdapter
+// for an adapter that may hold a room's stored state already decoded, so the
+// room's load decodes it once rather than again from bytes. LoadDocument
+// answers a document holding the room's stored state, which becomes the room's
+// document in place of the empty one the server made for it, or nil to load the
+// room through LoadDocContext or LoadDoc as before. The adapter hands the
+// document over: nothing else may read or write it from then on. Its pending
+// caps are set and OnLoadDocument runs on it as on a document loaded from
+// bytes, and the room is ready only after both, as before.
+//
+// ctx is the context of the call that created the room, as LoadDocContext's
+// is. An error fails the load for every caller, as LoadDoc's does.
+type PersistenceAdapterLoadDocument interface {
+	LoadDocument(ctx context.Context, room string) (*crdt.Doc, error)
+}
+
 // CompactableAdapter is an optional extension to PersistenceAdapter. When the
 // adapter implements it, the server calls Compact to signal a good time to
 // collapse stored updates for a room into a compact form (e.g. merge the update
@@ -2411,9 +2427,12 @@ func (s *Server) loadRoom(ctx context.Context, r *room, name string) {
 	close(r.ready)
 }
 
-// loadRoomDoc performs the persistence load (LoadDocContext with ctx when the
-// adapter implements PersistenceAdapterLoadContext, LoadDoc otherwise) and, if
-// data was returned, the full-state V1 decode into r.doc. A panic raised by
+// loadRoomDoc performs the persistence load: the document LoadDocument hands
+// over, when the adapter implements PersistenceAdapterLoadDocument and answers
+// one, which becomes r.doc; otherwise LoadDocContext with ctx when the adapter
+// implements PersistenceAdapterLoadContext, LoadDoc otherwise, and, if data was
+// returned, the full-state V1 decode into r.doc. Replacing r.doc here is safe
+// because no other goroutine may touch it until r.ready closes. A panic raised by
 // either — a buggy/malicious PersistenceAdapter, or a decode panic on
 // malformed/corrupt persisted bytes — is recovered and converted into the
 // returned error rather than propagating up through loadRoom. This must NOT
@@ -2429,6 +2448,16 @@ func (s *Server) loadRoomDoc(ctx context.Context, r *room, name string) (loadErr
 			loadErr = fmt.Errorf("LoadDoc panic for room %q: %v", name, rv)
 		}
 	}()
+	if ld, ok := s.persistence.(PersistenceAdapterLoadDocument); ok {
+		doc, err := ld.LoadDocument(ctx, name)
+		if err != nil {
+			return fmt.Errorf("loading room %q: %w", name, err)
+		}
+		if doc != nil {
+			r.doc = doc
+			return nil
+		}
+	}
 	var data []byte
 	var err error
 	if lc, ok := s.persistence.(PersistenceAdapterLoadContext); ok {
