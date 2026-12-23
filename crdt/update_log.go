@@ -56,6 +56,7 @@ type UpdateLog struct {
 	// and Close take mu alone.
 	mu       sync.Mutex
 	closed   bool
+	noBase   bool   // the log records no base (OpenUpdateLogWithoutBase)
 	wantBase bool   // the next transaction to commit records base
 	base     []byte // the recorded base, until a Drain hands it over
 	updates  []LoggedUpdate
@@ -87,7 +88,19 @@ type UpdateLog struct {
 // Like the observer registration methods, OpenUpdateLog takes d's lock and
 // must not be called from inside a Transact callback.
 func (d *Doc) OpenUpdateLog() *UpdateLog {
-	l := &UpdateLog{doc: d, wantBase: true}
+	return d.openUpdateLog(&UpdateLog{doc: d, wantBase: true})
+}
+
+// OpenUpdateLogWithoutBase is OpenUpdateLog for a reader that follows the
+// updates alone: the log records no base, on its first commit or after a
+// Reset, so a commit encodes no whole state for it, and Drain's base is always
+// nil. A reader that needs to rebuild the document from the log needs
+// OpenUpdateLog.
+func (d *Doc) OpenUpdateLogWithoutBase() *UpdateLog {
+	return d.openUpdateLog(&UpdateLog{doc: d, noBase: true})
+}
+
+func (d *Doc) openUpdateLog(l *UpdateLog) *UpdateLog {
 	d.mu.Lock()
 	d.updateLogs = append(d.updateLogs, l)
 	d.mu.Unlock()
@@ -115,8 +128,9 @@ func (l *UpdateLog) Pending() int {
 
 // Reset hands over every logged update no Drain has taken, drops a recorded
 // base no Drain has taken, and makes the next transaction to commit record a
-// fresh base, so a reader whose replica can no longer follow the log can
-// start again from that base. It runs under d's lock, so every transaction
+// fresh base (none for a log opened without one), so a reader whose replica
+// can no longer follow the log can start again from that base. It runs under
+// d's lock, so every transaction
 // commits either before Reset, and its update is in the returned slice (or
 // was drained before), or after it, and is logged after the fresh base.
 //
@@ -129,7 +143,7 @@ func (l *UpdateLog) Reset() []LoggedUpdate {
 	defer l.mu.Unlock()
 	updates := l.updates
 	l.base, l.updates = nil, nil
-	l.wantBase = !l.closed
+	l.wantBase = !l.closed && !l.noBase
 	return updates
 }
 

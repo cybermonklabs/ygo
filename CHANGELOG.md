@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.31] — 2026-12-23
+
+### Fixed
+
+- **`provider/websocket`: skip the unused room update-log base.** Under
+  `AnswerOnceStored`, the first commit after a room loads no longer encodes
+  the whole document just for the room's log to discard it. Commit numbering
+  and persistence answers are unchanged.
+
+### Added
+
+- **`crdt`: `Doc.OpenUpdateLogWithoutBase`.** This log records updates in
+  commit order without recording a snapshot, including after `Reset`.
+  `OpenUpdateLog` still records a snapshot for readers that need to rebuild
+  the document.
+
 ## [1.55.1-legion.25] — 2026-12-17
 
 ### Added

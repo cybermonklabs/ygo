@@ -1,3 +1,17 @@
+## v1.55.1-legion.31
+
+### AnswerOnceStored skips the room's unused snapshot
+
+The provider uses its room log to number commits before answering a peer.
+The log now holds only the updates, so the first commit after a room loads
+does not encode the whole document for that log. The provider still waits
+for the same commits to be stored before it answers. There is no wire format
+change.
+
+Other callers can use `crdt.Doc.OpenUpdateLogWithoutBase` when they only
+need the updates. `Reset` preserves that choice. `OpenUpdateLog` continues
+to record the snapshot a reader needs to rebuild the document.
+
 ## v1.55.1-legion.25
 
 ### AnswerOnceStored after a commit whose observer events could not be built

@@ -133,9 +133,11 @@ type storesWait struct {
 
 // openLog starts numbering doc's commits: every commit from here on is
 // appended to rs.log under doc's lock. The room's persistence calls it once,
-// before any commit it stores.
+// before any commit it stores. The numbering reads the updates alone, so the
+// log records no base: a base would encode the room's whole state on its first
+// commit, only for armLoggedLocked to drop it.
 func (rs *roomStores) openLog(doc *crdt.Doc) {
-	rs.log = doc.OpenUpdateLog()
+	rs.log = doc.OpenUpdateLogWithoutBase()
 }
 
 // armLoggedLocked numbers (arms), with rs.mu held, every commit rs.log holds
