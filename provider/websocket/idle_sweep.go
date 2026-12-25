@@ -167,7 +167,7 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 
 func (rm *room) idleEvictionAllowed(stamp time.Time) bool {
 	return rm.inflight == 0 && len(rm.peers) == 0 && rm.idleSince.Equal(stamp) &&
-		(!rm.departure.held || rm.departure.flushed && rm.departure.notified)
+		(!rm.departure.held || rm.departure.notified)
 }
 
 func (s *Server) evictIdleRoomAt(rm *room, attempt idleEvictionAttempt) bool {
@@ -304,7 +304,7 @@ func (s *Server) finishDeferredEagerEviction(rm *room, attempt idleEvictionAttem
 		next := idleEvictionAttempt{name: rm.departure.name, stamp: rm.idleSince, uses: rm.roomUses}
 		// A new caller can add writes while the worker flushes off-lock.
 		// Once that caller leaves, flush again before trying to remove it.
-		again := !evicted && rm.departure.held && rm.idleEvictionAllowed(next.stamp) &&
+		again := !evicted && rm.departure.held && rm.departure.flushed && rm.idleEvictionAllowed(next.stamp) &&
 			next.uses != attempt.uses && !s.shuttingDown()
 		if !again {
 			rm.eagerEvictionRunning = false
