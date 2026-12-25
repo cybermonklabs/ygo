@@ -162,10 +162,23 @@ func (s *Server) sweepIdleRooms(now time.Time) {
 // worker had already exited, flushOK stays true and the eviction below can go
 // on, subject to its re-check.
 func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool {
+	return s.evictIdleRoomAt(rm, idleEvictionAttempt{name: name, stamp: expectIdle})
+}
+
+func (rm *room) idleEvictionAllowed(stamp time.Time) bool {
+	return rm.inflight == 0 && len(rm.peers) == 0 && rm.idleSince.Equal(stamp) &&
+		(!rm.departure.held || rm.departure.flushed && rm.departure.notified)
+}
+
+func (s *Server) evictIdleRoomAt(rm *room, attempt idleEvictionAttempt) bool {
 	// A rejected join must not flush a room that still has peers or callers.
+	s.rmu.RLock()
 	rm.mu.Lock()
-	eligible := len(rm.peers) == 0 && rm.inflight == 0 && rm.idleSince.Equal(expectIdle)
+	uses := rm.roomUses
+	eligible := s.rooms[attempt.name] == rm && rm.idleEvictionAllowed(attempt.stamp) &&
+		(attempt.uses == 0 || attempt.uses == uses)
 	rm.mu.Unlock()
+	s.rmu.RUnlock()
 	if !eligible {
 		return false
 	}
@@ -198,11 +211,9 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	// Re-check under the locks: only evict a room that is STILL empty and STILL
 	// carries the exact idle stamp we snapshotted. This mirrors handleDisconnect's
 	// own re-check and is the guarantee that we never evict on idleSince alone.
-	if len(rm.peers) == 0 && rm.idleSince.Equal(expectIdle) && rm.inflight == 0 {
-		if current, ok := s.rooms[name]; ok && current == rm {
-			delete(s.rooms, name)
-			evicted = true
-		}
+	if s.rooms[attempt.name] == rm && rm.roomUses == uses && rm.idleEvictionAllowed(attempt.stamp) {
+		delete(s.rooms, attempt.name)
+		evicted = true
 		if rm.persistStop != nil {
 			select {
 			case <-rm.persistStop:
@@ -226,70 +237,75 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	}
 	// Stop awareness auto-expiry, tear down relay observers, fire OnUnloadDocument.
 	rm.awareness.Destroy()
-	s.teardownRelayRoom(rm, name)
+	s.teardownRelayRoom(rm, attempt.name)
 	if hook := s.OnUnloadDocument; hook != nil {
 		s.safeHook("OnUnloadDocument", func() {
-			hook(context.Background(), name)
+			hook(context.Background(), attempt.name)
 		})
 	}
 	return true
 }
 
-type eagerEviction struct {
-	name  string
-	ready bool // the last-peer hook returned; guarded by room.mu
+type roomDeparture struct {
+	name                    string
+	held, flushed, notified bool // guarded by room.mu
 }
 
-func (s *Server) finishEagerDeparture(rm *room, departure *eagerEviction) {
+type idleEvictionAttempt struct {
+	name  string
+	stamp time.Time
+	uses  uint64
+}
+
+func (s *Server) finishPeerDeparture(rm *room, arrival uint64) {
 	rm.mu.Lock()
-	if rm.eagerEviction != departure {
+	if rm.peerArrival != arrival {
 		rm.mu.Unlock()
 		return
 	}
-	departure.ready = true
-	name, stamp := rm.scheduleEagerEvictionLocked()
+	rm.departure.notified = true
+	attempt := rm.scheduleHeldEvictionLocked(s.RoomIdleTimeout)
 	rm.mu.Unlock()
-	if name != "" {
-		s.startDeferredEagerEviction(name, rm, stamp)
+	if attempt.name != "" {
+		s.startDeferredEagerEviction(rm, attempt)
 	}
 }
 
-func (rm *room) scheduleEagerEvictionLocked() (string, time.Time) {
-	eviction := rm.eagerEviction
-	if eviction == nil || !eviction.ready || rm.inflight != 0 {
-		return "", time.Time{}
+func (rm *room) scheduleHeldEvictionLocked(idleTimeout time.Duration) idleEvictionAttempt {
+	if !rm.departure.held || !rm.departure.notified || !rm.departure.flushed || rm.inflight != 0 {
+		return idleEvictionAttempt{}
 	}
 	rm.idleSince = time.Now()
-	if rm.eagerEvictionRunning {
-		return "", time.Time{}
+	if idleTimeout > 0 || rm.eagerEvictionRunning {
+		return idleEvictionAttempt{}
 	}
 	rm.eagerEvictionRunning = true
-	return eviction.name, rm.idleSince
+	return idleEvictionAttempt{name: rm.departure.name, stamp: rm.idleSince, uses: rm.roomUses}
 }
 
-func (s *Server) startDeferredEagerEviction(name string, rm *room, stamp time.Time) {
+func (s *Server) startDeferredEagerEviction(rm *room, attempt idleEvictionAttempt) {
 	// Register before Shutdown snapshots the room map, or leave the room
 	// for Shutdown to drain. The release path must not wait on persistence.
 	s.rmu.Lock()
-	if s.rooms[name] != rm || s.shuttingDown() {
+	if s.rooms[attempt.name] != rm || s.shuttingDown() {
 		s.rmu.Unlock()
 		return
 	}
 	s.eagerEvictions.enter()
 	s.rmu.Unlock()
-	go s.finishDeferredEagerEviction(name, rm, stamp)
+	go s.finishDeferredEagerEviction(rm, attempt)
 }
 
-func (s *Server) finishDeferredEagerEviction(name string, rm *room, stamp time.Time) {
+func (s *Server) finishDeferredEagerEviction(rm *room, attempt idleEvictionAttempt) {
 	defer s.eagerEvictions.leave()
 	for {
-		evicted := s.evictIdleRoom(name, rm, stamp)
+		evicted := s.evictIdleRoomAt(rm, attempt)
 		rm.mu.Lock()
-		next := rm.idleSince
-		// A new caller can finish during the flush. Its release records a
-		// new stamp so the older flush cannot evict those newer writes.
-		again := !evicted && rm.eagerEviction != nil && rm.eagerEviction.ready &&
-			rm.inflight == 0 && !next.Equal(stamp) && !s.shuttingDown()
+		next := idleEvictionAttempt{name: rm.departure.name, stamp: rm.idleSince, uses: rm.roomUses}
+		// A new caller can add writes while the worker flushes off-lock.
+		// Once that caller leaves, flush again before trying to remove it.
+		again := !evicted && rm.departure.held && rm.idleEvictionAllowed(next.stamp) &&
+			next.uses != attempt.uses && !s.shuttingDown()
 		if !again {
 			rm.eagerEvictionRunning = false
 		}
@@ -297,6 +313,6 @@ func (s *Server) finishDeferredEagerEviction(name string, rm *room, stamp time.T
 		if !again {
 			return
 		}
-		stamp = next
+		attempt = next
 	}
 }

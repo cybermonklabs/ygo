@@ -544,9 +544,9 @@ type roomCloseTarget struct {
 	hold     *roomHoldState
 }
 
-// inUseErr discounts only the caller's active hold or legacy Apply slot.
-// The caller holds rm.mu.
-func (t roomCloseTarget) inUseErr(rm *room) error {
+// inUseErr excludes other users and, for a non-force handle close, a
+// pending last-peer hook. The caller holds rm.mu.
+func (t roomCloseTarget) inUseErr(rm *room, force bool) error {
 	self := 0
 	switch {
 	case t.hold != nil:
@@ -564,6 +564,9 @@ func (t roomCloseTarget) inUseErr(rm *room) error {
 	case rm.inflight < self:
 		return ErrNotInApply
 	case rm.inflight > self:
+		return ErrRoomInUse
+	}
+	if t.expected != nil && !force && rm.departure.held && !rm.departure.notified {
 		return ErrRoomInUse
 	}
 	return nil
@@ -638,7 +641,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, target 
 	}
 	// Refuse before closing any peer; the delete below checks again because
 	// both locks are released in between.
-	if err := target.inUseErr(rm); err != nil {
+	if err := target.inUseErr(rm, force); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err
@@ -682,7 +685,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, target 
 	// after this, so the peers taken here are the last. Closing a peer closed
 	// above again is harmless.
 	rm.mu.Lock()
-	if err := target.inUseErr(rm); err != nil {
+	if err := target.inUseErr(rm, force); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err

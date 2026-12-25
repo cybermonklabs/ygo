@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -255,10 +256,19 @@ func newRoomResidencyFixture(t *testing.T) roomResidencyFixture {
 	s.RoomIdleTimeout = time.Hour
 	s.idleSweepInterval = time.Hour
 	cleanupRoomResidencyServer(t, s)
-	lastPeer := newLastPeerSignal(s)
-	ts := httptest.NewServer(s)
-	t.Cleanup(ts.Close)
+	ts, lastPeer := roomResidencyHTTP(t, s)
 	return roomResidencyFixture{server: s, http: ts, lastPeer: lastPeer}
+}
+
+func roomResidencyHTTP(t *testing.T, s *Server) (*httptest.Server, <-chan struct{}) {
+	t.Helper()
+	departed := make(chan struct{}, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.ServeHTTP(w, r)
+		departed <- struct{}{}
+	}))
+	t.Cleanup(ts.Close)
+	return ts, departed
 }
 
 func (f roomResidencyFixture) join(t *testing.T, name string) (*room, func()) {

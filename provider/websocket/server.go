@@ -921,8 +921,10 @@ type room struct {
 	// persistence flush only authorizes eviction for its own empty period.
 	peerArrival uint64
 
-	// Registration clears any eager eviction a hold delayed.
-	eagerEviction        *eagerEviction
+	// Registration clears the last departure. roomUses changes whenever
+	// another caller can add writes that a pending flush did not cover.
+	departure            roomDeparture
+	roomUses             uint64
 	eagerEvictionRunning bool
 }
 
@@ -1768,6 +1770,7 @@ func NewServer() *Server {
 //
 // Shutdown also joins finalization of rooms removed by RoomHandle.Close
 // or RoomHold.Close, and of name-based closes with CancelRoomCloseWaits set.
+// It joins the deferred eager evictions, including their unload hooks.
 // An unload hook that calls Shutdown must therefore pass a ctx that expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
@@ -2072,6 +2075,7 @@ func (s *Server) createRoomPlaceholder(name string) (*room, bool, error) {
 		// releaseInflight (or the ServeHTTP peer-registration inflight--).
 		r.mu.Lock()
 		r.inflight++
+		r.roomUses++
 		r.mu.Unlock()
 		return r, false, nil
 	}
@@ -2133,10 +2137,10 @@ func (s *Server) releaseRoomUse(rm *room, hold *roomHoldState) {
 		rm.holds--
 	}
 	rm.inflight--
-	name, stamp := rm.scheduleEagerEvictionLocked()
+	attempt := rm.scheduleHeldEvictionLocked(s.RoomIdleTimeout)
 	rm.mu.Unlock()
-	if name != "" {
-		s.startDeferredEagerEviction(name, rm, stamp)
+	if attempt.name != "" {
+		s.startDeferredEagerEviction(rm, attempt)
 	}
 }
 
@@ -2429,7 +2433,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//     stamp at all.
 	// Either way an occupied room never keeps a stale idle stamp.
 	rm.idleSince = time.Time{}
-	rm.eagerEviction = nil
+	rm.departure = roomDeparture{}
 	if firstPeer {
 		rm.peerArrival++
 	}

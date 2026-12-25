@@ -2,7 +2,6 @@ package websocket
 
 import (
 	"context"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
@@ -92,9 +91,7 @@ func TestUnit_RoomHold_EagerReleasePreservesPeerlessSuccessor(t *testing.T) {
 
 func pauseEagerRoomHoldAfterDisconnect(t *testing.T, s *Server, name string, ctx context.Context, finish func(roomResidencyLease) error) (*roomResidencyCall, *room) {
 	t.Helper()
-	lastPeer := newLastPeerSignal(s)
-	ts := httptest.NewServer(s)
-	t.Cleanup(ts.Close)
+	ts, lastPeer := roomResidencyHTTP(t, s)
 	conn := dialWS(t, ts, name)
 	drainWS(t, conn, crdt.New())
 	original := residentRoom(s, name)

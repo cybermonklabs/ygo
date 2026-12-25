@@ -80,6 +80,8 @@ type roomHoldState struct {
 // WithHold waits for the captured room to load, then keeps it resident while
 // fn runs. Cancelling ctx releases the hold even if fn has not returned; it
 // does not interrupt fn.
+// If a peer leaves the room while it is held, automatic eviction waits for
+// the hold, the last peer hook, and the persistence flush.
 func (h RoomHandle) WithHold(ctx context.Context, fn func(*RoomHold) error) error {
 	if h.room == nil {
 		return ErrRoomNotFound
@@ -101,6 +103,10 @@ func (h RoomHandle) WithHold(ctx context.Context, fn func(*RoomHold) error) erro
 	if err == nil {
 		r.inflight++
 		r.holds++
+		r.roomUses++
+		if r.departure.name != "" {
+			r.departure.held = true
+		}
 	}
 	r.mu.Unlock()
 	s.rmu.RUnlock()
@@ -127,6 +133,8 @@ func (h *roomHoldState) release() {
 
 // Close removes the held room using the context from WithHold. It discounts
 // only this hold, not other holds or in-flight callers.
+// Do not close from inside a document transaction: a peer may need the
+// document lock to finish its read loop.
 func (h *RoomHold) Close(force bool) error {
 	if h == nil || h.state == nil {
 		return ErrRoomNotFound
