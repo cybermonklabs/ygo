@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,18 +40,11 @@ import (
 // the committer holds deadlocks them the same way. The feeder holds no lock
 // while it waits on persistDone and is not a committing goroutine, so the
 // worker's exit needs nothing it holds and its own wait forms no cycle.
-// Teardown waits on persistDone, not on this function, but it can still wait
-// for a call of this function on another goroutine or its own: a forced
-// CloseRoom waits for the read loops of the peers it closes, and one of those
-// can be inside this function, committing as the worker retires; and the
-// teardown that removed the room from s.rooms waits for persistDone and then
-// calls OnUnloadDocument synchronously, as an evicting handleDisconnect does
-// OnLastPeer (a CloseRoom that lost that race waits for persistDone and
-// returns without the hook), so a hook that commits into a document it
-// retained, with no feeder running, runs this function on teardown's own
-// goroutine before teardown returns.
-// Shutdown waits on persistDone and then on the goroutines in this function
-// too (Server.stranded), each bounded by its ctx.
+// Teardown can wait indirectly for a stranded write when a closing peer's
+// read loop is still committing. The remover waits for the persistence
+// worker before it runs OnUnloadDocument. If the hook commits into a retained
+// document, that write is part of finalization, even when a context-aware
+// close has stopped waiting. Shutdown bounds its own waits by its context.
 //
 // Anything still stranded in persistCh is stored FIRST, then extra, in order,
 // so a single stranded call writes in the order the updates were handed over.
@@ -319,17 +313,24 @@ func (r *room) handedOnWait(stop <-chan struct{}) <-chan struct{} {
 	return released
 }
 
-// awaitHandedOn returns once the room's feeder has handed on every update
-// queued on persistOverflow when it was called - sent it to persistCh or, once
-// it found the worker retired, passed it to persistStranded and that call
-// returned - or once stop is closed. An update queued after the call queues
-// behind the wait rather than extending it.
-func (r *room) awaitHandedOn(stop <-chan struct{}) {
+// awaitHandedOn waits for the updates already queued on persistOverflow, for
+// stop to close, or for cancellation. Later updates cannot extend the wait.
+func (r *room) awaitHandedOn(ctx context.Context, stop <-chan struct{}) {
 	if c := r.handedOnWait(stop); c != nil {
 		select {
 		case <-c:
+			return
 		case <-stop:
+		case <-ctx.Done():
 		}
+		r.persistMu.Lock()
+		for i, waiter := range r.persistWaiters {
+			if waiter.released == c {
+				r.persistWaiters = slices.Delete(r.persistWaiters, i, i+1)
+				break
+			}
+		}
+		r.persistMu.Unlock()
 	}
 }
 
@@ -356,7 +357,7 @@ func (r *room) awaitPersistence() {
 	if r.persistCh == nil {
 		return
 	}
-	r.awaitHandedOn(r.persistRetire)
+	r.awaitHandedOn(context.Background(), r.persistRetire)
 }
 
 // awaitOverflow returns once the updates queued beyond the room's buffer when
@@ -373,7 +374,36 @@ func (r *room) awaitPersistence() {
 // after the call. A commit made while it waits queues behind it rather than
 // extending it.
 func (r *room) awaitOverflow() {
-	r.awaitHandedOn(r.persistDone)
+	r.awaitHandedOn(context.Background(), r.persistDone)
+}
+
+// flushBeforeClose asks the worker to attempt the pending stores before a
+// replacement room can load. A failed flush does not prevent admin removal.
+func (s *Server) flushBeforeClose(ctx context.Context, r *room, name string) error {
+	if r.flushReq == nil {
+		return nil
+	}
+	r.awaitHandedOn(ctx, r.persistDone)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ack := make(chan bool, 1)
+	select {
+	case r.flushReq <- ack:
+	case <-r.persistDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case ok := <-ack:
+		if !ok {
+			s.log().Warn("CloseRoom flush did not fully persist", "room", name)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // startPersistenceWorker spawns the goroutine that drains r.persistCh and

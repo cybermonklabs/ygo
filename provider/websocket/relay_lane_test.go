@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -286,6 +287,63 @@ func TestRelayOutbound_SurvivesEvictionRace(t *testing.T) {
 		return len(relay.roomsPublished()) >= 2
 	}, 2*time.Second, 20*time.Millisecond,
 		"instance B's outbound lane must survive instance A's teardown completing (#187 identity-guard regression)")
+}
+
+func TestUnit_CloseRoomContext_ShutdownJoinsCancelledFinalization(t *testing.T) {
+	adapter := newBlockingCompactAdapter()
+	srv := ygws.NewServerWithPersistence(adapter)
+	srv.CancelRoomCloseWaits = true
+	relay := newStallingRelay("")
+	require.NoError(t, srv.AttachRelay(relay))
+	unloading, allowUnload := make(chan struct{}), make(chan struct{})
+	releaseUnload := sync.OnceFunc(func() { close(allowUnload) })
+	var unloads atomic.Int32
+	srv.OnUnloadDocument = func(context.Context, string) {
+		if unloads.Add(1) == 1 {
+			close(unloading)
+			<-allowUnload
+		}
+	}
+	t.Cleanup(func() {
+		adapter.releaseCompact()
+		releaseUnload()
+		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		_ = srv.Shutdown(cleanup)
+	})
+	open := func() *crdt.Doc {
+		err := srv.Apply(context.Background(), "room", func(*crdt.Doc, func(func(*crdt.Transaction))) {})
+		require.ErrorIs(t, err, ygws.ErrNoChanges)
+		doc := srv.GetDoc("room")
+		require.NotNil(t, doc)
+		return doc
+	}
+	original := open()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.CloseRoomContext(ctx, "room", false) }()
+	recv(t, adapter.blocked, "the removed room's compaction")
+	cancel()
+	require.ErrorIs(t, recv(t, done, "close to leave the held compaction"), context.Canceled)
+	replacement := open()
+	require.NotSame(t, original, replacement)
+
+	adapter.releaseCompact()
+	recv(t, unloading, "the removed room's unload hook")
+	require.Same(t, replacement, srv.GetDoc("room"))
+	require.NoError(t, crdt.ApplyUpdateV1(replacement, syncUpdate(t, "replacement"), nil))
+	require.Eventually(t, func() bool { return len(relay.roomsPublished()) == 1 }, 2*time.Second, 10*time.Millisecond,
+		"the old room's finalization must not retire the replacement's relay lane")
+
+	shutdown, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stop()
+	require.ErrorIs(t, srv.Shutdown(shutdown), context.DeadlineExceeded, "Shutdown must wait for the removed room's hook")
+	releaseUnload()
+	shutdown, stop = context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	require.NoError(t, srv.Shutdown(shutdown))
+	require.EqualValues(t, 1, unloads.Load())
 }
 
 // Outbound relay health must be observable. Before this, relayDropped was
