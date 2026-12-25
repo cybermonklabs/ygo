@@ -905,17 +905,25 @@ type room struct {
 	// sweeper acts on it.
 	idleSince time.Time
 
-	// inflight counts callers that have obtained this room via getOrCreateRoom
-	// but have not yet either registered a peer (ServeHTTP join path) or
-	// finished their synchronous use of the room (relay Inject / admin Apply).
+	// inflight counts callers that have obtained or held this room but have
+	// not yet registered a peer or finished using it.
 	// Guarded by mu. Incremented under s.rmu in createRoomPlaceholder — atomic
 	// with the room lookup/publish, so an eviction that holds s.rmu cannot
 	// interleave between a caller's lookup and its increment (#193 review).
 	// evictIdleRoom refuses to evict while inflight > 0: this closes the race
 	// where a lone creator's pre-registration failure reaps a room a
-	// concurrent joiner is still in the process of joining. CloseRoom refuses
-	// on it too, except for the Apply that calls CloseRoomWithin.
+	// concurrent joiner is still in the process of joining. A close can
+	// discount only its own hold or the Apply that calls CloseRoomWithin.
 	inflight int
+	holds    int // subset of inflight; guarded by mu
+
+	// Changes on each transition from no peers to one. A disconnect's
+	// persistence flush only authorizes eviction for its own empty period.
+	peerArrival uint64
+
+	// Registration clears any eager eviction a hold delayed.
+	eagerEviction        *eagerEviction
+	eagerEvictionRunning bool
 }
 
 // clearIdle marks the room as non-idle. Used by the immediate-mutation callers
@@ -1061,6 +1069,9 @@ type Server struct {
 	// serving counts ServeHTTP calls in progress, teardown included; Shutdown
 	// joins it.
 	serving inFlight
+
+	// Holds can defer eager eviction beyond the last ServeHTTP call.
+	eagerEvictions inFlight
 
 	// A close registers its completion under rmu when it removes the room.
 	// Shutdown closes shutdownCh before taking that lock to snapshot both sets.
@@ -1730,11 +1741,12 @@ func (s *Server) newPeerLimiter() *rate.Limiter {
 // NewServer returns a new Server with an empty room store and no persistence.
 func NewServer() *Server {
 	s := &Server{
-		rooms:       make(map[string]*room),
-		shutdownCh:  make(chan struct{}),
-		sweeperDone: make(chan struct{}),
-		stranded:    newInFlight(),
-		serving:     newInFlight(),
+		rooms:          make(map[string]*room),
+		shutdownCh:     make(chan struct{}),
+		sweeperDone:    make(chan struct{}),
+		stranded:       newInFlight(),
+		serving:        newInFlight(),
+		eagerEvictions: newInFlight(),
 	}
 	s.upgrader = gws.Upgrader{CheckOrigin: s.checkOrigin}
 	return s
@@ -1754,8 +1766,8 @@ func NewServer() *Server {
 // context, which Shutdown cancels only after this wait. A hook that calls
 // Shutdown waits for its own connection, so it must pass a ctx that expires.
 //
-// With CancelRoomCloseWaits, Shutdown also joins finalization of rooms
-// removed by CloseRoom or CloseRoomWithin, including their unload hooks.
+// Shutdown also joins finalization of rooms removed by RoomHandle.Close
+// or RoomHold.Close, and of name-based closes with CancelRoomCloseWaits set.
 // An unload hook that calls Shutdown must therefore pass a ctx that expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
@@ -1830,6 +1842,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// Shutdown cancels below (see teardownRelayRoom). A call a connection
 	// started before can still hold this join until it returns or ctx expires.
 	s.serving.wait(ctx)
+	s.eagerEvictions.wait(ctx)
 
 	for _, done := range roomDones {
 		if waitRoomClose(ctx, done) != nil {
@@ -1962,21 +1975,7 @@ func NewServerWithPersistence(p PersistenceAdapter) *Server {
 // immediately-stale snapshot. Once the load completes, GetDoc returns the doc;
 // if the load failed, the room was removed and GetDoc returns nil.
 func (s *Server) GetDoc(name string) *crdt.Doc {
-	s.rmu.RLock()
-	r, ok := s.rooms[name]
-	s.rmu.RUnlock()
-	if !ok {
-		return nil
-	}
-	select {
-	case <-r.ready:
-		if r.loadErr != nil {
-			return nil
-		}
-		return r.doc
-	default:
-		return nil // still loading; do not expose a doc under construction
-	}
+	return s.LookupRoom(name).Doc()
 }
 
 // getOrCreateRoom returns the room for name, creating it on first use.
@@ -2120,9 +2119,25 @@ func (s *Server) createRoomPlaceholder(name string) (*room, bool, error) {
 // getOrCreateRoom must be balanced by exactly one releaseInflight (or, for the
 // WS join path, one inflight-- at peer registration).
 func (s *Server) releaseInflight(rm *room) {
+	s.releaseRoomUse(rm, nil)
+}
+
+func (s *Server) releaseRoomUse(rm *room, hold *roomHoldState) {
 	rm.mu.Lock()
+	if hold != nil {
+		if !hold.active {
+			rm.mu.Unlock()
+			return
+		}
+		hold.active = false
+		rm.holds--
+	}
 	rm.inflight--
+	name, stamp := rm.scheduleEagerEvictionLocked()
 	rm.mu.Unlock()
+	if name != "" {
+		s.startDeferredEagerEviction(name, rm, stamp)
+	}
 }
 
 // loadRoom performs the off-lock room load for a freshly created placeholder:
@@ -2414,6 +2429,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//     stamp at all.
 	// Either way an occupied room never keeps a stale idle stamp.
 	rm.idleSince = time.Time{}
+	rm.eagerEviction = nil
+	if firstPeer {
+		rm.peerArrival++
+	}
 	// This inflight join is now a registered peer: convert it atomically with
 	// the peers++ above rather than calling releaseInflight (#193 review).
 	rm.inflight--

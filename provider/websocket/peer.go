@@ -595,6 +595,7 @@ func (p *peer) handleDisconnect() {
 		rm.mu.Lock()
 		delete(rm.peers, p)
 		empty := len(rm.peers) == 0
+		departure := rm.peerArrival
 		rm.mu.Unlock()
 		p.server.rmu.Unlock()
 
@@ -667,17 +668,21 @@ func (p *peer) handleDisconnect() {
 		// stillEmpty && flushOK and no caller is inside the room.
 		stillEmpty := false
 		evict := false
+		var deferred *eagerEviction
 		if empty {
 			idleTimeout := p.server.RoomIdleTimeout
 			p.server.rmu.Lock()
 			rm.mu.Lock()
-			stillEmpty = len(rm.peers) == 0
+			stillEmpty = len(rm.peers) == 0 && rm.peerArrival == departure
 			if stillEmpty && flushOK {
 				if idleTimeout > 0 {
 					rm.idleSince = time.Now()
 				} else if rm.inflight == 0 {
 					// A caller inside the room would lose its later writes, so the room stays resident.
 					evict = true
+				} else if rm.holds != 0 {
+					deferred = &eagerEviction{name: p.roomName}
+					rm.eagerEviction = deferred
 				}
 			}
 			if evict {
@@ -720,6 +725,9 @@ func (p *peer) handleDisconnect() {
 					hook(context.Background(), p.roomName)
 				})
 			}
+		}
+		if deferred != nil {
+			p.server.finishEagerDeparture(rm, deferred)
 		}
 		if roomEvicted {
 			// Stop the awareness auto-expiry goroutine (if any) so it doesn't

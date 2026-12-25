@@ -234,3 +234,69 @@ func (s *Server) evictIdleRoom(name string, rm *room, expectIdle time.Time) bool
 	}
 	return true
 }
+
+type eagerEviction struct {
+	name  string
+	ready bool // the last-peer hook returned; guarded by room.mu
+}
+
+func (s *Server) finishEagerDeparture(rm *room, departure *eagerEviction) {
+	rm.mu.Lock()
+	if rm.eagerEviction != departure {
+		rm.mu.Unlock()
+		return
+	}
+	departure.ready = true
+	name, stamp := rm.scheduleEagerEvictionLocked()
+	rm.mu.Unlock()
+	if name != "" {
+		s.startDeferredEagerEviction(name, rm, stamp)
+	}
+}
+
+func (rm *room) scheduleEagerEvictionLocked() (string, time.Time) {
+	eviction := rm.eagerEviction
+	if eviction == nil || !eviction.ready || rm.inflight != 0 {
+		return "", time.Time{}
+	}
+	rm.idleSince = time.Now()
+	if rm.eagerEvictionRunning {
+		return "", time.Time{}
+	}
+	rm.eagerEvictionRunning = true
+	return eviction.name, rm.idleSince
+}
+
+func (s *Server) startDeferredEagerEviction(name string, rm *room, stamp time.Time) {
+	// Register before Shutdown snapshots the room map, or leave the room
+	// for Shutdown to drain. The release path must not wait on persistence.
+	s.rmu.Lock()
+	if s.rooms[name] != rm || s.shuttingDown() {
+		s.rmu.Unlock()
+		return
+	}
+	s.eagerEvictions.enter()
+	s.rmu.Unlock()
+	go s.finishDeferredEagerEviction(name, rm, stamp)
+}
+
+func (s *Server) finishDeferredEagerEviction(name string, rm *room, stamp time.Time) {
+	defer s.eagerEvictions.leave()
+	for {
+		evicted := s.evictIdleRoom(name, rm, stamp)
+		rm.mu.Lock()
+		next := rm.idleSince
+		// A new caller can finish during the flush. Its release records a
+		// new stamp so the older flush cannot evict those newer writes.
+		again := !evicted && rm.eagerEviction != nil && rm.eagerEviction.ready &&
+			rm.inflight == 0 && !next.Equal(stamp) && !s.shuttingDown()
+		if !again {
+			rm.eagerEvictionRunning = false
+		}
+		rm.mu.Unlock()
+		if !again {
+			return
+		}
+		stamp = next
+	}
+}

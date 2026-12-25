@@ -181,7 +181,7 @@ func (s *Server) effectiveMaxUpdateBytes() int {
 //
 // The context bounds the wait for a room that is still loading.
 func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte) error {
-	return s.broadcastUpdate(ctx, room, update, true)
+	return s.broadcastUpdate(ctx, room, update, true, nil)
 }
 
 // broadcastUpdate is the implementation behind BroadcastUpdate. fireHook
@@ -192,9 +192,9 @@ func (s *Server) BroadcastUpdate(ctx context.Context, room string, update []byte
 // this node's doc while peers never receive it — silently diverging this node
 // from the cluster (FIX H). OnInject is for LOCALLY-originated server writes
 // (rate limits / content policy), not for replaying remote cluster traffic.
-func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte, fireHook bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte, fireHook bool, expected *room) error {
+	if expected == nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	select {
 	case <-s.shutdownCh:
@@ -228,15 +228,13 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 	s.rmu.RLock()
 	rm, ok := s.rooms[room]
 	s.rmu.RUnlock()
-	if !ok {
+	if !ok || (expected != nil && rm != expected) {
 		return ErrRoomNotFound
 	}
-	select {
-	case <-rm.ready:
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := waitRoomClose(ctx, rm.ready); err != nil {
+		return err
 	}
-	if rm.loadErr != nil {
+	if rm.loadErr != nil || (expected != nil && s.LookupRoom(room).room != rm) {
 		return ErrRoomNotFound
 	}
 	rm.mu.Lock()
@@ -245,8 +243,8 @@ func (s *Server) broadcastUpdate(ctx context.Context, room string, update []byte
 		targets = append(targets, p)
 	}
 	rm.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
+	if expected == nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	data := encodeBroadcastWire(update)
 	for _, p := range targets {
@@ -511,7 +509,7 @@ func (s *Server) CloseRoom(name string, force bool) error {
 // With that option, a close that detects shutdown before removal returns
 // ErrServerShutdown and leaves the room in the server.
 func (s *Server) CloseRoomContext(ctx context.Context, name string, force bool) error {
-	return s.closeRoom(ctx, name, force, nil)
+	return s.closeRoom(ctx, name, force, roomCloseTarget{})
 }
 
 // CloseRoomWithin is CloseRoom for a caller inside its own Apply on the room,
@@ -537,14 +535,29 @@ func (s *Server) CloseRoomWithinContext(ctx context.Context, name string, doc *c
 	if doc == nil {
 		return ErrNotInApply
 	}
-	return s.closeRoom(ctx, name, force, doc)
+	return s.closeRoom(ctx, name, force, roomCloseTarget{within: doc})
 }
 
-// closeInUseErr returns the error a close gets from the room's in-flight count,
-// counting the calling Apply as one unit when within is set; rm.mu must be held.
-func (rm *room) closeInUseErr(within *crdt.Doc) error {
+type roomCloseTarget struct {
+	expected *room
+	within   *crdt.Doc // legacy Apply caller
+	hold     *roomHoldState
+}
+
+// inUseErr discounts only the caller's active hold or legacy Apply slot.
+// The caller holds rm.mu.
+func (t roomCloseTarget) inUseErr(rm *room) error {
 	self := 0
-	if within != nil {
+	switch {
+	case t.hold != nil:
+		if !t.hold.active {
+			if err := t.hold.ctx.Err(); err != nil {
+				return err
+			}
+			return ErrRoomNotFound
+		}
+		self = 1
+	case t.within != nil:
 		self = 1
 	}
 	switch {
@@ -557,7 +570,7 @@ func (rm *room) closeInUseErr(within *crdt.Doc) error {
 }
 
 // closeRoom shares close admission and teardown between the public close methods.
-func (s *Server) closeRoom(ctx context.Context, name string, force bool, within *crdt.Doc) error {
+func (s *Server) closeRoom(ctx context.Context, name string, force bool, target roomCloseTarget) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -586,7 +599,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 			return err
 		}
 		r, ok := s.rooms[name]
-		if !ok {
+		if !ok || (target.expected != nil && r != target.expected) {
 			s.rmu.Unlock()
 			return ErrRoomNotFound
 		}
@@ -612,8 +625,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 		s.rmu.Unlock()
 		return err
 	}
-	if within != nil && rm.doc != within {
-		// The name holds another room instance than the one the calling Apply writes.
+	if target.within != nil && rm.doc != target.within {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return ErrRoomNotFound
@@ -626,7 +638,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	}
 	// Refuse before closing any peer; the delete below checks again because
 	// both locks are released in between.
-	if err := rm.closeInUseErr(within); err != nil {
+	if err := target.inUseErr(rm); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err
@@ -638,7 +650,8 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	s.rmu.Unlock()
 
 	waitCtx := context.Background()
-	if s.CancelRoomCloseWaits {
+	cancelWaits := s.CancelRoomCloseWaits || target.expected != nil
+	if cancelWaits {
 		waitCtx = ctx
 	}
 	if err := closePeerConns(waitCtx, peers, dones); err != nil {
@@ -669,7 +682,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	// after this, so the peers taken here are the last. Closing a peer closed
 	// above again is harmless.
 	rm.mu.Lock()
-	if err := rm.closeInUseErr(within); err != nil {
+	if err := target.inUseErr(rm); err != nil {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return err
@@ -680,7 +693,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 		return ErrRoomHasPeers
 	}
 	latePeers, lateDones := peerHandles(rm)
-	if s.CancelRoomCloseWaits && s.shuttingDown() {
+	if cancelWaits && s.shuttingDown() {
 		rm.mu.Unlock()
 		s.rmu.Unlock()
 		return ErrServerShutdown
@@ -692,7 +705,7 @@ func (s *Server) closeRoom(ctx context.Context, name string, force bool, within 
 	}
 	delete(s.rooms, name)
 	var finalized chan struct{}
-	if s.CancelRoomCloseWaits {
+	if cancelWaits {
 		finalized = make(chan struct{})
 		if s.roomCloseDones == nil {
 			s.roomCloseDones = make(map[*room]chan struct{})

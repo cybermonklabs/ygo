@@ -771,7 +771,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		if err != nil || held {
 			// The room and its observers already hold landed, so local peers need it too.
 			if landed != nil {
-				if berr := s.broadcastUpdate(ctx, in.Room, landed, false); berr != nil {
+				if berr := s.broadcastUpdate(ctx, in.Room, landed, false, nil); berr != nil {
 					return errors.Join(err, berr)
 				}
 			}
@@ -782,7 +782,7 @@ func (s *Server) Inject(ctx context.Context, in cluster.Inbound) error {
 		// fireHook=false: OnInject governs LOCALLY-originated writes; firing it
 		// here could veto the fan-out after the doc was already mutated above,
 		// silently diverging this node from the cluster (FIX H).
-		return s.broadcastUpdate(ctx, in.Room, in.Data, false)
+		return s.broadcastUpdate(ctx, in.Room, in.Data, false, nil)
 
 	case cluster.KindAwareness:
 		rm, _, err := s.getOrCreateRoom(ctx, in.Room)
