@@ -36,8 +36,9 @@ type GuardedMessage struct {
 // For a landing of one message, it holds that message back, and Messages is not
 // read. The message is offered again after another has landed or been refused.
 // Once nothing else can land it stays guarded, until another update supplies a
-// clock that a guarded struct waits for, or ApplyGuardedUpdateV1 is called,
-// which an empty update is enough for. The messages are then asked for again.
+// clock that a guarded struct waits for, a sender repeats it (SetGuardedRetry),
+// or ApplyGuardedUpdateV1 is called, which an empty update is enough for. The
+// messages are then asked for again.
 //
 // For any other apply it is a refusal, as any other error is. It wraps
 // ErrApplyCheck.

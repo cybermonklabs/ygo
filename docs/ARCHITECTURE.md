@@ -117,6 +117,29 @@ The same machinery handles delete-set entries that target not-yet-integrated ite
 
 The queue is bounded (default 100,000 parked items; configurable via `crdt.WithMaxPendingItems` or `Server.MaxPendingItems`). An update that would push past the cap returns `ErrInvalidUpdate` and leaves the document unchanged: the apply checks the whole update against the cap before it integrates any of it (`pendingBudget.checkBeforeApply`). See the v1.8.0 CHANGELOG and #46 for the security rationale. The same cap bounds, separately, the delete ranges parked waiting for the structs they delete, also checked before the apply integrates anything (`checkParkedDeletes`); a client's parked ranges are retried only once its structs have moved past the lowest of them, so an apply that brings nothing for that client costs nothing for them.
 
+### Guarded queue
+
+With `Doc.SetGuardedParking`, what a judged apply parks waits in a second queue that no ordinary drain integrates and no state encode contains.
+Once its predecessors arrive it lands in a transaction of its own, after the observers of the commit that supplied them.
+The apply check judges that landing and can accept it, refuse items (`RefusedItemsError`), or hold it and name the messages to land one at a time (`HeldMessagesError`).
+Each message then has a check and a commit of its own, and a held one is offered again after another lands or is refused.
+The list of messages lives in memory only: it ends once nothing on it can land, and the check is asked again at the next landing.
+Structs are cut at a message's boundary only when a part of them lands or is refused alone.
+
+With `Doc.SetStagedReplay`, a judged frame that repeats structs of that queue does not replace them: they stay with the bytes that arrived first, and only the frame's other clocks are its own.
+Where those have no room, the frame goes in stages.
+What can go is checked and committed alone, what it made ready lands, and the rest is tried again, for as long as a clock that it waits for has arrived.
+The library keeps no part of the rest.
+The check of each part reads how much is left (`ApplyView.FramePart`) and its clock and deletion ranges (`ApplyView.FrameRest`), so a caller that cannot store it refuses the part before it commits.
+The caller hands the ranges back when the sender repeats the frame.
+What the frame brings for them then belongs to the first message, whatever its content, and has a commit under that message's name.
+An apply that leaves a rest returns a `PartialApplyError`, which is neither a refusal of the frame nor `ErrPendingCap`: that error still means that nothing changed.
+The frame is decoded once, and its commits share one scan and split allowance.
+
+A waiting message whose landing did not stand can leave such a frame with no part that can go.
+`Doc.SetGuardedRetry` lets the caller have the queue offered once more before the frame is applied, in the same call.
+The caller is told how often the queue has lost something, so that it asks once for each such change and not for each repeat of the frame.
+
 ### DeleteSet
 
 Tracks deleted ranges as `map[ClientID][]DeleteRange{Clock, Len}`. Items are tombstoned (marked `Deleted = true`) rather than removed, keeping linked-list positions stable.

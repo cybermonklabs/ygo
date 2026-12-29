@@ -945,7 +945,10 @@ type Doc struct {
 	guardedParking   bool
 	guarded          *guardedQueue
 	guardedObservers int
+	guardedProgress  uint64
 	onGuardedRefused func([]ID, error)
+	stagedReplay     func(origin any) []OwedPart
+	guardedRetry     func(origin any, progress uint64) bool
 	refusalNote      func(view *ApplyView, items []ID, cause error)
 	onGuardedCommit  []updateSub
 	commitNote       func(txn *Transaction, view *ApplyView) any
@@ -1704,7 +1707,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 	if state := txn.boundedApply; state != nil {
 		discarded = state.discardedStructs > 0 || state.discardedRanges > 0
 	}
-	logged := len(d.updateLogs) > 0 && (changed || parked != nil || guarded != nil || discarded)
+	logged := len(d.updateLogs) > 0 && (changed || parked != nil || guarded != nil || discarded || txn.frame.settles())
 	landing, isLanding := txn.Origin.(*GuardedLanding)
 	isLanding = isLanding && landing != nil
 	var encoded []byte
@@ -1722,7 +1725,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		landing.Update = update
 	}
 	var note any
-	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0 || len(txn.deleteSteps) > 0) {
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0 || len(txn.deleteSteps) > 0 || txn.frame.settles()) {
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
@@ -1779,7 +1782,7 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		}
 	}()
 	// An observer that keeps the *Transaction must not keep what it deleted.
-	txn.facts, txn.bisected, txn.deleteSteps = nil, bisectedText{}, nil
+	txn.facts, txn.bisected, txn.deleteSteps, txn.frame = nil, bisectedText{}, nil, nil
 	if built == nil && !panicking {
 		built = firePanic
 	}
@@ -2370,6 +2373,8 @@ func (d *Doc) Destroy() {
 	d.store = newStructStore()
 	d.guarded = nil
 	d.onGuardedRefused = nil
+	d.stagedReplay = nil
+	d.guardedRetry = nil
 	d.refusalNote = nil
 	d.linkMu.Lock()
 	d.item, d.parent, d.detached = nil, nil, true

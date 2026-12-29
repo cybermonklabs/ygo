@@ -231,7 +231,7 @@ func (d *Doc) ApplyGuardedUpdateV1(update []byte) error {
 		for _, c := range clientsSorted(structs) {
 			items = append(items, structs[c]...)
 		}
-		next, _, err := d.mergeGuarded(items)
+		next, _, err := d.mergeGuarded(items, nil)
 		if err != nil {
 			return err
 		}
@@ -310,8 +310,10 @@ func (d *Doc) guardsApply(txn *Transaction) bool {
 
 // mergeGuarded computes a replacement before publishing anything. Only
 // clients whose held runs overlap arrivals need content copies; all other
-// structs remain immutable and shared with the journal's saved queue.
-func (d *Doc) mergeGuarded(items []*Item) (*guardedQueue, []*Item, error) {
+// structs remain immutable and shared with the journal's saved queue. The
+// structs that spans covers together join where they continue one another
+// (joinContinuing).
+func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*guardedQueue, []*Item, error) {
 	old := d.guarded
 	q := &guardedQueue{clients: make(map[ClientID][]*Item)}
 	if old != nil {
@@ -360,6 +362,13 @@ func (d *Doc) mergeGuarded(items []*Item) (*guardedQueue, []*Item, error) {
 		q.clients[c] = combined
 		added = append(added, fresh...)
 	}
+	for c, clocks := range spans {
+		if run, joined := joinContinuing(q.clients[c], clocks); len(joined) > 0 {
+			q.count += len(run) - len(q.clients[c])
+			q.clients[c] = run
+			added = append(added, joined...)
+		}
+	}
 	if q.count+d.store.pending.heldStructs() > max(d.maxPendingItemsLimit(), d.guardedCount()+d.store.pending.heldStructs()) {
 		return nil, nil, ErrPendingCap
 	}
@@ -405,7 +414,7 @@ func parkGuarded(txn *Transaction, items []*Item) error {
 	for _, it := range items {
 		notePark(txn, it)
 	}
-	next, added, err := d.mergeGuarded(items)
+	next, added, err := d.mergeGuarded(items, txn.frame.joined())
 	if err != nil {
 		return err
 	}
@@ -608,6 +617,9 @@ func (d *Doc) landReady() {
 		// in this transaction (drainAfterLanding).
 		txn.apply.noPendingRetry = true
 		q := d.guarded.withoutHeld(d.store)
+		if q == nil || q.count < d.guarded.count {
+			d.guardedProgress++
+		}
 		refused := false
 		// Each round lands, or takes from q, from its unnamed structs or from
 		// the messages still to be offered, so the rounds end.
@@ -630,6 +642,7 @@ func (d *Doc) landReady() {
 				landed := ready.landed(d.store)
 				if landed {
 					d.guarded = q.withoutHeld(d.store)
+					d.guardedProgress++
 				}
 				if d.guarded != nil {
 					// What is left waits from here, before the drain: a
@@ -673,6 +686,7 @@ func (d *Doc) landReady() {
 				refusals = append(refusals, guardedRefusal{ids, err})
 				txn.guardedRefusals = refusals
 				refused = true
+				d.guardedProgress++
 				q = q.withoutParts(dropped).withoutHeld(d.store)
 				q.offerHeldAgain()
 				continue

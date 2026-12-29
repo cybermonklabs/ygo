@@ -295,6 +295,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.tally.refusedContent = d.callRefusedContent(txn.Origin)
 	}
 	j.check = d.applyCheck
+	txn.frame.bound(state, &j.tally)
 }
 
 // pendingMovesAt is the store's pending moves as a point of an apply found
@@ -1511,7 +1512,11 @@ func refuseOverBudget(txn *Transaction) error {
 	if j == nil {
 		return nil
 	}
-	return j.tally.integratedErr()
+	err := j.tally.integratedErr()
+	if err == nil {
+		txn.frame.uncharge(txn)
+	}
+	return err
 }
 
 // noteIntegrated records item with txn's apply, where the apply adds a struct

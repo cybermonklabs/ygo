@@ -83,6 +83,9 @@ type Transaction struct {
 	// landed, when set, receives ApplyUpdateV1Landed's update of what this
 	// failed apply integrated, encoded after the GC as OnUpdate's update is.
 	landed *[]byte
+	// frame is the frame that this transaction applies a part of
+	// (Doc.SetStagedReplay).
+	frame *stagedFrame
 	// outcome, when set, is ApplyUpdateV1Outcome's report of this apply: the
 	// commit writes its own update to Integrated, the slice OnUpdate
 	// observers are handed, when it changed the document
