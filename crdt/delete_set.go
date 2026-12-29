@@ -241,7 +241,7 @@ func retryPendingDs(txn *Transaction) {
 	if report {
 		before = deletedSpan(txn.deleteSet)
 	}
-	store.parkDeletes(ready.applyToPartial(txn))
+	store.parkDeletes(txn.applyOwnedDeletes(ready))
 	if report && deletedSpan(txn.deleteSet) != before {
 		noteDrained(txn)
 	}
@@ -252,7 +252,12 @@ func retryPendingDs(txn *Transaction) {
 // and refuses the apply when its budget does not let a range park where it
 // would (mayParkDeletes).
 func applyDecodedDeleteSet(txn *Transaction, ds DeleteSet, err error) error {
-	unresolvable := ds.applyToPartial(txn)
+	var unresolvable DeleteSet
+	if txn.applyJournal() == nil {
+		unresolvable = txn.applyOwnedDeletes(ds)
+	} else {
+		unresolvable = ds.applyToPartial(txn)
+	}
 	if err != nil {
 		return wrapUpdateErr(err)
 	}

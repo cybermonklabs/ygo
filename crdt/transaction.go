@@ -103,6 +103,19 @@ type Transaction struct {
 	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
 	// or a Doc.Speculate prior's.
 	apply applyOptions
+	// guardedRefusals is what a landing dropped, for the note that runs before
+	// the unlock (Doc.SetGuardedRefusalNote).
+	guardedRefusals []guardedRefusal
+	// bisected outlives one apply, since a landing and its drain are two in one
+	// transaction, and the later can delete what the earlier split.
+	bisected bisectedText
+	// facts is nil unless the document keeps them for its commit note
+	// (Doc.SetCommitFacts).
+	facts *commitFacts
+	// deleteSteps is the owners' steps that stand (Doc.SetDeleteOwners), and
+	// stepPanic the first panic of their callbacks, for the commit to raise.
+	deleteSteps []DeleteStep
+	stepPanic   any
 }
 
 // transactionParked is what one transaction parked, which a failed apply's

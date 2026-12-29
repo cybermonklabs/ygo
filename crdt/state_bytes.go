@@ -1107,8 +1107,9 @@ func (t *applyTally) endDrain() { t.drainQueue = nil }
 // the drain added is gone and every struct it took out of the queue is parked
 // again, and what stays is the split of each struct the store held before it,
 // which the commit merges back (tryMergeWithLefts) and so takes off the count
-// again. The varuint counting each such client's structs is read again, the
-// drain's own structs having moved it too.
+// again. A split that cut a character is already undone (rejoined). The varuint
+// counting each such client's structs is read again, the drain's own structs
+// having moved it too.
 //
 // Without this a drain refused for its splits counted what it landed, and its
 // content stayed counted though the queue kept it: an apply that filled a gap
@@ -1128,6 +1129,17 @@ func (t *applyTally) takeBackDrain(at drainCount, s *StructStore) {
 		t.state += sectionCountGrowth(n-uint64(kept), 0, !parked, kept, t.held)
 	}
 	t.drainKept, t.drainKeptBy = 0, nil
+}
+
+// rejoined takes off what the running drain's splits of left added, where the
+// drain's rollback has put halves structs back into it (bisectedText.takeBack).
+// parts is the length of left and those structs before that.
+func (t *applyTally) rejoined(left *Item, parts, halves int) {
+	if t.drainKeptBy == nil {
+		return
+	}
+	t.drainKept += structLen(left, 0, false) - parts
+	t.drainKeptBy[left.ID.Client] -= halves
 }
 
 // commitShare is what the queue the apply left holds of client c, for the

@@ -287,3 +287,54 @@ func TestUnit_GuardedLanding_StateBytesIncludesTheOrdinaryDrain(t *testing.T) {
 		}
 	}
 }
+
+// A refused attempt of a landing splits text the document holds, and scans it.
+// Neither is the next attempt's, whose report still counts its own splits and
+// what its unjudged drain lands.
+func TestUnit_GuardedLanding_StateBytesLeavesOutARefusedAttempt(t *testing.T) {
+	inside := &Item{ID: ID{Client: 20}, Origin: &ID{Client: 5}, OriginRight: &ID{Client: 5, Clock: 1}, Content: NewContentString("y")}
+	after := &Item{ID: ID{Client: 20}, Origin: &ID{Client: 5, Clock: 1}, Content: NewContentString("y")}
+	for _, tc := range []struct {
+		name    string
+		lands   *Item
+		drained bool
+		text    string
+	}{
+		{"lands in the same split", inside, false, "ayb"},
+		{"lands elsewhere", after, false, "aby"},
+		{"lands elsewhere and drains", after, true, "abyz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newJudgedParkingDoc()
+			d.SetParkedOutOfState(true)
+			judgedApply(t, d, craftedUpdate(rootItem(ID{Client: 5}, "t", nil, NewContentString("ab"))), "load")
+			if tc.drained {
+				judgedApply(t, d, craftedUpdate(&Item{ID: ID{Client: 30}, Origin: &ID{Client: 20}, Content: NewContentString("z")}), "load")
+			}
+			checks := 0
+			d.SetApplyCheck(func(_ any, v *ApplyView) error {
+				checks++
+				if checks == 1 {
+					return &RefusedItemsError{Items: []ID{{Client: 10}}, Cause: errCheckRefused}
+				}
+				return nil
+			})
+			var reports []ApplyReport
+			d.SetApplyReport(func(_ any, r ApplyReport) { reports = append(reports, r) })
+			before := stateLen(d)
+			refused := &Item{ID: ID{Client: 10}, Origin: &ID{Client: 5}, Content: NewContentString("x")}
+			if err := d.ApplyGuardedUpdateV1(craftedUpdate(refused, tc.lands)); err != nil {
+				t.Fatal(err)
+			}
+			if got := d.GetText("t").ToString(); checks != 2 || got != tc.text {
+				t.Fatalf("checks=%d text=%q, want %q", checks, got, tc.text)
+			}
+			if growth := stateLen(d) - before; len(reports) != 1 || reports[0].StateBytes != growth {
+				t.Fatalf("reports=%+v growth=%d", reports, growth)
+			}
+			if stats := d.PendingStats(); stats.Guarded != 0 || stats.Items != 0 {
+				t.Fatalf("pending=%+v", stats)
+			}
+		})
+	}
+}

@@ -946,8 +946,13 @@ type Doc struct {
 	guarded          *guardedQueue
 	guardedObservers int
 	onGuardedRefused func([]ID, error)
+	refusalNote      func(view *ApplyView, items []ID, cause error)
 	onGuardedCommit  []updateSub
 	commitNote       func(txn *Transaction, view *ApplyView) any
+	keepCommitFacts  bool
+	deleteOwners     func(origin any) []DeleteOwner
+	beforeDeletes    func(v *ApplyView, step DeleteStep) any
+	afterDeletes     func(v *ApplyView, step DeleteStep) any
 	applying         *applyTally
 	// discardRefusedDrain is SetDiscardRefusedDrain's setting, and parkedBy
 	// and parkedDsBy, kept only while it is on, the origin of the apply that
@@ -1717,7 +1722,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		landing.Update = update
 	}
 	var note any
-	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0) {
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0 || len(txn.deleteSteps) > 0) {
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
@@ -1753,6 +1758,9 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 				}
 			}
 		}()
+		// A transaction that never reached finishTransactionLocked, the format
+		// cleanup's or one whose fn panicked, still holds its deletions whole.
+		txn.facts.takeDeletes(txn)
 		phase2, firePanic = buildPhase2(d, txn)
 	}()
 	cleanup = !panicking && built == nil && d.prepareRemoteCleanup(txn)
@@ -1770,6 +1778,8 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 			built = notePanic
 		}
 	}()
+	// An observer that keeps the *Transaction must not keep what it deleted.
+	txn.facts, txn.bisected, txn.deleteSteps = nil, bisectedText{}, nil
 	if built == nil && !panicking {
 		built = firePanic
 	}
@@ -1820,6 +1830,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		// (the squashRuns target).
 		changed: make(map[*abstractType]changedType, 4),
 		ctx:     ctx,
+		facts:   d.newCommitFacts(),
 	}
 
 	defer func() {
@@ -1842,6 +1853,9 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		if checked := checkPanicOf(txn); checked != nil && r == nil {
 			r = checked
 		}
+		if txn.stepPanic != nil && r == nil {
+			r = txn.stepPanic
+		}
 		// The report of a remote apply that committed, after the commit's own
 		// work and under the lock the apply held, so the structs it reports are
 		// the ones the document is left holding and a panicking callback cannot
@@ -1862,6 +1876,13 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 			// unlocking, like a panic in fn.
 			r = built
 		}
+		// Under the lock, so that no apply is admitted between a landing's
+		// refusal and its note, and past the last point the refusal could be
+		// taken back.
+		if noted := d.noteRefusals(txn.guardedRefusals); noted != nil && r == nil {
+			r = noted
+		}
+		txn.guardedRefusals = nil
 
 		// The document's park record drops this transaction's views of the queue.
 		if d.store.parked != nil {
@@ -1882,7 +1903,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		txn.done = true
 		d.mu.Unlock()
 		if watchGuarded {
-			defer d.afterGuardedObservers()
+			defer d.afterGuardedObservers(orig)
 		}
 
 		// The owner's callback for a remote apply that committed, before any
@@ -1922,6 +1943,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 }
 
 func finishTransactionLocked(txn *Transaction) {
+	txn.facts.takeDeletes(txn)
 	rearbitrateMoves(txn)
 	txn.afterState = txn.doc.store.StateVector()
 
@@ -2348,6 +2370,7 @@ func (d *Doc) Destroy() {
 	d.store = newStructStore()
 	d.guarded = nil
 	d.onGuardedRefused = nil
+	d.refusalNote = nil
 	d.linkMu.Lock()
 	d.item, d.parent, d.detached = nil, nil, true
 	d.linkMu.Unlock()
