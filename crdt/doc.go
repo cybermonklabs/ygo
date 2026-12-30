@@ -1692,7 +1692,11 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 	txn.keepRemainingParks()
 	recordParkedOrigins(d, txn)
 	if txn.landed != nil {
-		*txn.landed = encodeTxnV1Locked(txn)
+		// The commit's own update lacks only what went to the ordinary queue, and the
+		// deletions that wait.
+		if *txn.landed = update; update == nil || d.store.parked.any() {
+			*txn.landed = encodeTxnV1Locked(txn)
+		}
 	}
 	if p := d.store.parked; p != nil && len(p.grown) > 0 {
 		// Log the extension without treating it as this apply's own arrival

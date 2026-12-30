@@ -135,7 +135,8 @@ The caller hands the ranges back when the sender repeats the frame.
 What the frame brings for them then belongs to the first message, whatever its content, and has a commit under that message's name.
 An apply that leaves a rest returns a `PartialApplyError`, which is neither a refusal of the frame nor `ErrPendingCap`: that error still means that nothing changed.
 When the apply returns, each struct and each deletion that the frame brought is in one place: the document has it or keeps it waiting, or the error names it.
-The answer, the names and what `ApplyUpdateV1Held` returns for the relay all come from what the document holds then, since a struct can leave a frame with another connection's apply or with a landing that refuses it.
+The answer and the names come from what the document holds then, since a struct can leave a frame with another connection's apply or with a landing that refuses it.
+What `ApplyUpdateV1Held` returns for the relay comes from the frame's commits, each with what it brought.
 A frame whose messages wait for each other so often that the document would read it over and over stops with `ErrStagedReads` as the error's `Err`.
 The frame is decoded once, and its commits share one scan and split allowance.
 
