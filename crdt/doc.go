@@ -1666,7 +1666,8 @@ func callAll[T any](xs []T, fn func(T)) {
 // OnUpdate is called for, and every commit that parked something without
 // changing the document (an empty update beside its parked one, though
 // OnUpdate is not called for it). A commit that changes nothing and parks
-// nothing is not logged, as OnUpdate is not called for it. A commit whose
+// nothing is not logged, as OnUpdate is not called for it, unless it is one that
+// only tells of an owed part (SetStagedReplay). A commit whose
 // observer events could not be built changes the document with no observer
 // phase, so OnUpdate is not called for it either: it is logged, marked
 // unobserved (LoggedUpdate.Unobserved). A remote apply rolled back or refused
@@ -2381,6 +2382,7 @@ func (d *Doc) Destroy() {
 	d.stagedReplay = nil
 	d.guardedRetry = nil
 	d.refusalNote = nil
+	d.deleteOwners, d.beforeDeletes, d.afterDeletes = nil, nil, nil
 	d.linkMu.Lock()
 	d.item, d.parent, d.detached = nil, nil, true
 	d.linkMu.Unlock()
