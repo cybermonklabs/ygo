@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.37] — 2026-12-30
+
+Fork release: v1.55.1-legion.36 with fixes to what a document keeps in
+memory. No wire format or API changes. Two `ContentString` with one text can
+now differ under `reflect.DeepEqual`: compare `Str`. Like it, this release
+does not hold the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
+### Fixed
+
+- **`crdt`: a split text or array holds little beside its own content.**
+  `ContentString.Splice` left both halves in the memory of the whole text,
+  and `ContentAny.Splice` and `ContentJSON.Splice` left the front half in
+  the whole array, so what a deletion left could keep all that it took. A
+  half now holds about twice its own size at most. Cutting an array at each
+  of its clocks from the front, which copied the rest at every cut, now
+  copies about its length in all, as it does for a text. There are two
+  exceptions, both as before. A cut inside a surrogate pair writes both
+  halves of the text anew, and the texts of one V2 update share one string.
+- **`encoding`: a binary value inside an Any value has bytes of its own.**
+  `ReadAny` returned a slice of the buffer it read, which kept the whole
+  update in memory for as long as the document held the value.
+- **`encoding`: a map inside an Any value has room for its own entries.**
+  `ReadAny` made it with room for each key the update counted, and kept that
+  room when a key repeated.
+- **`crdt`: a client's list of structs gives up slots it no longer needs.**
+  The list kept a slot for each struct that an update brought or cut, also
+  after they joined into one or the document took the update back.
+
 ## [1.55.1-legion.36] — 2026-12-30
 
 ### Fixed

@@ -3,6 +3,7 @@
 package crdt
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -18,12 +19,18 @@ import (
 // A parked string the merge cuts at its front holds only the part it keeps,
 // which is what PendingStats.ContentBytes counts. Here a 1 MiB string of
 // client 9 parks, and then a deleted struct one clock before it parks and
-// covers all of it but its last 16 bytes. The cut used to keep a substring of
-// the 1 MiB, and with it the whole string.
+// covers all of it but its last bytes. What the cut leaves is a substring of
+// the 1 MiB until the queue gives it bytes of its own.
 func TestUnit_PendingMerge_AParkedStringCutAtItsFrontHoldsOnlyItsTail(t *testing.T) {
-	const size, tail = 1 << 20, 16
+	for _, tail := range []int{16, 3 << 18} {
+		t.Run(fmt.Sprintf("%d bytes", tail), func(t *testing.T) { parkedStringCutToItsTail(t, uint64(tail)) })
+	}
+}
+
+func parkedStringCutToItsTail(t *testing.T, tail uint64) {
+	const size = 1 << 20
 	str := &Item{ID: ID{Client: 9, Clock: 2}, Origin: &ID{Client: 9, Clock: 1},
-		Content: NewContentString(strings.Repeat("x", size-tail) + strings.Repeat("y", tail))}
+		Content: NewContentString(strings.Repeat("x", int(size-tail)) + strings.Repeat("y", int(tail)))}
 	cover := &Item{ID: ID{Client: 9, Clock: 1}, Origin: &ID{Client: 9, Clock: 0},
 		Content: NewContentDeleted(size - tail + 1)}
 
@@ -41,8 +48,8 @@ func TestUnit_PendingMerge_AParkedStringCutAtItsFrontHoldsOnlyItsTail(t *testing
 		}
 	}
 	require.NotNil(t, kept, "the string's tail is parked")
-	require.Equal(t, strings.Repeat("y", tail), kept.Str)
-	require.Equal(t, tail, doc.PendingStats().ContentBytes)
+	require.Equal(t, strings.Repeat("y", int(tail)), kept.Str)
+	require.EqualValues(t, tail, doc.PendingStats().ContentBytes)
 	runtime.GC()
 	require.Nil(t, original.Value(), "the 1 MiB string the tail was cut from is still reachable")
 	runtime.KeepAlive(doc)

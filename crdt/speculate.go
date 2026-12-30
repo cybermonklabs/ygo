@@ -153,8 +153,8 @@ type splitUndo struct {
 }
 
 // Splice mutates the content header. Save that header, not a copy of all its
-// values. For Any and JSON the right half has its own array, and a merge can
-// only append back the values originally in the left half's array.
+// values. For Any and JSON at most one half stays in the array the header
+// names, and a merge writes back into a slot the value it already held.
 func copySplitContent(c Content) Content {
 	switch c := c.(type) {
 	case *ContentString:
@@ -183,7 +183,7 @@ func (s *speculativeJournal) restoreSplits(store *StructStore, touched map[*abst
 			// The normal merge pass may have absorbed this half already.
 			copy(items[pos:], items[pos+1:])
 			items[len(items)-1] = nil
-			store.clients[right.ID.Client] = items[:len(items)-1]
+			store.clients[right.ID.Client] = shrunkStructs(items[:len(items)-1])
 			if right.Left != nil {
 				right.Left.Right = right.Right
 			}

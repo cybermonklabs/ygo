@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"strings"
 	"unicode/utf8"
 
 	"github.com/reearth/ygo/encoding"
@@ -107,9 +108,16 @@ func (c *ContentDeleted) Splice(offset uint64) Content {
 // Basic Multilingual Plane count as 1; supplementary characters (e.g. most emoji)
 // count as 2.
 // Any code that mutates Str directly must also update utf16Len.
+//
+// slack counts the bytes under Str that other halves of a split took of it, and
+// not the spare room a join leaves. Splice keeps it at len(Str) or below, so a
+// part that outlives the others holds about twice its own text at most. A join
+// gives Str memory of its own and leaves slack too high, which costs a copy at
+// most. A V2 decode cuts its texts from one string, which slack does not count.
 type ContentString struct {
 	Str      string
 	utf16Len int
+	slack    int
 }
 
 func NewContentString(s string) *ContentString {
@@ -122,18 +130,44 @@ func NewContentString(s string) *ContentString {
 func (c *ContentString) Len() uint64       { return uint64(c.utf16Len) }
 func (c *ContentString) IsCountable() bool { return true }
 func (c *ContentString) Copy() Content {
-	return &ContentString{Str: c.Str, utf16Len: c.utf16Len}
+	cp := *c
+	return &cp
 }
+
+// Splice gives the smaller half memory of its own and leaves the larger half
+// where it is until what others took of that memory outweighs it. Copying the
+// larger half at every split would cost the square of the text's length for a
+// text cut at each character. A cut inside a surrogate pair does cost that: it
+// puts U+FFFD on both sides, so splitUTF16 writes both halves anew.
 func (c *ContentString) Splice(offset uint64) Content {
 	if offset > uint64(c.utf16Len) {
 		panic("crdt: ContentString splice offset out of bounds")
 	}
 	n := int(offset)
 	left, right := splitUTF16(c.Str, n)
-	rightLen := c.utf16Len - n
-	c.Str = left
-	c.utf16Len = n
-	return &ContentString{Str: right, utf16Len: rightLen}
+	whole := len(c.Str)
+	half := &ContentString{Str: right, utf16Len: c.utf16Len - n, slack: c.slack}
+	c.Str, c.utf16Len = left, n
+	if len(left)+len(right) != whole {
+		// The cut was inside a surrogate pair, so both halves are new strings.
+		c.slack, half.slack = 0, 0
+		return half
+	}
+	small, large := c, half
+	if len(left) > len(right) {
+		small, large = half, c
+	}
+	small.own()
+	large.slack += len(small.Str)
+	if large.slack > len(large.Str) {
+		large.own()
+	}
+	return half
+}
+
+// own gives c a string that shares no memory.
+func (c *ContentString) own() {
+	c.Str, c.slack = strings.Clone(c.Str), 0
 }
 
 // ContentBinary holds raw bytes (e.g. binary file attachments).
@@ -151,7 +185,14 @@ func (c *ContentBinary) Splice(_ uint64) Content { panic("crdt: ContentBinary is
 
 // ContentAny holds a slice of arbitrary JSON-compatible values.
 // Used by YArray when storing heterogeneous elements.
-type ContentAny struct{ Vals []any }
+//
+// slack counts the bytes that other halves of a split took of the array under
+// Vals: their slots and the values in them, and not the spare room a join
+// leaves. Splice keeps it at the size of the slots of Vals or below.
+type ContentAny struct {
+	Vals  []any
+	slack int
+}
 
 // normalizeAnyScalar maps a Go scalar to the type it will hold once it has
 // round-tripped through a V1/V2 update: Go int becomes int64 (ReadAny returns
@@ -175,37 +216,76 @@ func NewContentAny(vals ...any) *ContentAny {
 	for i, v := range vals {
 		normalized[i] = normalizeAnyScalar(v)
 	}
-	return &ContentAny{normalized}
+	return &ContentAny{Vals: normalized}
 }
 func (c *ContentAny) Len() uint64       { return uint64(len(c.Vals)) }
 func (c *ContentAny) IsCountable() bool { return true }
 func (c *ContentAny) Copy() Content {
 	cp := make([]any, len(c.Vals))
 	copy(cp, c.Vals)
-	return &ContentAny{cp}
+	return &ContentAny{Vals: cp}
 }
+
+// Splice moves the values as ContentString.Splice moves text: the smaller half
+// to an array of its own, and the larger half once the array it stays in holds
+// more for others than the slots it would copy.
 func (c *ContentAny) Splice(offset uint64) Content {
-	right := &ContentAny{append([]any{}, c.Vals[offset:]...)}
+	half := &ContentAny{Vals: c.Vals[offset:], slack: c.slack}
 	c.Vals = c.Vals[:offset]
-	return right
+	small, large := c, half
+	if len(c.Vals) > len(half.Vals) {
+		small, large = half, c
+	}
+	small.own()
+	large.slack += anyScalarBytes*len(small.Vals) + valsBytes(small.Vals)
+	if large.slack > anyScalarBytes*len(large.Vals) {
+		large.own()
+	}
+	return half
+}
+
+// own gives c an array that nothing else shares.
+func (c *ContentAny) own() {
+	c.Vals, c.slack = append([]any{}, c.Vals...), 0
 }
 
 // ContentJSON holds legacy JSON-serializable values. Functionally equivalent
-// to ContentAny; kept separate to maintain wire-format compatibility.
-type ContentJSON struct{ Vals []any }
+// to ContentAny; kept separate to maintain wire-format compatibility. Its
+// fields are ContentAny's, so that one splits as the other does.
+type ContentJSON struct {
+	Vals  []any
+	slack int
+}
 
-func NewContentJSON(vals ...any) *ContentJSON { return &ContentJSON{vals} }
+func NewContentJSON(vals ...any) *ContentJSON { return &ContentJSON{Vals: vals} }
 func (c *ContentJSON) Len() uint64            { return uint64(len(c.Vals)) }
 func (c *ContentJSON) IsCountable() bool      { return true }
 func (c *ContentJSON) Copy() Content {
 	cp := make([]any, len(c.Vals))
 	copy(cp, c.Vals)
-	return &ContentJSON{cp}
+	return &ContentJSON{Vals: cp}
 }
 func (c *ContentJSON) Splice(offset uint64) Content {
-	right := &ContentJSON{append([]any{}, c.Vals[offset:]...)}
-	c.Vals = c.Vals[:offset]
-	return right
+	return (*ContentJSON)((*ContentAny)(c).Splice(offset).(*ContentAny))
+}
+
+// ownMemory gives what a split left of a text or an array memory of its own,
+// where it still shares any.
+func ownMemory(c Content) {
+	switch c := c.(type) {
+	case *ContentString:
+		if c.slack > 0 {
+			c.own()
+		}
+	case *ContentAny:
+		if c.slack > 0 {
+			c.own()
+		}
+	case *ContentJSON:
+		if c.slack > 0 {
+			(*ContentAny)(c).own()
+		}
+	}
 }
 
 // plainVals returns the values of a plain-value item: ContentAny, or the
