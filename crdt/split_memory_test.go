@@ -131,9 +131,9 @@ func TestUnit_PendingMerge_AParkedArrayCutAtItsFrontHoldsOnlyItsTail(t *testing.
 }
 
 // The list of a client's structs has no slots left for the many that a frame
-// brought, once they joined into one or the document refused the frame.
+// brought or cut, once they joined into one or the document took the frame back.
 func TestUnit_StructStore_AListHoldsNoSlotsForStructsThatLeftIt(t *testing.T) {
-	const n = 10_000
+	const n, fewSlots = 10_000, 16
 	typed := func(first int) []byte {
 		items := make([]*Item, n)
 		for i := range items {
@@ -150,12 +150,29 @@ func TestUnit_StructStore_AListHoldsNoSlotsForStructsThatLeftIt(t *testing.T) {
 	doc := New(WithClientID(1))
 	require.NoError(t, ApplyUpdateV1(doc, typed(0), nil))
 	require.Equal(t, 1, doc.StructCount())
-	require.LessOrEqual(t, cap(doc.store.clients[9]), 4, "the structs joined into one")
+	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the structs joined into one")
 
 	doc.SetApplyBudget(func(any) ApplyBudget { return ApplyBudget{Decoded: -1, Structs: n - 1, Bytes: -1, Split: -1} })
 	require.Error(t, ApplyUpdateV1(doc, typed(n), nil))
 	require.Equal(t, 1, doc.StructCount())
-	require.LessOrEqual(t, cap(doc.store.clients[9]), 4, "the frame was refused")
+	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the frame was refused")
+
+	deletion := deleteSetUpdate(map[ClientID][]DeleteRange{9: clocks(1, 2, n/2-1)})
+	doc.SetApplyBudget(func(any) ApplyBudget { return ApplyBudget{Decoded: -1, Structs: -1, Bytes: -1, Split: n / 2} })
+	require.Error(t, ApplyUpdateV1(doc, deletion, nil))
+	require.Equal(t, 1, doc.StructCount())
+	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the frame that only deletes was refused")
+
+	doc.SetApplyBudget(nil)
+	cut := 0
+	_, err := doc.Speculate(5, [][]byte{deletion}, func(txn *Transaction) error {
+		cut = len(txn.doc.store.clients[9])
+		return nil
+	})
+	require.NoError(t, err)
+	require.Greater(t, cut, n/2, "the deletion cut the struct while the speculation ran")
+	require.Equal(t, 1, doc.StructCount())
+	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the speculation was undone")
 }
 
 // Content cut at each of its clocks allocates what its length does, not the

@@ -20,3 +20,14 @@ func shrunk[E any](s []E) []E {
 	}
 	return s
 }
+
+// shrunkStructs is shrunk for a client's list of structs. A list of a few slots
+// stays as it is: an edit that cuts a few structs and joins them again would
+// otherwise make the list anew each time.
+func shrunkStructs(structs []*Item) []*Item {
+	const fewSlots = 16
+	if cap(structs) <= fewSlots {
+		return structs
+	}
+	return shrunk(structs)
+}

@@ -580,7 +580,7 @@ func squashRuns(txn *Transaction) {
 		if state != nil {
 			*state += sectionCountGrowth(uint64(len(storeItems)), queued, known, n-len(storeItems), held)
 		}
-		store.clients[client] = shrunk(storeItems[:n])
+		store.clients[client] = shrunkStructs(storeItems[:n])
 	}
 }
 
@@ -818,7 +818,7 @@ func (m *mergeRuns) flushItems() {
 	if m.state != nil {
 		*m.state += sectionCountGrowth(uint64(len(m.items)), queued, known, n-len(m.items), held)
 	}
-	m.store.clients[m.client] = m.items[:n]
+	m.store.clients[m.client] = shrunkStructs(m.items[:n])
 	m.items = nil
 }
 

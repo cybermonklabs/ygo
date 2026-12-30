@@ -1,8 +1,10 @@
 ## v1.55.1-legion.37
 
 This fork release is v1.55.1-legion.36 with fixes to what a document keeps
-in memory. There are no wire format or API changes. Like it, this release
-does not hold the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+in memory. There are no wire format or API changes. Two `ContentString`
+with one text can now differ under `reflect.DeepEqual`, because each records
+what its memory holds: compare `Str`. Like it, this release does not hold
+the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
 
 ### A part of a split holds little beside itself
 
@@ -13,10 +15,12 @@ splits it, so the little that it left could keep all of the rest.
 
 A split now gives the smaller half memory of its own. The larger half
 stays where it is until the parts taken from that memory outweigh it, and
-then moves too. So a part holds at most twice its own size, and content
-cut at each of its clocks costs what its length does. A cut inside a
-surrogate pair is the exception: as before, it writes both halves of the
-text anew.
+then moves too. So a part holds about twice its own size at most, and
+cutting content at each of its clocks copies about its length in all.
+
+There are two exceptions, both as before. A cut inside a surrogate pair
+writes both halves of the text anew. The texts that came in one V2 update
+share one string, which stays as long as one of them does.
 
 ### A binary value holds its own bytes
 
@@ -26,9 +30,10 @@ value now has bytes of its own.
 
 ### A list of structs gives up its empty slots
 
-After an update whose structs joined into one, or that the document
-refused, the client's list of structs kept a slot for each of them. The
-list now moves to a smaller array once it fills less than a quarter.
+A client's list of structs kept a slot for each struct that an update
+brought or cut, also after those structs joined into one or the document
+took the update back. A list of more than 16 slots now moves to a smaller
+array once it fills less than a quarter.
 
 ## v1.55.1-legion.36
 

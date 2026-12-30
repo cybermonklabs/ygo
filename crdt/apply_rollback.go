@@ -999,7 +999,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		if cut == 0 {
 			delete(s.clients, client)
 		} else {
-			s.clients[client] = shrunk(items[:cut])
+			s.clients[client] = shrunkStructs(items[:cut])
 		}
 	}
 

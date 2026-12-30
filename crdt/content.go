@@ -109,10 +109,11 @@ func (c *ContentDeleted) Splice(offset uint64) Content {
 // count as 2.
 // Any code that mutates Str directly must also update utf16Len.
 //
-// The memory under Str holds at most slack bytes beside Str: what other halves
-// of a split took of it. Splice keeps slack at len(Str) or below, so a part that
-// outlives the others holds at most twice its own text. A join gives Str memory
-// of its own and leaves slack too high, which costs a copy at most.
+// slack counts the bytes under Str that other halves of a split took of it, and
+// not the spare room a join leaves. Splice keeps it at len(Str) or below, so a
+// part that outlives the others holds about twice its own text at most. A join
+// gives Str memory of its own and leaves slack too high, which costs a copy at
+// most. A V2 decode cuts its texts from one string, which slack does not count.
 type ContentString struct {
 	Str      string
 	utf16Len int
@@ -185,9 +186,9 @@ func (c *ContentBinary) Splice(_ uint64) Content { panic("crdt: ContentBinary is
 // ContentAny holds a slice of arbitrary JSON-compatible values.
 // Used by YArray when storing heterogeneous elements.
 //
-// The array under Vals holds at most slack bytes beside Vals: the slots that
-// other halves of a split took of it, and the values in them. Splice keeps slack
-// at the size of the slots of Vals or below.
+// slack counts the bytes that other halves of a split took of the array under
+// Vals: their slots and the values in them, and not the spare room a join
+// leaves. Splice keeps it at the size of the slots of Vals or below.
 type ContentAny struct {
 	Vals  []any
 	slack int
