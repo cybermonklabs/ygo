@@ -1111,8 +1111,9 @@ func statelessFrame(payload string) []byte {
 	})
 }
 
-// stateFrameBytes caps each frame the room's state is sent in, so that a
-// receiver applies one frame in one task. A browser applies one Yjs update in
+// stateFrameBytes caps each frame the room's state is sent in to a peer that
+// holds none of it (encodeStateAnswer), so that the receiver applies one frame
+// in one task. A browser applies one Yjs update in
 // one main-thread task, and one SyncStep2 of a megabyte is one task of
 // seconds; 64 KiB keeps the task short enough for a frame budget.
 const stateFrameBytes = 64 << 10

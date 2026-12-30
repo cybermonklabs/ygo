@@ -18,9 +18,9 @@ import (
 	ygsync "github.com/reearth/ygo/sync"
 )
 
-// Tests for the frames a peer's SyncStep1 is answered with. The room's state
-// goes out as Update messages, each of which integrates on its own, and then
-// one SyncStep2, last, so that a receiver applying one frame does one short
+// Tests for the frames a peer's SyncStep1 is answered with. To a peer that
+// holds nothing the room's state goes out as Update messages, each of which
+// integrates on its own, and then one SyncStep2, last, so that a receiver applying one frame does one short
 // piece of work and a client that reads a SyncStep2 as the end of its sync
 // reads it once everything is there.
 
@@ -223,6 +223,42 @@ func TestInteg_StateReply_EveryFrameIntegratesOnItsOwn(t *testing.T) {
 			gotMap, err := joiner.GetMap("m").ToJSON()
 			require.NoError(t, err)
 			assert.JSONEq(t, string(wantMap), string(gotMap))
+		})
+	}
+}
+
+// A peer that holds part of the document already is answered with one SyncStep2,
+// whatever its length, so that nothing it draws the document with sees a state
+// between two frames.
+func TestInteg_StateReply_APeerThatHoldsStateGetsOneMessage(t *testing.T) {
+	state := largeStateFixture(t)
+	source := crdt.New()
+	require.NoError(t, crdt.ApplyUpdateV1(source, state, nil))
+	pieces, err := crdt.SplitStateAsUpdateV1(source, nil, 4<<10)
+	require.NoError(t, err)
+	for _, hocuspocus := range []bool{false, true} {
+		t.Run(framingName(hocuspocus), func(t *testing.T) {
+			srv, ts := fixtureServer(t, hocuspocus, state)
+			returning := crdt.New(crdt.WithClientID(99))
+			require.NoError(t, crdt.ApplyUpdateV1(returning, pieces[0], nil))
+			require.NotEmpty(t, returning.StateVector(), "the peer holds part of the document")
+
+			var answer []answerFrame
+			for _, f := range stateAnswer(t, dial(t, ts, "room"), hocuspocus, "room", returning) {
+				if f.tag == tagSync && f.sub != ygsync.MsgSyncStep1 {
+					answer = append(answer, f)
+				}
+			}
+			require.Len(t, answer, 1, "sync messages that answer the SyncStep1")
+			assert.Equal(t, ygsync.MsgSyncStep2, answer[0].sub)
+			assert.Greater(t, answer[0].bytes, ygws.StateFrameBytes, "the answer is longer than a frame of a first join")
+
+			_, err := ygsync.ApplySyncMessage(returning, answer[0].body, nil)
+			require.NoError(t, err)
+			room := srv.GetDoc("room")
+			assert.Equal(t, room.GetText("t").ToString(), returning.GetText("t").ToString())
+			assert.Equal(t, room.StateVector(), returning.StateVector())
+			assert.Zero(t, returning.PendingStats().Items, "structs parked after the answer")
 		})
 	}
 }

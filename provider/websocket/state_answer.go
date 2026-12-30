@@ -62,10 +62,10 @@ func answerStructs(doc *crdt.Doc) int {
 // state and whose release runs once that answer has been handed to the
 // peer's writer.
 //
-// What it guards is the memory of one answer. Answering cuts what the peer is
-// missing into frames each small enough for a browser to apply in one task
-// (sync.EncodeSyncStep2Split, crdt.SplitStateAsUpdateV1) and holds every
-// frame of it at once, so the server holds the room's state once more per
+// What it guards is the memory of one answer. Answering encodes what the peer
+// is missing, in one message or in frames each small enough for a browser to
+// apply in one task (encodeStateAnswer), and holds the whole of it at once, so
+// the server holds the room's state once more per
 // answer, however small the SyncStep1 that asked for it was, parked structs
 // and deletions included. A room with many peers joining at once answers each
 // of them, and nothing else in the server bounds how many of those answers
@@ -117,16 +117,44 @@ func (p *peer) answerSyncStep1(step1 []byte) {
 		// path the answer has already succeeded on.
 		defer p.server.safeHook("OnStateAnswer release", release)
 	}
-	// Peer sent step-1 — send the room's state only to them, cut into the
-	// frames stateFrameBytes allows so that applying one is one short task
-	// on the receiver. Read-only peers may still request state (#59).
-	reply, err := ygsync.EncodeSyncStep2Split(p.room.doc, step1, p.stateMessageBytes())
+	// Peer sent step-1 — send the room's state only to them. Read-only peers
+	// may still request state (#59).
+	reply, err := p.encodeStateAnswer(step1)
 	if err != nil {
 		p.server.log().Debug("discarded unappliable sync message",
 			"room", p.roomName, "err", err)
 		return
 	}
 	p.sendStateAnswer(reply)
+}
+
+// encodeStateAnswer returns the sync messages that answer step1.
+//
+// A peer that holds nothing yet gets the state cut into the frames
+// stateFrameBytes allows, so that applying one is one short task on the
+// receiver. A peer that holds part of the document gets one SyncStep2,
+// whatever its length. An editor bound to that peer's document reads it after
+// each message, and between two frames it reads a change half made: a list
+// item whose paragraph is in the next frame, which y-prosemirror deletes since
+// no schema admits it, or a format whose text is, which Yjs deletes as unused.
+// The peer sends such a deletion back as an edit of its own.
+func (p *peer) encodeStateAnswer(step1 []byte) ([][]byte, error) {
+	_, stateVector, err := ygsync.ReadSyncMessage(step1)
+	if err != nil {
+		return nil, err
+	}
+	held, err := crdt.DecodeStateVectorV1(stateVector)
+	if err != nil {
+		return nil, err
+	}
+	if len(held) == 0 {
+		return ygsync.EncodeSyncStep2Split(p.room.doc, step1, p.stateMessageBytes())
+	}
+	whole, err := ygsync.EncodeSyncStep2(p.room.doc, step1)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{whole}, nil
 }
 
 // beginStateAnswer runs Server.OnStateAnswer for the answer about to be
