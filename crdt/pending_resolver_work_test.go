@@ -274,8 +274,9 @@ func TestUnit_Transaction_ParkRecordKeepsItsSize(t *testing.T) {
 	// SetParkedOutOfState's flag (StructStore.parkedOutOfState) takes the
 	// store from 13 words to 14.
 	// The most clients the pending deletes' map has held
-	// (StructStore.pendingDsClientsPeak) takes it to 15.
-	require.Equal(t, 15*word, unsafe.Sizeof(StructStore{}))
+	// (StructStore.pendingDsClientsPeak) takes it to 15, and the count of its
+	// appends (StructStore.appended) to 16.
+	require.Equal(t, 16*word, unsafe.Sizeof(StructStore{}))
 }
 
 func TestUnit_Transaction_OnlyCommitFactsCostAnAllocation(t *testing.T) {
