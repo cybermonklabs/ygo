@@ -1,3 +1,25 @@
+## v1.55.1-legion.37
+
+### A peer that holds part of a document gets the rest in one message
+
+The server answers a SyncStep1 whose state vector is empty in frames of at
+most 64 KiB, as before. It answers any other SyncStep1 with one SyncStep2.
+
+An editor bound to a returning peer's document reads it after each message.
+Between two frames it saw changes half made: y-prosemirror deleted an element
+whose child was in the next frame, Yjs deleted a format whose text was, and
+the peer sent both back as edits. One message is one transaction for the
+receiver, so the editor sees the change whole.
+
+One message can be as long as everything the peer missed, and a browser
+applies it in one task. `Server.PeerWriteQueueBytes` bounds it as it bounds
+every queued message; the server sends no message longer than that.
+
+This release is v1.55.1-legion.28 with this one change, for a server that pins
+v1.55.1-legion.28 and takes nothing else. It holds none of the changes of
+v1.55.1-legion.29 to v1.55.1-legion.35. v1.55.1-legion.36 is the same change on
+v1.55.1-legion.33.
+
 ## v1.55.1-legion.28
 
 This fork release is v1.55.1-legion.27 with one `provider/websocket` fix.
