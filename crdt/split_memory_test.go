@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/reearth/ygo/encoding"
 )
 
 // clocks lists the one-clock ranges at first, first+step and so on, n of them.
@@ -173,6 +175,59 @@ func TestUnit_StructStore_AListHoldsNoSlotsForStructsThatLeftIt(t *testing.T) {
 	require.Greater(t, cut, n/2, "the deletion cut the struct while the speculation ran")
 	require.Equal(t, 1, doc.StructCount())
 	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the speculation was undone")
+}
+
+// A map holds room for the entries it has, not for each time that the update
+// named a key, wherever the map stands in a value.
+func TestUnit_ContentAny_AMapHoldsRoomForItsEntries(t *testing.T) {
+	const named = 100_000
+	repeated := func(enc *encoding.Encoder) {
+		enc.WriteUint8(118)
+		enc.WriteVarUint(named)
+		for i := range named {
+			enc.WriteVarString("k")
+			enc.WriteAny(int64(i % 60))
+		}
+	}
+	entry := map[string]any{"k": int64((named - 1) % 60)}
+	for _, c := range []struct {
+		name  string
+		value func(enc *encoding.Encoder)
+		want  any
+	}{
+		{"a map", repeated, entry},
+		{"a map in an array in a map", func(enc *encoding.Encoder) {
+			enc.WriteUint8(118)
+			enc.WriteVarUint(1)
+			enc.WriteVarString("outer")
+			enc.WriteUint8(117)
+			enc.WriteVarUint(1)
+			repeated(enc)
+		}, map[string]any{"outer": []any{entry}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			enc := encoding.NewEncoder()
+			enc.WriteVarUint(1) // one client
+			enc.WriteVarUint(1) // one struct
+			enc.WriteVarUint(9)
+			enc.WriteVarUint(0)
+			enc.WriteUint8(wireAny)
+			enc.WriteVarUint(1) // the parent is a root type
+			enc.WriteVarString("t")
+			enc.WriteVarUint(1) // one value
+			c.value(enc)
+			enc.WriteVarUint(0) // no deletions
+			frame := bytes.Clone(enc.Bytes())
+			before := rv10HeapAlloc()
+			doc := New(WithClientID(1))
+			require.NoError(t, ApplyUpdateV1(doc, frame, nil))
+			held := int64(rv10HeapAlloc()) - int64(before)
+			t.Logf("%d bytes received, %d held", len(frame), held)
+			require.Less(t, held, int64(64<<10))
+			require.Equal(t, []any{c.want}, doc.GetArray("t").ToSlice())
+			runtime.KeepAlive(frame)
+		})
+	}
 }
 
 // Content cut at each of its clocks allocates what its length does, not the

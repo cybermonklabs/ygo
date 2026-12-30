@@ -28,6 +28,13 @@ A binary value inside an array, a map entry or an attribute was a slice of
 the update it came in, which stayed in memory as long as the value. The
 value now has bytes of its own.
 
+### A map holds room for its own entries
+
+A map inside an array, a map entry or an attribute was made with room for
+each key that the update counted. When a key repeated, the room of the other
+times stayed for as long as the map. Such a map now moves to one of its own
+size.
+
 ### A list of structs gives up its empty slots
 
 A client's list of structs kept a slot for each struct that an update

@@ -26,6 +26,9 @@ does not hold the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
 - **`encoding`: a binary value inside an Any value has bytes of its own.**
   `ReadAny` returned a slice of the buffer it read, which kept the whole
   update in memory for as long as the document held the value.
+- **`encoding`: a map inside an Any value has room for its own entries.**
+  `ReadAny` made it with room for each key the update counted, and kept that
+  room when a key repeated.
 - **`crdt`: a client's list of structs gives up slots it no longer needs.**
   The list kept a slot for each struct that an update brought or cut, also
   after they joined into one or the document took the update back.
