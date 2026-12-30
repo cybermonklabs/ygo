@@ -1,3 +1,23 @@
+## v1.55.1-legion.36
+
+### A peer that holds part of a document gets the rest in one message
+
+The server answers a SyncStep1 whose state vector is empty in frames of at
+most 64 KiB, as before. It answers any other SyncStep1 with one SyncStep2.
+
+An editor bound to a returning peer's document reads it after each message.
+Between two frames it saw changes half made: y-prosemirror deleted an element
+whose child was in the next frame, Yjs deleted a format whose text was, and
+the peer sent both back as edits. One message is one transaction for the
+receiver, so the editor sees the change whole.
+
+One message can be as long as everything the peer missed, and a browser
+applies it in one task. `Server.PeerWriteQueueBytes` bounds it as it bounds
+every queued message; the server sends no message longer than that.
+
+This release is v1.55.1-legion.33 with this one change. It does not hold the
+changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
 ## v1.55.1-legion.33
 
 ### Give the room an already-decoded document
