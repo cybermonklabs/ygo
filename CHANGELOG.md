@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.37] — 2026-12-30
+
+Fork release: v1.55.1-legion.36 with fixes to what a document keeps in
+memory. No wire format or API changes. Like it, this release does not hold
+the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
+### Fixed
+
+- **`crdt`: a split text or array holds little beside its own content.**
+  `ContentString.Splice` left both halves in the memory of the whole text,
+  and `ContentAny.Splice` and `ContentJSON.Splice` left the front half in
+  the whole array, so what a deletion left could keep all that it took. A
+  half now holds at most twice its own size. Cutting an array at each of its
+  clocks from the front, which copied the rest at every cut, now costs what
+  its length does, as it does for a text. A cut inside a surrogate pair is
+  the exception: as before, it writes both halves of the text anew.
+
 ## [1.55.1-legion.36] — 2026-12-30
 
 ### Fixed

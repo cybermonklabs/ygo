@@ -10,10 +10,15 @@ import (
 
 // textItems is every item EachTextItem visits in txt, in the order it visits
 // them. It takes any type with the method, so a YXmlText is walked through its
-// embedded YText.
+// embedded YText. Each text run is given as a new ContentString of the same
+// text, so that two runs compare by their text and not by what splits left in
+// their memory.
 func textItems(txt interface{ EachTextItem(func(TextItem) bool) }) []TextItem {
 	var items []TextItem
 	txt.EachTextItem(func(it TextItem) bool {
+		if s, ok := it.Content.(*ContentString); ok {
+			it.Content = NewContentString(s.Str)
+		}
 		items = append(items, it)
 		return true
 	})

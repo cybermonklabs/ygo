@@ -1,3 +1,23 @@
+## v1.55.1-legion.37
+
+This fork release is v1.55.1-legion.36 with fixes to what a document keeps
+in memory. There are no wire format or API changes. Like it, this release
+does not hold the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
+### A part of a split holds little beside itself
+
+When a document splits a text, both halves stayed in the memory of the
+whole text. When it splits an array, the front half stayed in the memory
+of the whole array. A deletion that takes most of a text or an array
+splits it, so the little that it left could keep all of the rest.
+
+A split now gives the smaller half memory of its own. The larger half
+stays where it is until the parts taken from that memory outweigh it, and
+then moves too. So a part holds at most twice its own size, and content
+cut at each of its clocks costs what its length does. A cut inside a
+surrogate pair is the exception: as before, it writes both halves of the
+text anew.
+
 ## v1.55.1-legion.36
 
 ### A peer that holds part of a document gets the rest in one message
