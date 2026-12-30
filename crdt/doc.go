@@ -1725,7 +1725,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		landing.Update = update
 	}
 	var note any
-	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0 || len(txn.deleteSteps) > 0 || txn.frame.settles()) {
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0 || len(txn.stepsSoFar()) > 0 || txn.frame.settles()) {
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
@@ -1763,7 +1763,7 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		}()
 		// A transaction that never reached finishTransactionLocked, the format
 		// cleanup's or one whose fn panicked, still holds its deletions whole.
-		txn.facts.takeDeletes(txn)
+		txn.facts().takeDeletes(txn)
 		phase2, firePanic = buildPhase2(d, txn)
 	}()
 	cleanup = !panicking && built == nil && d.prepareRemoteCleanup(txn)
@@ -1782,7 +1782,10 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		}
 	}()
 	// An observer that keeps the *Transaction must not keep what it deleted.
-	txn.facts, txn.bisected, txn.deleteSteps, txn.frame = nil, bisectedText{}, nil, nil
+	txn.frame = nil
+	if x := txn.extras; x != nil {
+		x.facts, x.bisected, x.deleteSteps = commitFacts{}, bisectedText{}, nil
+	}
 	if built == nil && !panicking {
 		built = firePanic
 	}
@@ -1833,7 +1836,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		// (the squashRuns target).
 		changed: make(map[*abstractType]changedType, 4),
 		ctx:     ctx,
-		facts:   d.newCommitFacts(),
+		extras:  d.newTransactionExtras(),
 	}
 
 	defer func() {
@@ -1856,8 +1859,8 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		if checked := checkPanicOf(txn); checked != nil && r == nil {
 			r = checked
 		}
-		if txn.stepPanic != nil && r == nil {
-			r = txn.stepPanic
+		if x := txn.extras; x != nil && x.stepPanic != nil && r == nil {
+			r = x.stepPanic
 		}
 		// The report of a remote apply that committed, after the commit's own
 		// work and under the lock the apply held, so the structs it reports are
@@ -1882,10 +1885,12 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		// Under the lock, so that no apply is admitted between a landing's
 		// refusal and its note, and past the last point the refusal could be
 		// taken back.
-		if noted := d.noteRefusals(txn.guardedRefusals); noted != nil && r == nil {
-			r = noted
+		if x := txn.extras; x != nil {
+			if noted := d.noteRefusals(x.guardedRefusals); noted != nil && r == nil {
+				r = noted
+			}
+			txn.extras = nil
 		}
-		txn.guardedRefusals = nil
 
 		// The document's park record drops this transaction's views of the queue.
 		if d.store.parked != nil {
@@ -1946,7 +1951,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 }
 
 func finishTransactionLocked(txn *Transaction) {
-	txn.facts.takeDeletes(txn)
+	txn.facts().takeDeletes(txn)
 	rearbitrateMoves(txn)
 	txn.afterState = txn.doc.store.StateVector()
 

@@ -136,9 +136,13 @@ What the frame brings for them then belongs to the first message, whatever its c
 An apply that leaves a rest returns a `PartialApplyError`, which is neither a refusal of the frame nor `ErrPendingCap`: that error still means that nothing changed.
 The frame is decoded once, and its commits share one scan and split allowance.
 
-A waiting message whose landing did not stand can leave such a frame with no part that can go.
-`Doc.SetGuardedRetry` lets the caller have the queue offered once more before the frame is applied, in the same call.
-The caller is told how often the queue has lost something, so that it asks once for each such change and not for each repeat of the frame.
+When a frame repeats a dependency-ready message whose landing stalled, `Doc.SetGuardedRetry` consults the caller before applying the frame, regardless of queue capacity.
+If the caller answers true, one forced drain offers every dependency-ready queued message under its existing check and accounting.
+A landing panic prevents the frame from committing; earlier drain commits remain committed.
+The caller bounds retries per connection and progress state, so a reconnect can retry while repeats on an unchanged connection do not force another drain.
+
+`Doc.SetGuardedRefusalNote` records a landing's permanent refusals after its commit log and before observers, while the document lock still protects the resulting state.
+The note's view expires when its callback returns; a callback panic is raised after the commit and lock release.
 
 ### DeleteSet
 
@@ -156,6 +160,13 @@ Lifecycle:
 5. Fire `observeDeep()` on each changed type and then its ancestors, in that order.
 6. Fire `afterTransaction`.
 7. Emit the binary update event for the transport layer, only for a transaction that adds or deletes something.
+
+With `Doc.SetCommitFacts`, a transaction also keeps what it inserted and deleted, as it was before the squash and the GC, for the commit note alone (`ApplyView.EachCommittedInsert`, `ApplyView.EachCommittedDelete`).
+The facts belong to that one transaction: a refused apply or drain takes its own back, and the commit drops them once the note has returned.
+
+With `Doc.SetDeleteOwners`, deletions that waited for their targets apply one owner at a time inside the same transaction, in the order the caller lists the owners.
+The library deletes each owner's clocks itself, between two read-only callbacks (`ApplyView.EachStepItem`), and the commit note reads the steps that stand (`ApplyView.EachDeleteStep`).
+A refused drain takes its steps back with its deletions.
 
 ### Doc
 

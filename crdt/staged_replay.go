@@ -79,16 +79,21 @@ func (d *Doc) SetStagedReplay(owed func(origin any) []OwedPart) {
 //
 // A message whose landing did not stand stays in the guarded queue, and nothing
 // offers it again until a clock that a guarded struct waits for arrives
-// (HeldMessagesError). A frame that repeats it, and that has no room for what
-// follows it, can bring no such clock.
+// (HeldMessagesError). The document has all that the message depends on, so its
+// sender has no such clock to bring and can only repeat it.
 //
-// retry is asked for such a frame before anything of it is checked or committed,
-// at most once for each apply. If it answers true, what waits is offered as
-// ApplyGuardedUpdateV1 with an empty update offers it: outside the document's
-// lock, with its own check, commit and *GuardedLanding origin. Then the frame is
-// applied, in the same call and with its own origin. A panic of the landing is
-// the apply's, and nothing of the frame has gone then. If the message still
-// waits, the frame gets the answer that it gets without a retry.
+// retry is asked for a frame that repeats such a message, also where the queue has
+// room for the rest of the frame or holds all of it already. It is asked before
+// anything of the frame is checked or committed, at most once for each apply. If
+// it answers true, what waits is offered as ApplyGuardedUpdateV1 with an empty
+// update offers it: outside the document's lock, with its own check, commit and
+// *GuardedLanding origin. The offer is of every waiting message that has all it
+// depends on, not only of those that the frame repeats. Then the frame is applied,
+// in the same call and with its own origin. If the message still waits, the frame
+// gets the answer that it gets without a retry.
+//
+// A panic of the landing is the apply's. Nothing of the frame has gone then, not
+// even what could have committed or waited without the retry.
 //
 // progress starts at zero with the document and grows whenever something leaves
 // the guarded queue: it landed, it was refused, or another update supplied its
@@ -264,6 +269,10 @@ type stagedFrame struct {
 	// than one, for a caller that forwards what landed.
 	relays bool
 	landed [][]byte
+	// outcome, when set, is ApplyUpdateV1Outcome's report of the whole frame, and
+	// integrated the update of each commit that changed the document.
+	outcome    *ApplyOutcome
+	integrated [][]byte
 }
 
 type stagedPart struct {
@@ -382,6 +391,13 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply func(*Transaction) error) (panicked any, err error) {
 	f.now = nil
 	var piece []byte
+	var report *ApplyOutcome
+	if f.outcome != nil {
+		// A later commit replaces Integrated, and a drain that is taken back clears
+		// Drained, so a report that transactions shared would lose what an earlier
+		// one of them did.
+		report = new(ApplyOutcome)
+	}
 	returned := false
 	defer func() {
 		if !returned {
@@ -390,10 +406,14 @@ func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply fu
 		if piece != nil {
 			f.landed = append(f.landed, piece)
 		}
+		if report != nil && report.Integrated != nil {
+			f.integrated = append(f.integrated, report.Integrated)
+			f.outcome.Drained = f.outcome.Drained || report.Drained
+		}
 	}()
 	d.Transact(func(txn *Transaction) {
 		txn.Local = false
-		txn.frame, txn.apply = f, options
+		txn.frame, txn.apply, txn.outcome = f, options, report
 		if f.structs == nil {
 			err = apply(txn)
 		} else {
@@ -475,7 +495,7 @@ func (f *stagedFrame) refusedLocked(d *Doc) map[ClientID][]ClockRange {
 // repeatsStalled reports whether the frame repeats a message that waits although
 // the document has all that it depends on, and that no landing is due for.
 func (f *stagedFrame) repeatsStalled(d *Doc) bool {
-	if d.guarded.ready(d.store) {
+	if len(f.queued) == 0 || d.guarded.ready(d.store) {
 		return false
 	}
 	stalled, _ := d.guarded.withoutHeld(d.store).partitionReady(d.store)
@@ -513,18 +533,22 @@ func (f *stagedFrame) partial(d *Doc, err error, panicked any) error {
 }
 
 // relayed is the update of what f committed, for an apply that returns err.
-func (f *stagedFrame) relayed(err error) ([]byte, error) {
-	switch len(f.landed) {
+func (f *stagedFrame) relayed(err error) ([]byte, error) { return joinCommits(f.landed, err) }
+
+// joinCommits is one update of what updates, one for each commit, carry, for an
+// apply that returns err.
+func joinCommits(updates [][]byte, err error) ([]byte, error) {
+	switch len(updates) {
 	case 0:
 		return nil, err
 	case 1:
-		return f.landed[0], err
+		return updates[0], err
 	}
-	landed, mergeErr := MergeUpdatesV1(f.landed...)
+	joined, mergeErr := MergeUpdatesV1(updates...)
 	if mergeErr != nil {
 		return nil, errors.Join(err, mergeErr)
 	}
-	return landed, err
+	return joined, err
 }
 
 // take chooses the part of the frame that txn applies, and returns its structs
@@ -566,7 +590,7 @@ func (f *stagedFrame) take(txn *Transaction, room, deleteRoom int, pending, grou
 		}
 	}
 	f.plans = plans
-	if f.retry != nil && !f.retried && f.commits == 0 && slices.ContainsFunc(plans, (*stagedPlan).lacks) && f.repeatsStalled(d) {
+	if f.retry != nil && !f.retried && f.commits == 0 && f.repeatsStalled(d) {
 		f.retried = true
 		retry := func(origin any) bool { return f.retry(origin, d.guardedProgress) }
 		if askCaller("SetGuardedRetry", retry, txn.Origin) {

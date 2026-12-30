@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.36] — 2026-12-29
+
+### Added
+
+- **`crdt.ApplyUpdateV1OutcomeInto`.** It is `ApplyUpdateV1Outcome` that
+  reports into a value the caller holds. A caller that recovers a panic of a
+  document callback can then read what had committed (`Integrated`, `Drained`).
+- **`crdt`: `Doc.SetStagedReplay`.** A judged frame that repeats structs that
+  wait in the guarded queue leaves them there with the bytes that arrived first,
+  and only the rest of the frame is its own. Where the rest has no room, the
+  frame goes in by several commits, each with its own check. An apply that leaves
+  some of it out returns a `PartialApplyError`, which says what to send again.
+  The callback names what the caller stored of earlier messages (`OwedPart`), and
+  `ApplyView.FramePart` and `ApplyView.FrameRest` tell a check or a commit note
+  which part it is of and what is left.
+- **`crdt`: `Doc.SetGuardedRetry`.** With `Doc.SetStagedReplay`, the callback is
+  asked for each frame that repeats a message that waits although the document
+  has all that it depends on. It is asked whether or not the rest of the frame
+  has room in the queue, and also when all of the frame waits there. So a client
+  that reconnects and sends its frame again can have a failed landing tried
+  again.
+
+### Fixed
+
+- **`provider/websocket`: a peer's update whose apply panics is answered as saved
+  only where the room holds all of it.** Otherwise `OnPeerUpdate` refuses it and
+  closes the peer with 4205, and the room's other peers are sent only the part
+  that had committed.
+
 ## [1.55.1-legion.35] — 2026-12-25
 
 ### Added

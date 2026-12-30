@@ -374,25 +374,23 @@ func (s *Server) readOnlyStep2TooLong(update []byte) bool {
 	return s.ReadOnlySyncStep2MaxBytes > 0 && len(update) > s.ReadOnlySyncStep2MaxBytes
 }
 
-// applyToRoom applies update to the room's document and reports what the
-// apply did with it: whether the room already held all of it, and, under
-// Server.RelayIntegratedOnly or Server.AnswerParkedNotApplied, what the
-// commit integrated and whether part of the update parked
-// (crdt.ApplyUpdateV1Outcome). When the apply fails after part of the update
-// integrated or parked, it broadcasts that part, and only that part, to the
-// room's other peers, so they hold what the room holds; under
-// RelayIntegratedOnly only what integrated, as the room's other peers are
-// sent nothing that parked, and to the sender as well when the apply's drain
-// landed something, as for an apply that stood. An update whose drain alone
-// was refused stood whole (updateStood), and its caller relays it as an
-// applied one.
-func (p *peer) applyToRoom(update []byte) (crdt.ApplyOutcome, error) {
-	var (
-		out crdt.ApplyOutcome
-		err error
-	)
-	if p.server.RelayIntegratedOnly || p.server.AnswerParkedNotApplied {
-		out, err = crdt.ApplyUpdateV1Outcome(p.room.doc, update, p)
+// applyToRoom applies update to the room's document and reports in out what
+// the apply did with it: whether the room already held all of it, and, under
+// Server.RelayIntegratedOnly, Server.AnswerParkedNotApplied or a
+// Server.OnPeerUpdate hook, what its commits integrated and whether part of
+// the update parked (crdt.ApplyUpdateV1OutcomeInto). A hook's caller recovers
+// a panic of the apply, and reads there what had committed. When the apply
+// fails after part of the update integrated or parked, it broadcasts that
+// part, and only that part, to the room's other peers, so they hold what the
+// room holds; under RelayIntegratedOnly only what integrated, as the room's
+// other peers are sent nothing that parked, and to the sender as well when a
+// drain of the apply landed something, as for an apply that stood. A guarded
+// landing that came between two commits is relayed by observeGuardedLandings,
+// ahead of them. An update whose drain alone was refused stood whole
+// (updateStood), and its caller relays it as an applied one.
+func (p *peer) applyToRoom(update []byte, out *crdt.ApplyOutcome) (err error) {
+	if p.server.RelayIntegratedOnly || p.server.AnswerParkedNotApplied || p.server.OnPeerUpdate != nil {
+		err = crdt.ApplyUpdateV1OutcomeInto(p.room.doc, update, p, out)
 	} else {
 		out.Landed, out.Held, err = crdt.ApplyUpdateV1Held(p.room.doc, update, p)
 	}
@@ -405,7 +403,7 @@ func (p *peer) applyToRoom(update []byte) (crdt.ApplyOutcome, error) {
 			p.broadcastUpdate(relay, excludeSelf)
 		}
 	}
-	return out, err
+	return err
 }
 
 // roomHolds reports whether the room's document already holds everything the

@@ -1,3 +1,43 @@
+## v1.55.1-legion.36
+
+### Replay a frame that repeats waiting messages
+
+`Doc.SetStagedReplay` changes how a judged frame that repeats structs of the
+guarded queue is applied. Those structs keep the bytes that arrived first and stay
+their own message's. Only the rest of the frame is the sender's new content. Where
+that has no room in the queue, the frame goes in by several commits, each with its
+own check. It needs `Doc.SetGuardedParking`, and nil turns it off.
+
+An apply that leaves some of the frame out returns a `PartialApplyError`. Do not
+acknowledge such a frame: its sender must send the rest again. The callback returns
+what the caller has stored of messages that are not complete (`OwedPart`), and
+`ApplyView.FramePart` and `ApplyView.FrameRest` tell a check or a commit note which
+part it is of and what is left to store.
+
+### Try a failed landing again when the client reconnects
+
+A guarded message whose landing check fails stays in the queue, although the
+document has all that it depends on. `Doc.SetGuardedRetry`, on a document that
+uses `Doc.SetStagedReplay`, sets a callback that is asked when a frame repeats
+such a message. The rest of the frame may have room, have none, or wait in the
+queue already. If the callback answers true, every waiting message that has all it
+depends on is offered once before the frame is applied, not only those that the
+frame repeats. The landing keeps its own check and commit.
+
+The library does not remember a retry that did not help. Answer true once for each
+connection and `progress` value, or each repeat of the frame costs a check. If the
+landing's check panics, so does the apply. Nothing of the frame is applied then,
+not even what could have committed or waited without the retry.
+
+### Read what committed before a panic
+
+`crdt.ApplyUpdateV1OutcomeInto` is `ApplyUpdateV1Outcome` that reports into a value
+the caller holds. When a document callback panics, the panic goes on, and the value
+has what had committed. A server with `Server.OnPeerUpdate` uses it: after such a
+panic a peer is answered that its update is saved only where the room holds all of
+it. Otherwise the peer is closed with 4205, and the room's other peers are sent
+only the part that had committed.
+
 ## v1.55.1-legion.35
 
 Use `Server.LookupRoom` to capture a room by identity, even while it is

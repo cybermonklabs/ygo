@@ -6,12 +6,16 @@ import "errors"
 type ApplyOutcome struct {
 	// Integrated is the commit's own update: the bytes the document's
 	// OnUpdate observers are handed, the very slice when there are any, so
-	// the caller must not modify it. It carries what the apply integrated
-	// and deleted, what the drain of the pending queue landed with it
-	// included, and nothing that parked. A later guarded landing is a
-	// separate commit and is not in this outcome. It is nil when the commit
-	// changed nothing: the document already held all of the update, or the
-	// update only parked, or the apply was refused whole.
+	// the caller must not modify it. An apply that took several commits
+	// (Doc.SetStagedReplay) has their updates merged into one here. It
+	// carries what the apply integrated and deleted, what the drain of the
+	// pending queue landed with it included, and nothing that parked. A
+	// guarded landing is a commit of its own and is not in this outcome, not
+	// even one that came before the first commit of the apply
+	// (Doc.SetGuardedRetry) or between two of them: a caller that forwards
+	// Integrated forwards those from Doc.OnGuardedCommit. It is nil when no
+	// commit changed anything: the document already held all of the update, or
+	// the update only parked, or the apply was refused whole.
 	Integrated []byte
 	// Parked is whether the apply left some of the update outside the
 	// document's store once it stood: a struct the update carries, or a
@@ -19,19 +23,21 @@ type ApplyOutcome struct {
 	// struct waits in the ordinary pending queue, parked or merged into a
 	// struct the queue held, is guarded (SetGuardedParking), or was discarded
 	// with a drain the document took back. What the document already held,
-	// and parked content the apply's own drain landed, the store holds. It
-	// is false for an apply that returned an error other than one wrapping
-	// ErrApplyCheckDrain, which leaves the update standing.
+	// and parked content the apply's own drain landed, the store holds; so
+	// it does a guarded struct that landed before the apply returned, where
+	// the document replays in stages. It is false for an apply that returned
+	// an error other than one wrapping ErrApplyCheckDrain, which leaves the
+	// update standing.
 	Parked bool
 	// Held is whether the document already held all of the update, so the
 	// apply changed and parked nothing (ApplyUpdateV1Held).
 	Held bool
-	// Drained is whether the drain of the pending queue that ends the apply
-	// landed anything: integrated a struct an earlier apply parked, or
-	// applied a deletion one parked. What it landed is in Integrated, and
-	// the update's sender lacks it as every other holder of the document
-	// does, since the content waited outside the document. A drain the
-	// document took back landed nothing.
+	// Drained is whether the drain of the pending queue that ends each commit
+	// of the apply landed anything: integrated a struct an earlier apply
+	// parked, or applied a deletion one parked. What it landed is in
+	// Integrated, and the update's sender lacks it as every other holder of
+	// the document does, since the content waited outside the document. A
+	// drain the document took back landed nothing.
 	Drained bool
 	// Landed is, for an apply that returned an error, what
 	// ApplyUpdateV1Landed returns: what the call left in the document, the
@@ -48,11 +54,32 @@ type ApplyOutcome struct {
 // more, without decoding their content, after the apply; to report
 // Integrated it encodes the commit's update when the commit changed the
 // document, as it does for an OnUpdate observer.
+//
+// On a document that replays in stages (Doc.SetStagedReplay) the outcome is
+// of all the commits of the call. Parked is then read after the last of them,
+// under a lock of its own: what a concurrent apply has stored of the update by
+// then is not parked, since the document holds it.
 func ApplyUpdateV1Outcome(doc *Doc, update []byte, origin any) (out ApplyOutcome, err error) {
+	err = ApplyUpdateV1OutcomeInto(doc, update, origin, &out)
+	return out, err
+}
+
+// ApplyUpdateV1OutcomeInto is ApplyUpdateV1Outcome that reports into out, for a
+// caller that recovers a panic of the document's callbacks. One can panic once
+// the update, or a part of it, has committed. The panic goes on, and out then
+// has what those commits integrated and whether their drains landed anything
+// (Integrated, Drained): nothing where the panic took the update back. Parked
+// and Landed tell nothing then. DocContainsUpdateV1 says whether the document
+// holds all of the update.
+func ApplyUpdateV1OutcomeInto(doc *Doc, update []byte, origin any, out *ApplyOutcome) (err error) {
+	*out = ApplyOutcome{}
+	if frame := doc.newStagedFrame(); frame != nil {
+		return frame.applyReporting(doc, update, origin, out)
+	}
 	var failed *[]byte
 	doc.Transact(func(txn *Transaction) {
 		txn.Local = false // Yjs readUpdate: transact(..., local=false)
-		txn.outcome = &out
+		txn.outcome = out
 		err = applyV1Txn(txn, update)
 		if err == nil || errors.Is(err, ErrApplyCheckDrain) {
 			out.Parked = updatePastStore(txn.doc.store, update)
@@ -72,7 +99,32 @@ func ApplyUpdateV1Outcome(doc *Doc, update []byte, origin any) (out ApplyOutcome
 	if failed != nil {
 		out.Landed = *failed
 	}
-	return out, err
+	return err
+}
+
+// applyReporting is ApplyUpdateV1OutcomeInto of f.
+func (f *stagedFrame) applyReporting(d *Doc, update []byte, origin any, out *ApplyOutcome) (err error) {
+	f.relays, f.outcome = true, out
+	held := false
+	// Deferred, so that out is filled while a panic that run raises goes on.
+	defer func() {
+		out.Held = held && err == nil && f.commits == 0
+		out.Integrated, err = joinCommits(f.integrated, err)
+	}()
+	err = f.run(d, origin, applyOptions{}, func(txn *Transaction) error {
+		applyErr := applyV1Txn(txn, update)
+		held = applyErr == nil && !txn.changesDoc() && holdsUpdate(txn, update)
+		return applyErr
+	})
+	if err == nil || errors.Is(err, ErrApplyCheckDrain) {
+		d.mu.RLock()
+		out.Parked = updatePastStore(d.store, update)
+		d.mu.RUnlock()
+	}
+	if err != nil {
+		out.Landed, err = f.relayed(err)
+	}
+	return err
 }
 
 // reportsDrain is whether the drain in hand should look for what it landed:

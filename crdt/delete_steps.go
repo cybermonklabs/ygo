@@ -78,7 +78,7 @@ func (v *ApplyView) EachDeleteStep(visit func(DeleteStep) bool) {
 	if !v.state.noting || txn == nil {
 		return
 	}
-	for _, step := range txn.deleteSteps {
+	for _, step := range txn.stepsSoFar() {
 		step.Ranges = cloneRanges(step.Ranges)
 		if !visit(step) {
 			return
@@ -152,7 +152,7 @@ func (txn *Transaction) applyOwnedDeletes(ds DeleteSet) DeleteSet {
 	for _, owner := range txn.askDeleteOwners() {
 		txn.deleteStep(owner.ID, ds.takeHeld(owner.Ranges, d.store))
 	}
-	if len(txn.deleteSteps) > 0 {
+	if len(txn.stepsSoFar()) > 0 {
 		every := make(map[ClientID][]ClockRange, len(ds.clients))
 		for client, ranges := range ds.clients {
 			every[client] = clockRangesOf(ranges)
@@ -175,9 +175,18 @@ func (txn *Transaction) askDeleteOwners() (owners []DeleteOwner) {
 // keepStepPanic, deferred around a callback, keeps the first panic for
 // transactInternal to raise: the deletions and the commit go on.
 func (txn *Transaction) keepStepPanic() {
-	if r := recover(); r != nil && txn.stepPanic == nil {
-		txn.stepPanic = r
+	if r := recover(); r != nil {
+		if x := txn.beginExtras(); x.stepPanic == nil {
+			x.stepPanic = r
+		}
 	}
+}
+
+func (txn *Transaction) stepsSoFar() []DeleteStep {
+	if txn.extras == nil {
+		return nil
+	}
+	return txn.extras.deleteSteps
 }
 
 func (txn *Transaction) deleteStep(owner any, group DeleteSet) {
@@ -185,7 +194,7 @@ func (txn *Transaction) deleteStep(owner any, group DeleteSet) {
 		return
 	}
 	run := &deleteStepRun{txn: txn, group: group}
-	step := DeleteStep{Owner: owner, Ranges: make(map[ClientID][]ClockRange, len(group.clients)), Index: len(txn.deleteSteps)}
+	step := DeleteStep{Owner: owner, Ranges: make(map[ClientID][]ClockRange, len(group.clients)), Index: len(txn.stepsSoFar())}
 	for client, ranges := range group.clients {
 		step.Ranges[client] = clockRangesOf(ranges)
 	}
@@ -195,7 +204,8 @@ func (txn *Transaction) deleteStep(owner any, group DeleteSet) {
 	if measured {
 		run.call(txn.doc.afterDeletes, &step)
 	}
-	txn.deleteSteps = append(txn.deleteSteps, step)
+	x := txn.beginExtras()
+	x.deleteSteps = append(x.deleteSteps, step)
 }
 
 // call runs fn, one callback of step, and keeps its result as the step's Facts.

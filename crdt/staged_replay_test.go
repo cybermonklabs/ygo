@@ -441,21 +441,45 @@ func TestUnit_StagedReplay_AClockOwedTwiceIsTheFirstOwners(t *testing.T) {
 }
 
 // The part that goes first can collect the type that a later part's struct is in.
-// That struct was decoded before, and must not enter the type that is gone.
+// That struct was decoded before, and must not enter the type that is gone. Where
+// the struct still waits, the type has no root above it any more, and the sender
+// keeps an edit that its roots allow.
 func TestUnit_StagedReplay_AParentCollectedByAnEarlierPart(t *testing.T) {
-	r := newStagedRoom(1)
-	WithGC(true)(r.Doc)
-	parent := rootItem(stagedN1, "x", nil, NewContentType(&NewYXmlElement("p").abstractType))
-	require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(parent), "load"))
-	r.owed = []OwedPart{{ID: "A", Deletes: map[ClientID][]ClockRange{10: {{0, 1}}}}}
+	outer, inner, sibling := ID{Client: 10}, ID{Client: 10, Clock: 1}, ID{Client: 10, Clock: 2}
+	waiting := ID{Client: 30, Clock: 1}
+	element := func() Content { return NewContentType(&NewYXmlElement("p").abstractType) }
+	for _, c := range []struct {
+		name string
+		item *Item
+	}{
+		{"it goes in", &Item{ID: ID{Client: 30}, parentID: &outer, Content: NewContentString("c")}},
+		{"it waits and names the type", &Item{ID: waiting, parentID: &inner, Content: NewContentString("c")}},
+		{"it waits and names a sibling in the type", follows(waiting, sibling, "c")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newStagedRoom(1)
+			WithGC(true)(r.Doc)
+			r.SetAllowedRoots(func(any) []string { return []string{"x"} })
+			require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(
+				rootItem(outer, "x", nil, element()),
+				&Item{ID: inner, parentID: &outer, Content: element()},
+				&Item{ID: sibling, parentID: &inner, Content: element()},
+			), "load"))
+			r.owed = []OwedPart{{ID: "A", Deletes: map[ClientID][]ClockRange{10: {{0, 1}}}}}
 
-	require.NoError(t, r.page(updateDeleting(map[ClientID][]DeleteRange{10: {{Len: 1}}},
-		&Item{ID: ID{Client: 30}, parentID: &ID{Client: 10}, Content: NewContentString("c")})))
+			require.NoError(t, r.page(updateDeleting(map[ClientID][]DeleteRange{10: {{Len: 1}}}, c.item)))
 
-	stored := r.store.Find(ID{Client: 30})
-	require.NotNil(t, stored)
-	assert.True(t, isGCStruct(stored))
-	assert.Empty(t, r.owed)
+			assert.Empty(t, r.owed)
+			if c.item.ID == waiting {
+				require.Equal(t, 1, r.PendingStats().Guarded)
+				require.NoError(t, ApplyUpdateV1(r.Doc, craftedUpdate(rootItem(ID{Client: 30}, "x", nil, element())), "load"))
+			}
+			stored := r.store.Find(c.item.ID)
+			require.NotNil(t, stored)
+			assert.True(t, isGCStruct(stored))
+			assert.Zero(t, r.PendingStats().Guarded)
+		})
+	}
 }
 
 // A character that starts in a waiting message and ends past it has no message
@@ -682,6 +706,102 @@ func TestUnit_ApplyUpdateV1Held_RelaysThePartsOfAStagedReplay(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, held)
 	assert.Nil(t, landed)
+}
+
+// An outcome is of the whole call, however many commits it makes. A peer that is
+// sent the landings as they commit and then Integrated ends with the document's
+// text, and the document ends as it does after ApplyUpdateV1Held.
+func TestUnit_ApplyUpdateV1Outcome_IsOfEveryCommitOfAStagedReplay(t *testing.T) {
+	errPanic := errors.New("the landing's check panics")
+	refuse := func(any) error { return errCheckRefused }
+	n1 := craftedUpdate(rootItem(stagedN1, "t", nil, NewContentString("n")))
+	// parkDeletion has the deletion of N1 and of N2's "x" wait for them.
+	parkDeletion := func(t *testing.T, r *stagedRoom) {
+		require.NoError(t, ApplyUpdateV1(r.Doc, updateDeleting(map[ClientID][]DeleteRange{10: {{Clock: 0, Len: 2}}}), "load"))
+	}
+	for _, c := range []struct {
+		name  string
+		limit int
+		set   func(*testing.T, *stagedRoom)
+		// held is what the document and the peer have of the frame before it comes.
+		held            []byte
+		frame           []byte
+		text            string
+		parked, drained bool
+	}{
+		{name: "the message lands and the rest goes in", limit: 1, frame: fullResend(), text: "nmxy"},
+		{name: "the message does not land", limit: 1, set: func(_ *testing.T, r *stagedRoom) { r.land = refuse }, frame: fullResend(), text: "n"},
+		{name: "the landing panics", limit: 1, set: func(_ *testing.T, r *stagedRoom) {
+			r.land = func(any) error { panic(errPanic) }
+		}, frame: fullResend(), text: "n"},
+		{name: "the message lands in a retry", limit: 1, set: func(t *testing.T, r *stagedRoom) {
+			r.land = refuse
+			require.NoError(t, r.page(n1))
+			r.land = nil
+			r.SetGuardedRetry(func(any, uint64) bool { return true })
+		}, held: n1, frame: fullResend(), text: "nmxy"},
+		{name: "the rest waits and lands with the message", limit: 2, frame: fullResend(), text: "nmxy"},
+		{name: "a deletion still waits", limit: 1, frame: resend(map[ClientID][]DeleteRange{50: {{Clock: 0, Len: 1}}}, follows(stagedN2, stagedM, "xy")), text: "nmxy", parked: true},
+		{name: "each commit drains", limit: 1, set: parkDeletion, frame: fullResend(), text: "my", drained: true},
+		{name: "the last drain is taken back", limit: 1, set: func(t *testing.T, r *stagedRoom) {
+			parkDeletion(t, r)
+			r.SetApplyCheck(func(_ any, v *ApplyView) error {
+				if part, _ := v.FramePart(); v.Drained() && part.Index == 1 {
+					return errCheckRefused
+				}
+				return nil
+			})
+		}, frame: fullResend(), text: "mxy", drained: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			room := func() *stagedRoom {
+				r := newStagedRoom(c.limit)
+				require.NoError(t, r.page(waitingM()))
+				if c.set != nil {
+					c.set(t, r)
+				}
+				return r
+			}
+			r, twin, peer := room(), room(), New()
+			if c.held != nil {
+				require.NoError(t, ApplyUpdateV1(peer, c.held, nil))
+			}
+			r.OnGuardedCommit(func(update []byte, _ any) { require.NoError(t, ApplyUpdateV1(peer, update, nil)) })
+			var commits [][]byte
+			r.OnUpdate(func(update []byte, origin any) {
+				if origin == "page" {
+					commits = append(commits, update)
+				}
+			})
+
+			landed, held, wantErr := ApplyUpdateV1Held(twin.Doc, c.frame, "page")
+			out, err := ApplyUpdateV1Outcome(r.Doc, c.frame, "page")
+
+			assert.Equal(t, wantErr, err)
+			assert.Equal(t, c.text, twin.text())
+			assert.Equal(t, c.text, r.text())
+			assert.Equal(t, twin.StateVector(), r.StateVector())
+			assert.Equal(t, twin.PendingStats(), r.PendingStats())
+			assert.Equal(t, landed, out.Landed)
+			assert.Equal(t, held, out.Held)
+			assert.Equal(t, c.parked, out.Parked)
+			assert.Equal(t, c.drained, out.Drained)
+
+			require.NotEmpty(t, out.Integrated)
+			require.NoError(t, ApplyUpdateV1(peer, out.Integrated, nil))
+			assert.Equal(t, c.text, peer.GetText("t").ToString())
+			assert.Equal(t, r.StateVector(), peer.StateVector())
+			if len(commits) == 1 {
+				assert.Same(t, &commits[0][0], &out.Integrated[0])
+			}
+
+			if err == nil && !c.parked {
+				out, err = ApplyUpdateV1Outcome(r.Doc, c.frame, "page")
+				require.NoError(t, err)
+				assert.Equal(t, ApplyOutcome{Held: true}, out)
+			}
+		})
+	}
 }
 
 // The budget and the allowed roots are the frame's, so no part of a frame that
@@ -931,20 +1051,35 @@ func TestUnit_Doc_SetGuardedRetry_ProgressIsWhatLeavesTheQueue(t *testing.T) {
 	assert.Zero(t, offered())
 }
 
-// Nothing changes for a document without the setting, for an origin that is not
-// judged, or for a frame that has room.
-func TestUnit_Doc_SetGuardedRetry_IsAskedOnlyForAFrameWithoutRoom(t *testing.T) {
+// The room that the rest of the frame has makes no difference. A message that still
+// lacks something is not stalled, and an offer cannot land it.
+func TestUnit_Doc_SetGuardedRetry_IsAskedForAFrameThatRepeatsAStalledMessage(t *testing.T) {
+	lacking := craftedUpdate(follows(ID{Client: 40}, ID{Client: 50}, "k"))
 	for _, c := range []struct {
 		name   string
 		set    func(*stagedRoom)
 		origin any
+		frame  []byte
 		err    error
 		text   string
+		asked  int
 	}{
-		{"no retry", func(r *stagedRoom) { r.SetGuardedRetry(nil) }, "page", ErrPendingCap, "n"},
-		{"no staged replay", func(r *stagedRoom) { r.SetStagedReplay(nil) }, "page", nil, "nMxy"},
-		{"an origin that is not judged", func(*stagedRoom) {}, "load", nil, "nMxy"},
-		{"room", func(r *stagedRoom) { r.SetMaxPendingItems(2) }, "page", nil, "n"},
+		{"no retry", func(r *stagedRoom) { r.SetGuardedRetry(nil) }, "page", fullResend(), ErrPendingCap, "n", 0},
+		{"no staged replay", func(r *stagedRoom) { r.SetStagedReplay(nil) }, "page", fullResend(), nil, "nMxy", 0},
+		{"an origin that is not judged", func(*stagedRoom) {}, "load", fullResend(), nil, "nMxy", 0},
+		{"no room", func(*stagedRoom) {}, "page", fullResend(), ErrPendingCap, "n", 1},
+		{"room", func(r *stagedRoom) { r.SetMaxPendingItems(2) }, "page", fullResend(), nil, "n", 1},
+		{"all of it waits in a full queue", func(r *stagedRoom) {
+			r.SetMaxPendingItems(2)
+			require.NoError(t, r.page(fullResend()))
+			require.Equal(t, 2, r.PendingStats().Guarded)
+		}, "page", fullResend(), nil, "n", 1},
+		{"it repeats nothing", func(*stagedRoom) {}, "page", craftedUpdate(follows(ID{Client: 30}, stagedN1, "q")), nil, "nq", 0},
+		{"it repeats a message that lacks something", func(r *stagedRoom) {
+			r.SetMaxPendingItems(3)
+			require.NoError(t, r.page(lacking))
+			require.Equal(t, 2, r.PendingStats().Guarded)
+		}, "page", lacking, nil, "n", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := stalledRoom(t)
@@ -954,14 +1089,87 @@ func TestUnit_Doc_SetGuardedRetry_IsAskedOnlyForAFrameWithoutRoom(t *testing.T) 
 				return true
 			})
 			c.set(r)
+			r.taken()
+			asked = 0
 
-			require.ErrorIs(t, ApplyUpdateV1(r.Doc, fullResend(), c.origin), c.err)
+			require.ErrorIs(t, ApplyUpdateV1(r.Doc, c.frame, c.origin), c.err)
 
-			assert.Zero(t, asked)
-			assert.Zero(t, landings(r.taken()))
+			assert.Equal(t, c.asked, asked)
+			assert.Equal(t, c.asked, landings(r.taken()))
 			assert.Equal(t, c.text, r.text())
 		})
 	}
+}
+
+// One offer lands all that the frame repeats, and the apply reports the frame as in.
+func TestUnit_Doc_SetGuardedRetry_LandsWhatTheFrameRepeatsWhereItHasRoom(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		waits bool
+	}{{"the rest is new", false}, {"the rest waits too", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			r := stalledRoom(t)
+			r.SetMaxPendingItems(2)
+			if c.waits {
+				require.NoError(t, r.page(fullResend()))
+				require.Equal(t, 2, r.PendingStats().Guarded)
+				r.taken()
+			}
+			r.land = nil
+			asked := 0
+			r.SetGuardedRetry(func(any, uint64) bool {
+				asked++
+				return true
+			})
+
+			out, err := ApplyUpdateV1Outcome(r.Doc, fullResend(), "page")
+
+			require.NoError(t, err)
+			assert.False(t, out.Parked)
+			assert.Equal(t, 1, asked)
+			assert.Equal(t, 1, landings(r.taken()))
+			assert.Equal(t, "nmxy", r.text())
+			assert.Zero(t, r.PendingStats().Guarded)
+		})
+	}
+}
+
+// The offer is of the whole queue, as a restore's is. What still lacks something
+// goes on waiting.
+func TestUnit_Doc_SetGuardedRetry_OffersEveryMessageThatIsReady(t *testing.T) {
+	r := newStagedRoom(3)
+	require.NoError(t, r.page(waitingM()))
+	require.NoError(t, r.page(craftedUpdate(follows(ID{Client: 30}, stagedN1, "k"))))
+	require.NoError(t, r.page(craftedUpdate(follows(ID{Client: 40}, ID{Client: 50}, "l"))))
+	r.land = func(any) error { return errCheckRefused }
+	require.NoError(t, r.page(craftedUpdate(rootItem(stagedN1, "t", nil, NewContentString("n")))))
+	require.Equal(t, 3, r.PendingStats().Guarded)
+	r.taken()
+	r.land = nil
+	r.SetGuardedRetry(func(any, uint64) bool { return true })
+
+	require.NoError(t, r.page(waitingM()))
+
+	assert.Equal(t, "nmk", r.text())
+	assert.Equal(t, 1, landings(r.taken()))
+	assert.Equal(t, 1, r.PendingStats().Guarded)
+}
+
+// The frame has room for its "xy" to wait, and its "q" waits for nothing. Neither
+// goes in, and the frame is not checked.
+func TestUnit_Doc_SetGuardedRetry_APanicOfTheLandingKeepsAllOfTheFrameOut(t *testing.T) {
+	errPanic := errors.New("the landing's check panics")
+	r := stalledRoom(t)
+	r.SetMaxPendingItems(2)
+	r.land = func(any) error { panic(errPanic) }
+	r.SetGuardedRetry(func(any, uint64) bool { return true })
+	frame := resend(nil, follows(stagedN2, stagedM, "xy"), follows(ID{Client: 30}, stagedN1, "q"))
+
+	assert.PanicsWithValue(t, errPanic, func() { _ = r.page(frame) })
+
+	assert.Equal(t, []string{`check landing rest "nm" frame=false`}, r.taken())
+	assert.Equal(t, "n", r.text())
+	assert.Equal(t, 1, r.PendingStats().Guarded)
 }
 
 // A callback that panics refuses its frame, and leaves the document as it was and

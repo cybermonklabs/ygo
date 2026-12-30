@@ -419,7 +419,7 @@ func TestUnit_CommittedInsert_ContentIsWhatTheWriterInserted(t *testing.T) {
 func TestUnit_Doc_SetCommitFactsIsOptIn(t *testing.T) {
 	d := New(WithClientID(7))
 	insert := func(txn *Transaction) {
-		assert.Nil(t, txn.facts, "a commit that keeps no facts holds nothing for them")
+		assert.Nil(t, txn.extras, "a commit that keeps no facts holds nothing for them")
 		txn.GetText("t").Insert(txn, 0, "ab", nil)
 		txn.GetText("t").Delete(txn, 0, 1)
 	}
@@ -469,7 +469,7 @@ func TestUnit_ApplyView_CommittedFactsAreReadOnlyInTheCommitNote(t *testing.T) {
 	assert.Equal(t, nothing, outside)
 	assert.Equal(t, 1, inserted)
 	assert.Equal(t, 1, deleted)
-	assert.Nil(t, committed.facts, "a retained transaction keeps no facts")
+	assert.Nil(t, committed.extras, "a retained transaction keeps no facts")
 	assert.Panics(t, func() { kept.EachCommittedInsert(func(CommittedInsert) bool { return true }) })
 	assert.Panics(t, func() { kept.EachCommittedDelete(func(DeletedItem) bool { return true }) })
 }
@@ -545,7 +545,7 @@ func TestUnit_Speculate_KeepsNoCommitFacts(t *testing.T) {
 	d := New(WithClientID(7))
 	notes := recordCommitFacts(d)
 	_, err := d.Speculate(12, nil, func(txn *Transaction) error {
-		assert.Nil(t, txn.facts)
+		assert.Nil(t, txn.extras)
 		txn.GetText("t").Insert(txn, 0, "tried", nil)
 		return nil
 	})

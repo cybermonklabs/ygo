@@ -140,13 +140,17 @@ func (v *ApplyView) EachDeleted(visit func(DeletedItem) bool) {
 // before, until visit returns false. An item at or past held is one inserted
 // since. It must run before the commit merges or collects anything.
 func visitDeleted(txn *Transaction, before DeleteSet, held StateVector, visit func(DeletedItem) bool) {
+	var bisected bisectedText
+	if txn.extras != nil {
+		bisected = txn.extras.bisected
+	}
 	// The transaction's delete set gains each clock once, as its item is
 	// deleted. Items are deleted whole and merge only in the commit, so each
 	// range starts at an item and ends with one.
 	for _, client := range txn.deleteSet.orderedClients() {
 		items, start := txn.doc.store.clients[client], held.Clock(client)
 		ranges := rangesSince(txn.deleteSet.clients[client], before.clients[client])
-		if len(txn.bisected.chars) > 0 {
+		if len(bisected.chars) > 0 {
 			// The halves of a character can be deleted in either order, and
 			// only a compacted range is sure to hold both.
 			since := DeleteSet{clients: map[ClientID][]DeleteRange{client: slices.Clone(ranges)}}
@@ -162,7 +166,7 @@ func visitDeleted(txn *Transaction, before DeleteSet, held StateVector, visit fu
 					continue
 				}
 				shown := deletedItem(item, item.ID.Clock >= start)
-				at += txn.bisected.rejoin(&shown, items[at+1:], end)
+				at += bisected.rejoin(&shown, items[at+1:], end)
 				if !visit(shown) {
 					return
 				}
@@ -256,13 +260,13 @@ type bisectedText struct {
 // step of deletions that an owner's callback reads.
 func (txn *Transaction) splice(item *Item, offset uint64) Content {
 	left, isText := item.Content.(*ContentString)
-	if txn.facts == nil && txn.applyJournal() == nil && txn.doc.deleteOwners == nil || !isText {
+	if txn.facts() == nil && txn.applyJournal() == nil && txn.doc.deleteOwners == nil || !isText {
 		return item.Content.Splice(offset)
 	}
 	whole := left.Str
 	right := left.Splice(offset)
 	if len(left.Str)+len(right.(*ContentString).Str) > len(whole) {
-		b := &txn.bisected
+		b := &txn.beginExtras().bisected
 		if b.chars == nil {
 			b.chars = make(map[ID]string)
 		}

@@ -96,7 +96,7 @@ func (v *ApplyView) commitFacts() *commitFacts {
 	if !v.state.noting || txn == nil {
 		return nil
 	}
-	return txn.facts
+	return txn.facts()
 }
 
 // commitFacts is what one transaction inserted and deleted. A nil one, which
@@ -105,6 +105,8 @@ type commitFacts struct {
 	inserted     []insertedFact
 	deleted      []DeletedItem
 	deletesTaken bool
+	// kept is false where a transaction has extras for something else only.
+	kept bool
 }
 
 type insertedFact struct {
@@ -113,11 +115,11 @@ type insertedFact struct {
 	parent *abstractType
 }
 
-func (d *Doc) newCommitFacts() *commitFacts {
-	if !d.keepCommitFacts || d.commitNote == nil {
+func (txn *Transaction) facts() *commitFacts {
+	if txn.extras == nil || !txn.extras.facts.kept {
 		return nil
 	}
-	return &commitFacts{}
+	return &txn.extras.facts
 }
 
 func (f *commitFacts) noteInserted(item *Item, inserted InsertedItem) {

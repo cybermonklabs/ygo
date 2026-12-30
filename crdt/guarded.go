@@ -684,7 +684,7 @@ func (d *Doc) landReady() {
 					ids = append(ids, ID{Client: it.ID.Client, Clock: max(it.ID.Clock, d.store.NextClock(it.ID.Client))})
 				}
 				refusals = append(refusals, guardedRefusal{ids, err})
-				txn.guardedRefusals = refusals
+				txn.beginExtras().guardedRefusals = refusals
 				refused = true
 				d.guardedProgress++
 				q = q.withoutParts(dropped).withoutHeld(d.store)

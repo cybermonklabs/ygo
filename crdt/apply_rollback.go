@@ -179,10 +179,11 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 		deleted:  copyDeleteSet(txn.deleteSet),
 		changed:  make(map[*abstractType]changedType, len(txn.changed)),
 		newItems: len(txn.newItems),
-		bisected: len(txn.bisected.order),
-		recorded: txn.facts.insertions(),
-		steps:    len(txn.deleteSteps),
+		recorded: txn.facts().insertions(),
 		roots:    make(map[string]struct{}, len(txn.doc.share)),
+	}
+	if x := txn.extras; x != nil {
+		point.bisected, point.steps = len(x.bisected.order), len(x.deleteSteps)
 	}
 	for t, c := range txn.changed {
 		if c.keys != nil && c.keys != &childOnlyChangedKeys {
@@ -1058,8 +1059,8 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 
 	// A final rollback of a speculation gives each split item its content back
 	// itself (restoreSplits).
-	if j.speculation == nil || point != &j.start {
-		txn.bisected.takeBack(s, &j.tally, point.bisected, touched)
+	if x := txn.extras; x != nil && (j.speculation == nil || point != &j.start) {
+		x.bisected.takeBack(s, &j.tally, point.bisected, touched)
 	}
 
 	// Root types named since point.
@@ -1102,9 +1103,11 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		j.inserted[parent] = items[:len(items)-1]
 	}
 	j.insertedOrder = j.insertedOrder[:point.inserted]
-	txn.facts.forget(point.recorded)
-	clear(txn.deleteSteps[point.steps:])
-	txn.deleteSteps = txn.deleteSteps[:point.steps]
+	txn.facts().forget(point.recorded)
+	if x := txn.extras; x != nil {
+		clear(x.deleteSteps[point.steps:])
+		x.deleteSteps = x.deleteSteps[:point.steps]
+	}
 }
 
 // restoreMapKeys gives each map key a new item took since point its value
@@ -1551,8 +1554,8 @@ func noteIntegrated(txn *Transaction, item *Item) {
 	if t != nil {
 		t.checkItemRoot(txn.doc, item.Parent)
 	}
-	checked := t != nil && j != nil && j.check != nil
-	if item.Parent != nil && (checked || txn.facts != nil) {
+	checked, facts := t != nil && j != nil && j.check != nil, txn.facts()
+	if item.Parent != nil && (checked || facts != nil) {
 		inserted := insertedItem(item)
 		if checked {
 			j.noteInserted(item.Parent, inserted)
@@ -1560,7 +1563,7 @@ func noteIntegrated(txn *Transaction, item *Item) {
 				landing.parents[item.ID] = item.Parent.item.ID
 			}
 		}
-		txn.facts.noteInserted(item, inserted)
+		facts.noteInserted(item, inserted)
 	}
 	if t == nil {
 		return
