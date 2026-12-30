@@ -21,6 +21,12 @@ the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
   clocks from the front, which copied the rest at every cut, now costs what
   its length does, as it does for a text. A cut inside a surrogate pair is
   the exception: as before, it writes both halves of the text anew.
+- **`encoding`: a binary value inside an Any value has bytes of its own.**
+  `ReadAny` returned a slice of the buffer it read, which kept the whole
+  update in memory for as long as the document held the value.
+- **`crdt`: a client's list of structs gives up slots it no longer needs.**
+  After an update whose structs joined into one, or that the document
+  refused, the list kept a slot for each of them.
 
 ## [1.55.1-legion.36] — 2026-12-30
 

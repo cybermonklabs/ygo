@@ -68,6 +68,7 @@ func TestUnit_Content_Splice_ADocumentHoldsWhatADeletionLeft(t *testing.T) {
 		{"an array but its last values, a quarter at a time", array, NewContentAny(nulls(mib / 16)...), quarters(mib / 16), 64 << 10},
 		{"the long last value of an array", array, NewContentAny(append(nulls(8), big)...), clocks(8, 1, 1), 64 << 10},
 		{"the long first value of an array", array, NewContentAny(append([]any{big}, nulls(8)...)...), clocks(0, 1, 1), 64 << 10},
+		{"a long value beside a short binary one", array, NewContentAny(big, []byte{1}), clocks(0, 1, 1), 64 << 10},
 	} {
 		insert := writtenBy(c.root, c.content, nil)
 		deletion := deleteSetUpdate(map[ClientID][]DeleteRange{9: c.deleted})
@@ -127,6 +128,34 @@ func TestUnit_PendingMerge_AParkedArrayCutAtItsFrontHoldsOnlyItsTail(t *testing.
 		require.Len(t, kept, tail)
 		require.Zero(t, slack, "the front's slots are still in the array of the tail")
 	}
+}
+
+// The list of a client's structs has no slots left for the many that a frame
+// brought, once they joined into one or the document refused the frame.
+func TestUnit_StructStore_AListHoldsNoSlotsForStructsThatLeftIt(t *testing.T) {
+	const n = 10_000
+	typed := func(first int) []byte {
+		items := make([]*Item, n)
+		for i := range items {
+			clock := uint64(first + i)
+			items[i] = &Item{ID: ID{Client: 9, Clock: clock}, Content: NewContentString("a")}
+			if clock > 0 {
+				items[i].Origin = &ID{Client: 9, Clock: clock - 1}
+			} else {
+				items[i].Parent = &New(WithClientID(9)).GetText("t").abstractType
+			}
+		}
+		return craftedUpdate(items...)
+	}
+	doc := New(WithClientID(1))
+	require.NoError(t, ApplyUpdateV1(doc, typed(0), nil))
+	require.Equal(t, 1, doc.StructCount())
+	require.LessOrEqual(t, cap(doc.store.clients[9]), 4, "the structs joined into one")
+
+	doc.SetApplyBudget(func(any) ApplyBudget { return ApplyBudget{Decoded: -1, Structs: n - 1, Bytes: -1, Split: -1} })
+	require.Error(t, ApplyUpdateV1(doc, typed(n), nil))
+	require.Equal(t, 1, doc.StructCount())
+	require.LessOrEqual(t, cap(doc.store.clients[9]), 4, "the frame was refused")
 }
 
 // Content cut at each of its clocks allocates what its length does, not the

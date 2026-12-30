@@ -580,7 +580,7 @@ func squashRuns(txn *Transaction) {
 		if state != nil {
 			*state += sectionCountGrowth(uint64(len(storeItems)), queued, known, n-len(storeItems), held)
 		}
-		store.clients[client] = storeItems[:n]
+		store.clients[client] = shrunk(storeItems[:n])
 	}
 }
 

@@ -18,6 +18,18 @@ cut at each of its clocks costs what its length does. A cut inside a
 surrogate pair is the exception: as before, it writes both halves of the
 text anew.
 
+### A binary value holds its own bytes
+
+A binary value inside an array, a map entry or an attribute was a slice of
+the update it came in, which stayed in memory as long as the value. The
+value now has bytes of its own.
+
+### A list of structs gives up its empty slots
+
+After an update whose structs joined into one, or that the document
+refused, the client's list of structs kept a slot for each of them. The
+list now moves to a smaller array once it fills less than a quarter.
+
 ## v1.55.1-legion.36
 
 ### A peer that holds part of a document gets the rest in one message
