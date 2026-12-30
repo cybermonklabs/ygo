@@ -128,12 +128,15 @@ Structs are cut at a message's boundary only when a part of them lands or is ref
 
 With `Doc.SetStagedReplay`, a judged frame that repeats structs of that queue does not replace them: they stay with the bytes that arrived first, and only the frame's other clocks are its own.
 Where those have no room, the frame goes in stages.
-What can go is checked and committed alone, what it made ready lands, and the rest is tried again, for as long as a clock that it waits for has arrived.
+What can go is checked and committed alone, what it made ready lands, and the rest is tried again, for as long as a clock that it waits for has arrived, it has come to have room, or it continues what waits by then.
 The library keeps no part of the rest.
 The check of each part reads how much is left (`ApplyView.FramePart`) and its clock and deletion ranges (`ApplyView.FrameRest`), so a caller that cannot store it refuses the part before it commits.
 The caller hands the ranges back when the sender repeats the frame.
 What the frame brings for them then belongs to the first message, whatever its content, and has a commit under that message's name.
 An apply that leaves a rest returns a `PartialApplyError`, which is neither a refusal of the frame nor `ErrPendingCap`: that error still means that nothing changed.
+When the apply returns, each struct and each deletion that the frame brought is in one place: the document has it or keeps it waiting, or the error names it.
+The answer, the names and what `ApplyUpdateV1Held` returns for the relay all come from what the document holds then, since a struct can leave a frame with another connection's apply or with a landing that refuses it.
+A frame whose messages wait for each other so often that the document would read it over and over stops with `ErrStagedReads` as the error's `Err`.
 The frame is decoded once, and its commits share one scan and split allowance.
 
 When a frame repeats a dependency-ready message whose landing stalled, `Doc.SetGuardedRetry` consults the caller before applying the frame, regardless of queue capacity.
