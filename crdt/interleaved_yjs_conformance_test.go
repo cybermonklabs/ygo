@@ -176,6 +176,7 @@ func interleavedTyping(people, steps int) (state []byte, updates [][]byte, want 
 // Large interleaved histories exercise the scheduled resolvers rather than
 // the small-queue retry passes.
 func TestRegression_InterleavedTyping_AllDeliveriesMatch(t *testing.T) {
+	t.Parallel()
 	state, updates, want := interleavedTyping(5, 3000)
 	order := make([]int, len(updates))
 	for i := range order {

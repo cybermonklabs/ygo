@@ -17,7 +17,7 @@ func undoHarnessSeeds() int {
 			return n
 		}
 	}
-	return 500
+	return raceSeeds(500)
 }
 
 // getAsJSON renders Get(i) in ToSlice's representation.
@@ -209,6 +209,7 @@ func minimiseUndoOps(ops []undoOp) []undoOp {
 // TestUndoGetConsistencySweep: random inserts, nested inserts, deletes, moves
 // and undo/redo on a root array must keep Len/Get(i) equal to ToSlice().
 func TestUndoGetConsistencySweep(t *testing.T) {
+	t.Parallel()
 	for seed := 0; seed < undoHarnessSeeds(); seed++ {
 		ops := genUndoOps(uint64(seed))
 		if err := replayUndoOps(ops); err != nil {

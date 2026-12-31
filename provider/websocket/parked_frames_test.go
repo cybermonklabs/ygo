@@ -1,6 +1,7 @@
 package websocket_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -174,4 +175,34 @@ func mergedUpdate(t *testing.T, updates ...[]byte) []byte {
 	u, err := crdt.MergeUpdatesV1(updates...)
 	require.NoError(t, err)
 	return u
+}
+
+// A document that replays in stages applies one frame in several commits, and a
+// waiting message can land between them. Every other peer is sent all of it, and
+// the frame is answered applied only once the room holds the whole of it.
+func TestInteg_RelayIntegratedOnly_AStagedFrameIsRelayedWhole(t *testing.T) {
+	for name, hook := range map[string]ygws.PeerUpdateHook{
+		"no hook":      nil,
+		"OnPeerUpdate": func(_ ygws.PeerUpdateInfo, apply func() error) error { return apply() },
+	} {
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, refused=%t", name, refused), func(t *testing.T) {
+				f := newLandingFault(t, true, hook)
+				if refused {
+					hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.everything))
+					require.Equal(t, []uint64{0}, syncStatuses(t, f.editor, "room"), "the room has no space for what follows the message")
+					assert.Equal(t, "n", f.room.GetText("t").ToString())
+					assert.Equal(t, "n", f.relayed(t))
+				}
+				f.landing.Store(func() error { return nil })
+
+				hpSend(t, f.editor, "room", tagSync, ygsync.EncodeUpdate(f.everything))
+
+				assert.Equal(t, []uint64{1}, syncStatuses(t, f.editor, "room"))
+				assert.Equal(t, "nmxy", f.room.GetText("t").ToString())
+				f.relayed(t)
+				assert.Equal(t, "nmxy", f.seen.GetText("t").ToString())
+			})
+		}
+	}
 }

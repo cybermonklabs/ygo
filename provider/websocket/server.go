@@ -1256,17 +1256,20 @@ type Server struct {
 	OnPeerUpdate PeerUpdateHook
 
 	// RelayIntegratedOnly, when true, relays a peer's update to the room's
-	// other peers as what its apply integrated - the commit's own update,
-	// the bytes the room's OnUpdate observers are handed
-	// (crdt.ApplyOutcome.Integrated) - instead of the sync message the peer
-	// sent. So a frame whose structs park in the room's pending queue,
-	// waiting for a struct the room lacks, is relayed without them, or not
-	// at all when nothing of it integrated, and the commit that lands them,
-	// the apply of the frame that fills their gap, relays them with that
-	// frame's own, to that frame's sender as well (crdt.ApplyOutcome.Drained),
-	// since no peer was sent what waited in the queue; a frame the room
-	// already held relays nothing, as without the option; and a frame whose
-	// apply fails partway relays what it integrated, without what it parked.
+	// other peers as what its apply integrated
+	// (crdt.ApplyOutcome.Integrated) instead of the sync message the peer
+	// sent: the update the room's OnUpdate observers are handed, or, where the
+	// frame took several commits (crdt.Doc.SetStagedReplay), theirs merged into
+	// one. A guarded landing between those commits is not in it: every peer is
+	// sent that landing as it commits. So a frame whose structs park in the
+	// room's pending queue, waiting for a struct the room lacks, is relayed
+	// without them, or not at all when nothing of it integrated, and the
+	// commit that lands them, the apply of the frame that fills their gap,
+	// relays them with that frame's own, to that frame's sender as well
+	// (crdt.ApplyOutcome.Drained), since no peer was sent what waited in the
+	// queue; a frame the room already held relays nothing, as without the
+	// option; and a frame whose apply fails partway relays what it integrated,
+	// without what it parked.
 	// It applies to the SyncStep2 and Update frames peers send, not to
 	// updates the cluster relay delivers.
 	// It is off by default: the room relays the sync message the peer sent,
@@ -1549,8 +1552,8 @@ type Server struct {
 	// pattern.
 	//
 	// It must hold the frames of one answer to a SyncStep1, which carry the
-	// room's state 64 KiB at a time and end with a SyncStep2 (see
-	// stateFrameBytes in peer.go), after the StateAnswerStateless message
+	// room's state 64 KiB at a time and end with a SyncStep2 for a peer that
+	// holds none of it (see stateFrameBytes in peer.go), after the StateAnswerStateless message
 	// when one is set; a peer whose answer does not fit is closed as a slow
 	// peer is.
 	//

@@ -54,7 +54,11 @@ type PeerUpdateInfo struct {
 // Connection" otherwise, as @hocuspocus/server closes on a beforeHandleMessage
 // rejection. When apply ran and the room itself did not take the update
 // (apply returned an error other than a refused drain), the peer is answered
-// as it would be without a hook, and closed only for a *PeerClose.
+// as it would be without a hook, and closed only for a *PeerClose. An apply that
+// panics, as a callback of the document can make it, has applied the update only
+// if info.Doc then holds all of it. Otherwise the hook has refused the update,
+// also when it recovers the panic, and the room's other peers are sent only what
+// of it had committed.
 //
 // The close is needed because the client's later edits build on the refused
 // one, so the room could not integrate them. The client still holds the
@@ -118,13 +122,13 @@ func (c *PeerClose) Error() string {
 func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutcome, closeWith *PeerClose) {
 	hook := p.server.OnPeerUpdate
 	if hook == nil {
-		roomOut, err := p.applyToRoom(update)
+		err := p.applyToRoom(update, &out)
 		if !updateStood(err) {
 			p.server.log().Debug("discarded unappliable sync message",
 				"room", p.roomName, "err", err)
 			return false, crdt.ApplyOutcome{}, nil
 		}
-		return true, roomOut, nil
+		return true, out, nil
 	}
 	// mu orders apply's start against the hook's return: a call that started
 	// first counts, and one after the return applies nothing. It is not held
@@ -133,6 +137,7 @@ func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutco
 	var (
 		mu               sync.Mutex
 		called, returned bool
+		applyReturned    bool // false once applyDone is closed: the apply panicked
 		applyErr         error
 		applyOut         crdt.ApplyOutcome
 		applyDone        = make(chan struct{})
@@ -150,7 +155,8 @@ func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutco
 		called = true
 		mu.Unlock()
 		defer close(applyDone)
-		applyOut, applyErr = p.applyToRoom(update)
+		applyErr = p.applyToRoom(update, &applyOut)
+		applyReturned = true
 		return applyErr
 	}
 	var hookErr error
@@ -164,7 +170,19 @@ func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutco
 	if ranApply {
 		<-applyDone // an apply that started before the return finishes first
 	}
-	if ranApply && updateStood(applyErr) {
+	stood := applyReturned && updateStood(applyErr)
+	if ranApply && !applyReturned {
+		// The document raises a callback's panic both where it took the update back
+		// and where the update had committed, so only its content tells which.
+		held, err := crdt.DocContainsUpdateV1(p.room.doc, update)
+		stood = err == nil && held
+		if !stood && applyOut.Integrated != nil {
+			// The room keeps this part, and a resend would not relay it, since
+			// it integrates nothing that the room holds.
+			p.broadcastUpdate(applyOut.Integrated, !applyOut.Drained)
+		}
+	}
+	if stood {
 		return true, applyOut, nil
 	}
 	p.server.log().Debug("peer update refused", "room", p.roomName,
@@ -174,7 +192,7 @@ func (p *peer) applyPeerUpdate(update []byte) (applied bool, out crdt.ApplyOutco
 		if code, reason, ok := sendableClose(refusal.Code, refusal.Reason); ok {
 			return false, crdt.ApplyOutcome{}, &PeerClose{Code: code, Reason: reason, Stateless: refusal.Stateless}
 		}
-	} else if ranApply {
+	} else if applyReturned {
 		// The room did not take the update: answered as without a hook.
 		return false, crdt.ApplyOutcome{}, nil
 	}

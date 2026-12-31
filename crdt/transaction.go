@@ -15,6 +15,10 @@ type Transaction struct {
 	doc    *Doc
 	Origin any  // user-supplied tag forwarded to update observers
 	Local  bool // true when the change originated on this peer; false while applying a remote update
+	// observersDropped marks a transaction whose observer events could not be
+	// built (buildPhase2 panicked): it commits with no observer phase, so no
+	// observer is called for it (commitLocked), and the update logs say so.
+	observersDropped bool
 	// done is set (under d.mu, just before the commit releases it) once this
 	// transaction has committed. The transaction-scoped root accessors check
 	// it and fail loudly instead of silently mutating d.share without the
@@ -24,8 +28,8 @@ type Transaction struct {
 	// order guarantees they observe done == true. A transaction smuggled to
 	// another goroutine while still live is unaffected (that is already
 	// undefined for every txn method); for one used cross-goroutine after
-	// commit the check is best-effort. It sits beside Local so the two share
-	// a word.
+	// commit the check is best-effort. It sits beside Local and
+	// observersDropped so the three share a word.
 	done        bool
 	deleteSet   DeleteSet
 	beforeState StateVector
@@ -83,9 +87,13 @@ type Transaction struct {
 	// landed, when set, receives ApplyUpdateV1Landed's update of what this
 	// failed apply integrated, encoded after the GC as OnUpdate's update is.
 	landed *[]byte
-	// outcome, when set, is ApplyUpdateV1Outcome's report of this apply: the
-	// commit writes its own update to Integrated, the slice OnUpdate
-	// observers are handed, when it changed the document
+	// frame is the frame that this transaction applies a part of
+	// (Doc.SetStagedReplay).
+	frame *stagedFrame
+	// outcome, when set, is ApplyUpdateV1Outcome's report of this
+	// transaction, one of several where the document replays in stages
+	// (stagedFrame.outcome): the commit writes its own update to Integrated,
+	// the slice OnUpdate observers are handed, when it changed the document
 	// (collectAndEncodeLocked), and the drain of the pending queue sets
 	// Drained when it lands anything (noteDrained).
 	outcome *ApplyOutcome
@@ -96,13 +104,45 @@ type Transaction struct {
 	// refused marks a remote apply that failed before integrating, so the
 	// commit fires nothing.
 	refused bool
-	// observersDropped marks a transaction whose observer events could not be
-	// built (buildPhase2 panicked): it commits with no observer phase, so no
-	// observer is called for it (commitLocked), and the update logs say so.
-	observersDropped bool
 	// apply is a remote apply's switches (ApplyOption): ApplyUpdateV1With's,
 	// or a Doc.Speculate prior's.
 	apply applyOptions
+	// extras is nil until the transaction has any (beginExtras), so that the
+	// others do not carry them.
+	extras *transactionExtras
+}
+
+// transactionExtras is what a transaction keeps for a callback of the document
+// or for a rollback, where it has any. It is not one apply's, since a landing and
+// its drain are two in one transaction, and the later can delete what the earlier
+// split.
+type transactionExtras struct {
+	facts    commitFacts
+	bisected bisectedText
+	// guardedRefusals is what a landing dropped, for the note that runs before
+	// the unlock (Doc.SetGuardedRefusalNote).
+	guardedRefusals []guardedRefusal
+	// deleteSteps is the owners' steps that stand (Doc.SetDeleteOwners), and
+	// stepPanic the first panic of their callbacks, for the commit to raise.
+	deleteSteps []DeleteStep
+	stepPanic   any
+}
+
+// newTransactionExtras is nil unless d keeps commit facts, the one of them that
+// a transaction has from its start.
+func (d *Doc) newTransactionExtras() *transactionExtras {
+	if !d.keepCommitFacts || d.commitNote == nil {
+		return nil
+	}
+	return &transactionExtras{facts: commitFacts{kept: true}}
+}
+
+// beginExtras returns txn's extras, made on first use.
+func (txn *Transaction) beginExtras() *transactionExtras {
+	if txn.extras == nil {
+		txn.extras = &transactionExtras{}
+	}
+	return txn.extras
 }
 
 // transactionParked is what one transaction parked, which a failed apply's
@@ -266,6 +306,16 @@ func (t *Transaction) changesDocAmong(clients []ClientID) bool {
 		}
 	}
 	return false
+}
+
+// touchedClients is every client that t can have added a struct of, for a
+// transaction that applies a part of a frame and kept that list. It can name one
+// twice, or one whose structs only wait.
+func (t *Transaction) touchedClients() (clients []ClientID, known bool) {
+	if t.frame == nil || t.frame.now == nil || t.frame.journal.check == nil {
+		return nil, false
+	}
+	return t.frame.journal.touched, true
 }
 
 // Ctx returns the context associated with this transaction. Transactions
@@ -580,7 +630,7 @@ func squashRuns(txn *Transaction) {
 		if state != nil {
 			*state += sectionCountGrowth(uint64(len(storeItems)), queued, known, n-len(storeItems), held)
 		}
-		store.clients[client] = storeItems[:n]
+		store.clients[client] = shrunkStructs(storeItems[:n])
 	}
 }
 
@@ -818,7 +868,7 @@ func (m *mergeRuns) flushItems() {
 	if m.state != nil {
 		*m.state += sectionCountGrowth(uint64(len(m.items)), queued, known, n-len(m.items), held)
 	}
-	m.store.clients[m.client] = m.items[:n]
+	m.store.clients[m.client] = shrunkStructs(m.items[:n])
 	m.items = nil
 }
 
@@ -1004,6 +1054,8 @@ type boundedApplyState struct {
 	// an apply that will commit (endRemoteApply) and called by the commit
 	// once it has released the lock, before the observers (runIntegrated).
 	integrated func()
+	// heldMessages is the ApplyBudget.HeldMessages of an apply that failed.
+	heldMessages func() []GuardedMessage
 	// drainRefused is the apply's error when the document's apply check
 	// refused what the drain landed and the drain was taken back while the
 	// update stands, and checkPanic is what the check panicked with, raised

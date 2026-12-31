@@ -1,3 +1,150 @@
+## v1.55.1-legion.38
+
+This fork release is v1.55.1-legion.37 with staged replay and fixes to the guarded
+queue. It also holds the changes of v1.55.1-legion.34 and v1.55.1-legion.35, which
+v1.55.1-legion.36 and v1.55.1-legion.37 do not.
+
+### Replay a frame that repeats waiting messages
+
+`Doc.SetStagedReplay` changes how a judged frame that repeats structs of the
+guarded queue is applied. Those structs keep the bytes that arrived first and stay
+their own message's. Only the rest of the frame is the sender's new content. Where
+that has no room in the queue, the frame goes in by several commits, each with its
+own check. It needs `Doc.SetGuardedParking`, and nil turns it off.
+
+An apply that leaves some of the frame out returns a `PartialApplyError`. Do not
+acknowledge such a frame: its sender must send the rest again. The callback returns
+what the caller has stored of messages that are not complete (`OwedPart`), and
+`ApplyView.FramePart` and `ApplyView.FrameRest` tell a check or a commit note which
+part it is of and what is left to store.
+
+### Try a failed landing again when the client reconnects
+
+A guarded message whose landing check fails stays in the queue, although the
+document has all that it depends on. `Doc.SetGuardedRetry`, on a document that
+uses `Doc.SetStagedReplay`, sets a callback that is asked when a frame repeats
+such a message. The rest of the frame may have room, have none, or wait in the
+queue already. If the callback answers true, every waiting message that has all it
+depends on is offered once before the frame is applied, not only those that the
+frame repeats. The landing keeps its own check and commit.
+
+The library does not remember a retry that did not help. Answer true once for each
+connection and `progress` value, or each repeat of the frame costs a check. If the
+landing's check panics, so does the apply. Nothing of the frame is applied then,
+not even what could have committed or waited without the retry.
+
+### Read what committed before a panic
+
+`crdt.ApplyUpdateV1OutcomeInto` is `ApplyUpdateV1Outcome` that reports into a value
+the caller holds. When a document callback panics, the panic goes on, and the value
+has what had committed. A server with `Server.OnPeerUpdate` uses it: after such a
+panic a peer is answered that its update is saved only where the room holds all of
+it. Otherwise the peer is closed with 4205, and the room's other peers are sent
+only the part that had committed.
+
+### What has landed leaves the waiting queue's memory
+
+A page's structs that wait stay in a list for each client. When the first
+of them landed or were refused, those behind kept the whole list, with all of
+its content, until they left too. The list now gets memory of its own when
+it waits again. A struct that landed in part keeps all of its content until its
+last clock has landed.
+
+### `ApplyBudget.Split` bounds what splits write
+
+`ApplyBudget.Split` counts a split by what it writes. Most count as one. A split
+inside a surrogate pair writes U+FFFD on both sides, as in Yjs, and so both halves
+of its text: it counts as one more for each 128 bytes of that text. An update past
+its budget is refused and taken back, as before.
+
+Parked deletions keep to the same budget. Where those that an update releases could
+pass it, the ones that would split a struct are given up: they wait no longer, and
+the update stands. `ApplyBudget.GivenUp` is told which clocks they covered. The sum
+takes each split of a text that is not ASCII as one inside a surrogate pair, and it
+counts the splits between two owners of `Doc.SetDeleteOwners` too. Where the
+update has no budget of its own, `Doc.SetApplyBudget`'s callback is asked for one with
+an origin of an unexported type. A document without `ApplyBudget` has no such bound.
+
+A guarded landing past its budget is refused for good and reported to
+`Doc.OnGuardedRefused`. A landing offers everything that is ready at once, so set
+`ApplyBudget.HeldMessages` to name the messages in it. Each then lands alone, in a
+transaction with a budget of its own, and only one that passes it alone is refused.
+
+### A refused update gives its memory back
+
+A document that refuses an update gives back the room that it made for it, also where
+the update waited and was refused as it landed. Two things stay: a root type that a
+waiting struct named, and the room in a map where fewer entries went than are left.
+
+## v1.55.1-legion.37
+
+This fork release is v1.55.1-legion.36 with fixes to what a document keeps
+in memory. There are no wire format changes. `ContentString`, `ContentAny` and
+`ContentJSON` have a new field that records what their memory holds. So two
+with the same content can differ under `reflect.DeepEqual`: compare `Str` or
+`Vals`. A literal of `ContentAny` or `ContentJSON` must name its field. Like
+it, this release does not hold the changes of v1.55.1-legion.34 and
+v1.55.1-legion.35.
+
+### A part of a split holds little beside itself
+
+When a document splits a text, both halves stayed in the memory of the
+whole text. When it splits an array, the front half stayed in the memory
+of the whole array. A deletion that takes most of a text or an array
+splits it, so the little that it left could keep all of the rest.
+
+A split now gives the smaller half memory of its own. The larger half
+stays where it is until the parts taken from that memory outweigh it, and
+then moves too. So a part holds about twice its own size at most. Cutting
+content at each of its clocks copies about its length in all from the front
+or the back, and a little more where the cuts halve it.
+
+There are two exceptions, both as before. A cut inside a surrogate pair
+writes both halves of the text anew. The texts, map keys and root names that
+came in one V2 update share one string, which stays as long as one of them
+does.
+
+### A binary value holds its own bytes
+
+A binary value inside an array, a map entry or an attribute was a slice of
+the update it came in, which stayed in memory as long as the value. The
+value now has bytes of its own.
+
+### A map holds room for its own entries
+
+A map inside an array, a map entry or an attribute was made with room for
+each key that the update counted. When a key repeated, the room of the other
+times stayed for as long as the map. Such a map now moves to one of its own
+size.
+
+### A list of structs gives up its empty slots
+
+A client's list of structs kept a slot for each struct that an update
+brought or cut, also after those structs joined into one or the document
+took the update back. A list of more than 16 slots now moves to a smaller
+array once it fills less than a quarter.
+
+## v1.55.1-legion.36
+
+### A peer that holds part of a document gets the rest in one message
+
+The server answers a SyncStep1 whose state vector is empty in frames of at
+most 64 KiB, as before. It answers any other SyncStep1 with one SyncStep2.
+
+An editor bound to a returning peer's document reads it after each message.
+Between two frames it saw changes half made: y-prosemirror deleted an element
+whose child was in the next frame, Yjs deleted a format whose text was, and
+the peer sent both back as edits. One message is one transaction for the
+receiver, so the editor sees the change whole.
+
+One message can be as long as everything the peer missed, and a browser
+applies it in one task. `Server.PeerWriteQueueBytes` bounds it as it bounds
+every queued message: it queues the message that reaches the bound, and closes
+the peer at the next one while that much still waits.
+
+This release is v1.55.1-legion.33 with this one change. It does not hold the
+changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
 ## v1.55.1-legion.35
 
 Use `Server.LookupRoom` to capture a room by identity, even while it is

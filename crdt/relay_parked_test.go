@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // failingAfterParking is a V1 update in which client 6 inserts "ok", which
@@ -72,6 +75,11 @@ func TestUnit_ApplyUpdateLanded_CarriesWhatTheFailedApplyParked(t *testing.T) {
 		apply func(*Doc) ([]byte, error)
 	}{
 		{"V1", func(room *Doc) ([]byte, error) { return ApplyUpdateV1Landed(room, v1, nil) }},
+		{"V1 with an observer", func(room *Doc) ([]byte, error) {
+			// Its update is of what integrated, and lacks what parked.
+			defer room.OnUpdate(func([]byte, any) {})()
+			return ApplyUpdateV1Landed(room, v1, nil)
+		}},
 		{"V2", func(room *Doc) (landed []byte, err error) {
 			room.Transact(func(txn *Transaction) {
 				txn.Local = false
@@ -111,6 +119,29 @@ func TestUnit_ApplyUpdateLanded_CarriesWhatTheFailedApplyParked(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The caller may write to what it is given. The log's update is not the same bytes.
+func TestUnit_ApplyUpdateHeld_ReturnsBytesOfItsOwn(t *testing.T) {
+	r := newStagedRoom(1)
+	require.NoError(t, r.page(waitingM()))
+	r.land = func(any) error { return errCheckRefused }
+	log := r.OpenUpdateLogWithoutBase()
+	defer log.Close()
+
+	landed, _, err := ApplyUpdateV1Held(r.Doc, fullResend(), "page")
+	requirePartial(t, err)
+	require.NotEmpty(t, landed)
+	clear(landed)
+
+	replica := New(WithGC(false))
+	_, updates := log.Drain()
+	for _, logged := range updates {
+		if len(logged.Update) > 0 {
+			require.NoError(t, ApplyUpdateV1(replica, logged.Update, nil))
+		}
+	}
+	assert.Equal(t, r.StateVector(), replica.StateVector())
 }
 
 // A V2 GC struct that parks is relayed as the struct alone: it adds nothing to

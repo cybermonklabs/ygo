@@ -103,9 +103,11 @@ func TestASplitRunMergedBackAtCommitCostsItsLengthOnce(t *testing.T) {
 
 // A run split k times and merged back at commit allocates at most k objects
 // for the merges, as when each merge joined its half in place: k splits and
-// their merges cost at most k objects more than k splits alone.
+// their merges cost at most k objects more than k splits alone. The run is
+// long beside its first k halves, so no split also moves the rest of it.
 func TestSplitsMergedBackAtCommitAllocateOnlyTheJoinedText(t *testing.T) {
 	const runs = 1000
+	run := strings.Repeat("abcdefghij", 10)
 
 	// A split alone, at the next clock of a long run each time.
 	long := New(WithGC(false), WithClientID(1))
@@ -123,7 +125,7 @@ func TestSplitsMergedBackAtCommitAllocateOnlyTheJoinedText(t *testing.T) {
 		t.Run(fmt.Sprintf("k=%d", k), func(t *testing.T) {
 			doc := New(WithGC(false), WithClientID(1))
 			text := doc.GetText("t")
-			doc.Transact(func(txn *Transaction) { text.Insert(txn, 0, "abcdefghij", nil) })
+			doc.Transact(func(txn *Transaction) { text.Insert(txn, 0, run, nil) })
 			txn := &Transaction{doc: doc, Local: true}
 			splitsAndMerges := testing.AllocsPerRun(runs, func() {
 				for i := 1; i <= k; i++ {
@@ -135,8 +137,8 @@ func TestSplitsMergedBackAtCommitAllocateOnlyTheJoinedText(t *testing.T) {
 			if got := len(doc.store.clients[1]); got != 1 {
 				t.Fatalf("client 1's run is %d items, want it merged back into 1", got)
 			}
-			if got := text.ToString(); got != "abcdefghij" {
-				t.Fatalf("the text is %q, want %q", got, "abcdefghij")
+			if got := text.ToString(); got != run {
+				t.Fatalf("the text is %q, want %q", got, run)
 			}
 			if merges := splitsAndMerges - float64(k)*split; merges > float64(k) {
 				t.Fatalf("%d merges back allocated %.0f objects (%.0f with their splits, %.0f for each split alone), want at most %d, one joined text each", k, merges, splitsAndMerges, split, k)

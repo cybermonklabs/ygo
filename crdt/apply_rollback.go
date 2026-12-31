@@ -70,12 +70,14 @@ import (
 //
 // Splits of items the document already held stay: a split leaves the same
 // content, and the transaction's commit merges each split back
-// (tryMergeWithLefts) once the items between the halves are gone. A remote
-// update that would integrate a subdocument or a move is refused before
-// anything is integrated, since registering either reaches outside the
-// document's lists (refuseOnBoundedDoc). A drain can still land one that an
-// unbounded apply parked, and a drain taken back gives back what it changed
-// outside the lists, as of the drain's start (drainParked).
+// (tryMergeWithLefts) once the items between the halves are gone. The one
+// split that does not leave the same content cuts a supplementary character in
+// two, and is undone here (bisectedText.takeBack). A remote update that would
+// integrate a subdocument or a move is refused before anything is integrated,
+// since registering either reaches outside the document's lists
+// (refuseOnBoundedDoc). A drain can still land one that an unbounded apply
+// parked, and a drain taken back gives back what it changed outside the lists,
+// as of the drain's start (drainParked).
 
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
@@ -130,9 +132,10 @@ type applyJournal struct {
 	// apply begins, so an apply runs a check only beside the journal that can
 	// take back what the check refuses.
 	check func(origin any, view *ApplyView) error
-	// touched is the clients the apply added or parked a struct for outside
-	// its drain, kept only beside a check (touch), so whether the update
-	// changed the document is asked of their clocks alone (checkApply);
+	// touched is the clients the apply added or parked a struct for, its drain
+	// included, kept only beside a check (touch), so whether the update changed
+	// the document is asked of their clocks alone (checkApply, before the drain),
+	// and a frame's relay is read from their structs alone (touchedClients);
 	// touchedBuf holds a keystroke's few without an allocation.
 	touched    []ClientID
 	touchedBuf [4]ClientID
@@ -145,6 +148,9 @@ type applyPoint struct {
 	changed  map[*abstractType]changedType
 	newItems int
 	inserted int
+	bisected int
+	recorded int
+	steps    int
 	roots    map[string]struct{}
 	mapPrev  map[mapSlot]*Item
 	// fmtPrev is the formatting flags of each type the apply changed them
@@ -174,7 +180,11 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 		deleted:  copyDeleteSet(txn.deleteSet),
 		changed:  make(map[*abstractType]changedType, len(txn.changed)),
 		newItems: len(txn.newItems),
+		recorded: txn.facts().insertions(),
 		roots:    make(map[string]struct{}, len(txn.doc.share)),
+	}
+	if x := txn.extras; x != nil {
+		point.bisected, point.steps = len(x.bisected.order), len(x.deleteSteps)
 	}
 	for t, c := range txn.changed {
 		if c.keys != nil && c.keys != &childOnlyChangedKeys {
@@ -221,6 +231,12 @@ func newApplyJournal(txn *Transaction, before StateVector) *applyJournal {
 func beginRemoteApply(txn *Transaction, before StateVector) {
 	d := txn.doc
 	if !d.scanBounded() {
+		if txn.apply.guardedDrain {
+			// The scan allowance drainAfterLanding hands on is a judged
+			// drain's. With any apply state, endRemoteApply would end the
+			// count below before drainAfterLanding reads it.
+			txn.boundedApply = nil
+		}
 		// An unjudged landing drain has no rollback journal or report of
 		// its own, but its commit still reports the state bytes it gains.
 		// Parked-out content first enters encoded state at this drain.
@@ -262,7 +278,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.tally.budget = d.callApplyBudget(txn.Origin)
 	}
 	if d.allowedRoots != nil {
-		j.tally.roots = d.callAllowedRoots(txn.Origin)
+		j.tally.roots = slices.Clone(d.callAllowedRoots(txn.Origin)) // a struct that parks keeps them
 		// The names the document holds are resolved to their types once,
 		// here, so each item the apply integrates or deletes is checked by
 		// walking up to its root and looking it up (checkItemRoot). A name
@@ -281,6 +297,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 		j.tally.refusedContent = d.callRefusedContent(txn.Origin)
 	}
 	j.check = d.applyCheck
+	txn.frame.bound(state, j)
 }
 
 // pendingMovesAt is the store's pending moves as a point of an apply found
@@ -453,6 +470,7 @@ func endRemoteApply(txn *Transaction, err error) error {
 		// (checkDrain), and that is the apply's error.
 		return state.drainRefused
 	}
+	state.heldMessages = j.tally.budget.HeldMessages
 	if j.speculation == nil {
 		j.rollBack(txn)
 	} else if !txn.doc.scanBounded() {
@@ -981,6 +999,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 	}
 
 	// Every struct added since point: unlinked, and dropped from the store.
+	clients := len(s.clients)
 	for client, items := range s.clients {
 		start := point.sv.Clock(client)
 		cut := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= start })
@@ -999,9 +1018,10 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		if cut == 0 {
 			delete(s.clients, client)
 		} else {
-			s.clients[client] = items[:cut]
+			s.clients[client] = shrunkStructs(items[:cut])
 		}
 	}
+	s.clients = fittedMap(s.clients, clients-len(s.clients))
 
 	j.restoreMapKeys(point, touched)
 
@@ -1041,12 +1061,20 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		}
 	}
 
+	// A final rollback of a speculation gives each split item its content back
+	// itself (restoreSplits).
+	if x := txn.extras; x != nil && (j.speculation == nil || point != &j.start) {
+		x.bisected.takeBack(s, &j.tally, point.bisected, touched)
+	}
+
 	// Root types named since point.
+	roots := len(d.share)
 	for name := range d.share {
 		if _, held := point.roots[name]; !held {
 			delete(d.share, name)
 		}
 	}
+	d.share = fittedMap(d.share, roots-len(d.share))
 
 	j.restoreFormatting(point)
 
@@ -1081,18 +1109,30 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 		j.inserted[parent] = items[:len(items)-1]
 	}
 	j.insertedOrder = j.insertedOrder[:point.inserted]
+	txn.facts().forget(point.recorded)
+	if x := txn.extras; x != nil {
+		clear(x.deleteSteps[point.steps:])
+		x.deleteSteps = x.deleteSteps[:point.steps]
+	}
 }
 
 // restoreMapKeys gives each map key a new item took since point its value
 // there back.
 func (j *applyJournal) restoreMapKeys(point *applyPoint, touched map[*abstractType]struct{}) {
+	gone := make(map[*abstractType]int)
 	for slot, prev := range point.mapPrev {
 		if prev == nil {
 			delete(slot.parent.itemMap, slot.key)
+			gone[slot.parent]++
 		} else {
 			slot.parent.itemMap[slot.key] = prev
 		}
 		touched[slot.parent] = struct{}{}
+	}
+	for parent, keys := range gone {
+		if parent.itemMap = fittedMap(parent.itemMap, keys); len(parent.itemMap) == 0 {
+			parent.itemMap = nil
+		}
 	}
 }
 
@@ -1488,7 +1528,11 @@ func refuseOverBudget(txn *Transaction) error {
 	if j == nil {
 		return nil
 	}
-	return j.tally.integratedErr()
+	err := j.tally.integratedErr()
+	if err == nil {
+		txn.frame.uncharge(txn)
+	}
+	return err
 }
 
 // noteIntegrated records item with txn's apply, where the apply adds a struct
@@ -1498,6 +1542,11 @@ func refuseOverBudget(txn *Transaction) error {
 // the apply that parked it did not name (checkParkedRoot), counts the struct
 // and its bytes against the budget, and records its client for the apply
 // check (touch).
+//
+// It also shows the struct to the apply check (EachInserted) and keeps it for
+// the commit note (EachCommittedInsert), after the root checks, so that neither
+// has a struct that a root check then keeps out. A GC struct has no parent and
+// is in neither.
 //
 // A struct the drain of the pending queue adds is not the update's and is not
 // counted: refusing the update for what an earlier update parked would let
@@ -1514,28 +1563,35 @@ func refuseOverBudget(txn *Transaction) error {
 // charged at park (countSplit).
 func noteIntegrated(txn *Transaction, item *Item) {
 	checkParkedRoot(txn, item)
-	t := txn.doc.tally()
+	t, j := txn.doc.tally(), txn.applyJournal()
+	if t != nil {
+		t.checkItemRoot(txn.doc, item.Parent)
+	}
+	checked, facts := t != nil && j != nil && j.check != nil, txn.facts()
+	if item.Parent != nil && (checked || facts != nil) {
+		inserted := insertedItem(item)
+		if checked {
+			j.noteInserted(item.Parent, inserted)
+			if landing := replayingGuarded(txn); landing != nil && item.Parent.item != nil {
+				landing.parents[item.ID] = item.Parent.item.ID
+			}
+		}
+		facts.noteInserted(item, inserted)
+	}
 	if t == nil {
 		return
 	}
-	t.checkItemRoot(txn.doc, item.Parent)
-	if j := txn.applyJournal(); j != nil && j.check != nil {
-		j.noteInserted(item)
-		if landing := replayingGuarded(txn); landing != nil && item.Parent != nil && item.Parent.item != nil {
-			landing.parents[item.ID] = item.Parent.item.ID
-		}
-	}
-	if j := txn.applyJournal(); !j.inDrain() {
+	if !j.inDrain() {
 		t.integrated(item)
-		j.touch(item.ID.Client)
 	}
+	j.touch(item.ID.Client)
 }
 
-// touch records client, whose struct the apply outside its drain is about to
-// add to the store or park (noteIntegrated), for the apply check: every struct
-// the update adds enters the store through noteIntegrated, so the clients
-// recorded are every client whose clock the update can have moved
-// (Transaction.changesDocAmong). A run of one client's structs is recorded
+// touch records client, whose struct the apply is about to add to the store or
+// park (noteIntegrated), for the apply check and for the relay of a frame: every
+// struct that the update or its drain adds enters the store through
+// noteIntegrated, so the clients recorded are every client whose clock they can
+// have moved (Transaction.changesDocAmong, Transaction.touchedClients). A run of one client's structs is recorded
 // once. It records nothing on a document with no check, or with no journal.
 func (j *applyJournal) touch(client ClientID) {
 	if j == nil || j.check == nil {
@@ -1555,9 +1611,9 @@ func (j *applyJournal) touch(client ClientID) {
 // (parkWithinUpdatePending), as noteIntegrated records one it integrated:
 // the item is charged against the struct and byte budget, refused when it
 // hangs under a root the document's allowed-roots list does not name, and -
-// when its parent is not resolved yet, so that no root can be read off it -
-// made to carry that list, which authorises it when the drain finally
-// integrates it (checkParkedRoot).
+// when its parent is not resolved yet, so that no root can be read off it, or
+// when it waits in the guarded queue - made to carry that list, which authorises
+// it when the drain finally integrates it (checkParkedRoot).
 //
 // A parked struct is the update's whatever becomes of it. The document holds
 // it in memory from the moment it parks, returns it in its encoded state and
@@ -1582,9 +1638,11 @@ func notePark(txn *Transaction, item *Item) {
 		// only an ordinary park grows the report's StateBytes.
 		noteStatePark(txn, item)
 	}
-	if item.Parent != nil {
+	if item.Parent != nil && !txn.doc.guardsApply(txn) {
 		// The root is readable now and was just checked; nothing is left to
-		// decide later.
+		// decide later. A guarded struct carries the list all the same: another
+		// sender's struct can take its first clocks, and then what is left of it
+		// lands where that one does, whatever parent it named.
 		return
 	}
 	if len(item.parkedRoots) > 0 {
@@ -1795,6 +1853,18 @@ func countSplit(txn *Transaction) {
 	t.split++
 	if t.budget.Split >= 0 && t.split > t.budget.Split {
 		panic(applyBudgetExceeded{})
+	}
+}
+
+// bytesOfASplit is how many bytes that a cut writes anew count as one split.
+const bytesOfASplit = 128
+
+// wroteAnew counts what a cut inside a surrogate pair wrote (ApplyBudget.Split). It
+// refuses nothing, since the cut is made. The next one is refused if this passed the
+// budget (countSplit).
+func (t *applyTally) wroteAnew(bytes int) {
+	if t != nil {
+		t.split += bytes / bytesOfASplit
 	}
 }
 

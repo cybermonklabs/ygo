@@ -20,3 +20,27 @@ func shrunk[E any](s []E) []E {
 	}
 	return s
 }
+
+// fittedMap is m after gone entries were deleted from it, copied into a map of its own
+// size where more went than are left. A map never gives up the room that it grew to.
+func fittedMap[K comparable, V any](m map[K]V, gone int) map[K]V {
+	if gone <= len(m) {
+		return m
+	}
+	fresh := make(map[K]V, len(m))
+	for k, v := range m { // maps.Clone keeps the room
+		fresh[k] = v
+	}
+	return fresh
+}
+
+// shrunkStructs is shrunk for a client's list of structs. A list of a few slots
+// stays as it is: an edit that cuts a few structs and joins them again would
+// otherwise make the list anew each time.
+func shrunkStructs(structs []*Item) []*Item {
+	const fewSlots = 16
+	if cap(structs) <= fewSlots {
+		return structs
+	}
+	return shrunk(structs)
+}

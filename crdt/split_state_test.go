@@ -19,8 +19,10 @@ import (
 // byte for byte, in every room below and to every receiver: reading a
 // document's own structs changes what the split costs, never what it sends.
 func TestUnit_SplitStateAsUpdateV1_MatchesTheSplitOfTheEncodedState(t *testing.T) {
+	t.Parallel()
 	for _, room := range splitRooms(t) {
 		t.Run(room.name, func(t *testing.T) {
+			t.Parallel()
 			for _, sv := range append(receiverStates(room.doc), room.receivers...) {
 				for _, maxBytes := range []int{200, 1 << 10, 64<<10 - 6} {
 					want, wantErr := SplitUpdateV1(EncodeStateAsUpdateV1(room.doc, sv), sv, maxBytes)

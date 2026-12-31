@@ -5,6 +5,104 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.38] — 2026-12-31
+
+Fork release: v1.55.1-legion.37 with staged replay and fixes to the guarded queue.
+It also holds the changes of v1.55.1-legion.34 and v1.55.1-legion.35, which
+v1.55.1-legion.36 and v1.55.1-legion.37 do not.
+
+### Added
+
+- **`crdt.ApplyUpdateV1OutcomeInto`.** It is `ApplyUpdateV1Outcome` that
+  reports into a value the caller holds. A caller that recovers a panic of a
+  document callback can then read what had committed (`Integrated`, `Drained`).
+- **`crdt`: `Doc.SetStagedReplay`.** A judged frame that repeats structs that
+  wait in the guarded queue leaves them there with the bytes that arrived first,
+  and only the rest of the frame is its own. Where the rest has no room, the
+  frame goes in by several commits, each with its own check. An apply that leaves
+  some of it out returns a `PartialApplyError`, which says what to send again.
+  The callback names what the caller stored of earlier messages (`OwedPart`), and
+  `ApplyView.FramePart` and `ApplyView.FrameRest` tell a check or a commit note
+  which part it is of and what is left.
+- **`crdt`: `ApplyBudget.HeldMessages`.** It names the messages in a guarded landing
+  that passes its budget. Each then lands alone, and only one that passes the budget
+  alone is refused.
+- **`crdt`: `Doc.SetGuardedRetry`.** With `Doc.SetStagedReplay`, the callback is
+  asked for each frame that repeats a message that waits although the document
+  has all that it depends on. It is asked whether or not the rest of the frame
+  has room in the queue, and also when all of the frame waits there. So a client
+  that reconnects and sends its frame again can have a failed landing tried
+  again.
+
+### Fixed
+
+- **`provider/websocket`: a peer's update whose apply panics is answered as saved
+  only where the room holds all of it.** Otherwise `OnPeerUpdate` refuses it and
+  closes the peer with 4205, and the room's other peers are sent only the part
+  that had committed.
+- **`crdt`: the guarded queue lets go of what has left it.** When the front of
+  a client's waiting structs landed or was refused, the ones behind it kept
+  the whole list in memory, with the content of all that had left.
+- **`crdt`: a refused update gives its memory back.** The document gives back the
+  room that it made for the update. Two things stay: a root type that a waiting
+  struct named, and the room in a map where fewer entries went than are left.
+- **`crdt`: a guarded landing past its `ApplyBudget` is refused for good** and
+  reported to `Doc.OnGuardedRefused`.
+
+### Changed
+
+- **`crdt`: `ApplyBudget.Split` counts a split by what it writes.** One inside a
+  surrogate pair writes both halves of its text anew, and counts as one more for
+  each 128 bytes of that text.
+- **`crdt`: parked deletions keep to `ApplyBudget.Split`.** Where those that an
+  update releases could pass it, the ones that would split a struct are given up,
+  and `ApplyBudget.GivenUp` is told which clocks they covered.
+
+## [1.55.1-legion.37] — 2026-12-30
+
+Fork release: v1.55.1-legion.36 with fixes to what a document keeps in
+memory. No wire format changes. `ContentString`, `ContentAny` and `ContentJSON`
+have a new field, so two with the same content can differ under
+`reflect.DeepEqual`: compare `Str` or `Vals`. A literal of the last two must
+name its field. Like it, this release does not hold the changes of
+v1.55.1-legion.34 and v1.55.1-legion.35.
+
+### Fixed
+
+- **`crdt`: a split text or array holds little beside its own content.**
+  `ContentString.Splice` left both halves in the memory of the whole text,
+  and `ContentAny.Splice` and `ContentJSON.Splice` left the front half in
+  the whole array, so what a deletion left could keep all that it took. A
+  half now holds about twice its own size at most. Cutting an array at each
+  of its clocks from the front, which copied the rest at every cut, now
+  copies about its length in all, as it does for a text. There are two
+  exceptions, both as before. A cut inside a surrogate pair writes both
+  halves of the text anew, and the texts, map keys and root names of one V2
+  update share one string.
+- **`encoding`: a binary value inside an Any value has bytes of its own.**
+  `ReadAny` returned a slice of the buffer it read, which kept the whole
+  update in memory for as long as the document held the value.
+- **`encoding`: a map inside an Any value has room for its own entries.**
+  `ReadAny` made it with room for each key the update counted, and kept that
+  room when a key repeated.
+- **`crdt`: a client's list of structs gives up slots it no longer needs.**
+  The list kept a slot for each struct that an update brought or cut, also
+  after they joined into one or the document took the update back.
+
+## [1.55.1-legion.36] — 2026-12-30
+
+### Fixed
+
+- **`provider/websocket`: a peer that holds part of a document gets the rest in
+  one message.** Its SyncStep1 was answered in frames of at most 64 KiB. An
+  editor bound to the peer's document read it between two frames, and
+  y-prosemirror deleted a list item, a table row or a quote whose content was
+  in the next one, and sent the deletion back. Yjs did the same to formats. A
+  peer whose state vector is empty still gets the state in frames.
+
+This release is v1.55.1-legion.33 with this one change. It does not hold the
+changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
 ## [1.55.1-legion.35] — 2026-12-25
 
 ### Added

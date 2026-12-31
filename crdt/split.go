@@ -346,11 +346,11 @@ type updateSplitter struct {
 	dels     []clientDeletes // descending by client
 	maxBytes int
 
-	pass    clientQueue              // the clients this pass of the walk has still to visit, highest first
-	next    clientQueue              // the clients the pass after this one visits
-	cursor  ClientID                 // the client the walk is placing the structs of
-	waiting map[ClientID]waiterQueue // by the client whose clocks are waited for: the clients that wait, and for which clock
-	checks  int                      // readiness checks the walk has made, which its work is counted in
+	pass    clientQueue                        // the clients this pass of the walk has still to visit, highest first
+	next    clientQueue                        // the clients the pass after this one visits
+	cursor  ClientID                           // the client the walk is placing the structs of
+	waiting map[ClientID]waiterQueue[ClientID] // by the client whose clocks are waited for: the clients that wait, and for which clock
+	checks  int                                // readiness checks the walk has made, which its work is counted in
 
 	// stored is set when the queues' items are a document's own structs
 	// rather than structs decoded from an update. The splitter then writes
@@ -407,7 +407,7 @@ func newUpdateSplitter(queues []splitQueue, ds DeleteSet, sv StateVector, maxByt
 		s.queueOf[s.queues[i].client] = &s.queues[i]
 		s.pass[i] = s.queues[i].client
 	}
-	s.waiting = make(map[ClientID]waiterQueue)
+	s.waiting = make(map[ClientID]waiterQueue[ClientID])
 	for i := range s.dels {
 		if q := s.queueOf[s.dels[i].client]; q != nil {
 			q.dels = &s.dels[i]
@@ -449,7 +449,7 @@ func (s *updateSplitter) walk() {
 		// which no placement delivers, so nothing waits for it.
 		if waits && need > 0 {
 			w := s.waiting[dep]
-			w.push(waiter{clock: need, client: s.cursor})
+			w.push(waiter[ClientID]{clock: need, of: s.cursor})
 			s.waiting[dep] = w
 		}
 	}
@@ -463,10 +463,10 @@ func (s *updateSplitter) wake(q *splitQueue) {
 	w := s.waiting[q.client]
 	for len(w) > 0 && w[0].clock <= q.held {
 		woken := w.pop()
-		if woken.client > s.cursor {
-			s.next.push(woken.client)
+		if woken.of > s.cursor {
+			s.next.push(woken.of)
 		} else {
-			s.pass.push(woken.client)
+			s.pass.push(woken.of)
 		}
 	}
 	if len(w) == 0 {
@@ -1157,18 +1157,18 @@ func (q *clientQueue) pop() ClientID {
 	return top
 }
 
-// waiter is a client whose next struct waits for the clocks of one other
-// client, which have to reach clock before it integrates.
-type waiter struct {
-	clock  uint64
-	client ClientID
+// waiter is something, such as a client's next struct, that waits for the
+// clocks of one other client, which have to reach clock.
+type waiter[T any] struct {
+	clock uint64
+	of    T
 }
 
 // waiterQueue is what waits on one client's clocks, as a min-heap on the
 // clock waited for, so a placement looks at the waiters it wakes alone.
-type waiterQueue []waiter
+type waiterQueue[T any] []waiter[T]
 
-func (q *waiterQueue) push(w waiter) {
+func (q *waiterQueue[T]) push(w waiter[T]) {
 	*q = append(*q, w)
 	h := *q
 	for i := len(h) - 1; i > 0; {
@@ -1181,7 +1181,7 @@ func (q *waiterQueue) push(w waiter) {
 	}
 }
 
-func (q *waiterQueue) pop() waiter {
+func (q *waiterQueue[T]) pop() waiter[T] {
 	h := *q
 	top, n := h[0], len(h)-1
 	h[0] = h[n]

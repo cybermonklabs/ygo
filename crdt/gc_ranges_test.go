@@ -90,7 +90,7 @@ func TestUnit_GCTransaction_SeekSkipsPrefix(t *testing.T) {
 }
 
 func TestUnit_GCTransaction_MatchesLinearScan(t *testing.T) {
-	for seed := int64(0); seed < 200; seed++ {
+	for seed := range int64(raceSeeds(200)) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			doc, reference := newTestDoc(1), newTestDoc(1)

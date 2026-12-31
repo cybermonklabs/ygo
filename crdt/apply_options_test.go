@@ -74,6 +74,7 @@ func speculateCountingStructs(t *testing.T, doc *Doc, fn func(*Transaction) erro
 }
 
 func TestSpeculateReportsTheStructCountItsEncodeWouldWrite(t *testing.T) {
+	t.Parallel()
 	// Each document's count equals the structs its encode writes, whatever
 	// it holds parked: a struct of its own client past a gap, one that the
 	// store holds whole or in part, two that overlap each other, structs of
@@ -127,6 +128,7 @@ func TestSpeculateReportsTheStructCountItsEncodeWouldWrite(t *testing.T) {
 	}
 	for name, build := range small {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			for _, n := range []int{0, 1, 3} {
 				doc := build(t)
 				before := byteStateOf(doc)
@@ -141,9 +143,11 @@ func TestSpeculateReportsTheStructCountItsEncodeWouldWrite(t *testing.T) {
 	// struct past the cap it is refused, with and without a parked struct,
 	// whose gap is one more struct, a skip.
 	const stored = int(maxV2Items) - 4
-	doc := New(WithClientID(1))
-	require.NoError(t, doc.ApplyUpdate(gcRunUpdate(13, stored)))
-	require.Equal(t, stored, doc.StructCount())
+	full := map[bool]*Doc{false: New(WithClientID(1)), true: New(WithClientID(1))}
+	for _, doc := range full {
+		require.NoError(t, doc.ApplyUpdate(gcRunUpdate(13, stored)))
+	}
+	require.NoError(t, full[true].ApplyUpdate(gcStructUpdate(13, uint64(stored)+10, 1)))
 	for _, tc := range []struct {
 		name   string
 		parked bool
@@ -156,10 +160,11 @@ func TestSpeculateReportsTheStructCountItsEncodeWouldWrite(t *testing.T) {
 		{"one past the cap with a parked struct", true, 3, int(maxV2Items) + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.parked && doc.PendingStats().Items == 0 {
-				require.NoError(t, doc.ApplyUpdate(gcStructUpdate(13, uint64(stored)+10, 1)))
-				require.Equal(t, 1, doc.PendingStats().Items)
+			t.Parallel()
+			if raceEnabled && !tc.parked {
+				t.Skip("the race detector makes a million structs slow; the parked ones reach the same cap")
 			}
+			doc := full[tc.parked]
 			count, encoded := speculateCountingStructs(t, doc, insertsAtStart(tc.writes))
 			require.Equal(t, tc.want, count)
 			require.Equal(t, v1StructCount(t, encoded), count)
@@ -169,11 +174,12 @@ func TestSpeculateReportsTheStructCountItsEncodeWouldWrite(t *testing.T) {
 			} else {
 				require.NoError(t, err, "the decode takes the cap")
 			}
+			require.Equal(t, stored, doc.StructCount())
 		})
 	}
-	require.Equal(t, stored, doc.StructCount())
 
 	t.Run("not reported when fn fails", func(t *testing.T) {
+		t.Parallel()
 		doc := newSpeculativeFixture()
 		reported := false
 		_, err := doc.Speculate(speculativeClient, nil, func(*Transaction) error { return ErrInvalidUpdate },

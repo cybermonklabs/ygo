@@ -7,6 +7,9 @@ import "sort"
 // This structure enables O(log n) lookup by ID via binary search and O(1) append.
 type StructStore struct {
 	clients map[ClientID][]*Item
+	// appended counts every Append, those that a rollback takes back included,
+	// so a store with the same count has the same clocks (messageOrder).
+	appended uint64
 
 	// pending holds items whose Origin / OriginRight / Parent references
 	// clocks not yet integrated, and items that form a same-client clock
@@ -120,6 +123,9 @@ func (h pendingMoveHeap) heapify() {
 // park time. A retry is worth attempting when the store's current
 // clock for any client in `missing` has advanced past its recorded value.
 type pendingUpdate struct {
+	// unread is the guarded queue that this is a view of, until something reads
+	// its structs: most applies only ask how many it holds.
+	unread *guardedQueue
 	// items are appended, or emptied in place (nil) when a merge drops them,
 	// so a transaction can record its park as a view of this queue.
 	items []*Item
@@ -159,6 +165,7 @@ func newStructStore() *StructStore {
 // Append adds item to the store. Items must be appended in Clock order per client.
 func (s *StructStore) Append(item *Item) {
 	s.clients[item.ID.Client] = append(s.clients[item.ID.Client], item)
+	s.appended++
 	s.noteAppend(item)
 }
 
@@ -218,12 +225,29 @@ func (s *StructStore) shrinkPendingDsClients() {
 	s.pendingDs.clients, s.pendingDsClientsPeak = fresh, n
 }
 
+// deletesReady reports whether the structs of client reach its lowest parked range.
+func (s *StructStore) deletesReady(client ClientID) bool {
+	ranges := s.pendingDs.clients[client]
+	return len(ranges) > 0 && s.NextClock(client) > ranges[0].Clock
+}
+
+// anyDeletesReady reports whether takeReadyDeletes has any to take.
+func (s *StructStore) anyDeletesReady() bool {
+	for client := range s.pendingDsMoved {
+		if s.deletesReady(client) {
+			return true
+		}
+	}
+	return false
+}
+
 // takeReadyDeletes removes and returns the parked ranges of clients whose new
 // structs reach their lowest range, the only ones that can apply.
 func (s *StructStore) takeReadyDeletes() DeleteSet {
 	var ready DeleteSet
 	for client := range s.pendingDsMoved {
-		if ranges := s.pendingDs.clients[client]; len(ranges) > 0 && s.NextClock(client) > ranges[0].Clock {
+		if s.deletesReady(client) {
+			ranges := s.pendingDs.clients[client]
 			if ready.clients == nil {
 				ready = newDeleteSet()
 			}
@@ -325,6 +349,20 @@ func (s *StructStore) getItemCleanStart(txn *Transaction, id ID) *Item {
 	// Split so the right half starts exactly at id.Clock.
 	splitAt := id.Clock - item.ID.Clock
 	return splitItem(txn, item, splitAt)
+}
+
+// splitsAt is the most that a split just before clock can count (ApplyBudget.Split):
+// nothing where a struct begins there. It takes a text that is not ASCII as cut inside
+// a surrogate pair, since the exact answer reads the text up to clock.
+func (s *StructStore) splitsAt(client ClientID, clock uint64) int {
+	item := s.Find(ID{Client: client, Clock: clock})
+	if item == nil || item.ID.Clock >= clock || item.isGCOrphan() {
+		return 0
+	}
+	if text, ok := item.Content.(*ContentString); ok && len(text.Str) > text.utf16Len {
+		return 1 + len(text.Str)/bytesOfASplit
+	}
+	return 1
 }
 
 // addPendingMove records a ContentMove whose target was not resolvable at

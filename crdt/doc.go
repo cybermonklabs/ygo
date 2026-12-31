@@ -329,6 +329,10 @@ type ApplyBudget struct {
 	// loaded, which reads as "crdt: invalid update" on the next load and
 	// not as a refusal of the update that caused it.
 	//
+	// A split inside a surrogate pair writes both halves of its text anew,
+	// with U+FFFD at the cut. It counts as one more for each 128 bytes of
+	// that text, once it is made, so the last one can pass the budget.
+	//
 	// It is read where the split is made and not where Structs and Bytes
 	// are read (countSplit), because most splits are made after that point:
 	// the delete set runs after it, and the splits of a delete-only update
@@ -347,6 +351,17 @@ type ApplyBudget struct {
 	// apply may add by cutting, its drain included, and Structs is what it
 	// may add by carrying. Together they bound what one apply adds to the
 	// document; without the drain's splits in Split, neither does.
+	//
+	// Parked deletions never pass Split. Before a drain applies those that it
+	// finds ready, it adds up what their splits could count at most. Where
+	// that is more than Split has left, the ones that would split a struct
+	// are given up: they wait no longer and delete nothing. The sum takes
+	// each split of a text that is not ASCII as one inside a surrogate pair,
+	// so deletions in such a text can be given up although their splits would
+	// have kept to Split. An update that
+	// SetJudgedOrigins leaves out has no budget of its own, so for its
+	// parked deletions the callback is asked with an origin of an
+	// unexported type.
 	//
 	// Passing Split in the drain does not refuse the update. The drain is
 	// taken back, the parked structs stay parked whole, and the apply that
@@ -368,6 +383,18 @@ type ApplyBudget struct {
 	// an apply that parks nothing never calls it. Nil lets every client
 	// park, as before.
 	MayParkDeletes func(ClientID) bool
+	// GivenUp, when set, is told the clocks of the parked deletions that a drain
+	// gave up (Split), by client and in order. The map is its own copy. It runs
+	// under the document's write lock, after the deletions that the drain kept,
+	// and must not call the document.
+	GivenUp func(map[ClientID][]ClockRange)
+	// HeldMessages, when set, is asked where a guarded landing of everything
+	// that is ready passes the budget. It names the messages that then land one
+	// at a time, each with a budget of its own, as HeldMessagesError.Messages
+	// does. So only the message that passes it alone is refused. Where it is nil
+	// or names nothing of the landing, all that was ready is refused. It runs
+	// under the document's write lock and must not call the document.
+	HeldMessages func() []GuardedMessage
 	// Integrated, when set, is called once for the apply, after it has
 	// integrated the update and the document's apply check, if any, has
 	// passed it, and before the commit's observers run: the types'
@@ -394,12 +421,13 @@ type ApplyBudget struct {
 // forms) begins, the document calls budget with the apply's origin, and the
 // apply may decode at most ApplyBudget.Decoded values, integrate at most
 // ApplyBudget.Structs structs of its own, take at most ApplyBudget.Bytes
-// bytes of content and make at most ApplyBudget.Split structs by splitting
-// items the document already held; a field below zero leaves that one apply
-// unbounded in that measure. The owner sizes each update's allowance by what
-// it can see of the update before applying it - its length, the peer it came
-// from, what the document holds already (StructCount) - keyed by the origin
-// it applies it with, as the scan budget is (WithIntegrateScanBudget).
+// bytes of content and split items the document already held for at most
+// ApplyBudget.Split, which counts a split by what it writes; a field below zero
+// leaves that one apply unbounded in that measure. The owner sizes each
+// update's allowance by what it can see of the update before applying it - its
+// length, the peer it came from, what the document holds already (StructCount) -
+// keyed by the origin it applies it with, as the scan budget is
+// (WithIntegrateScanBudget).
 //
 // An update that passes its allowance is refused with ErrApplyBudget, and like
 // every remote update a bounded document refuses it leaves the document as it
@@ -476,9 +504,10 @@ type ApplyReport struct {
 	// carries, for a struct that parked as for one that integrated, and
 	// nothing for a deleted span (applyTally.integrated).
 	Bytes int
-	// Split is the structs this apply made by splitting items the document
-	// already held, the count ApplyBudget.Split bounds, the splits of its
-	// drain of the pending queue included (countSplit).
+	// Split is what this apply's splits of items the document already held
+	// count, as ApplyBudget.Split bounds them: at least one for each struct
+	// they made, and more for one inside a surrogate pair. The splits of its
+	// drain of the pending queue are included (countSplit).
 	//
 	// A drain whose splits passed ApplyBudget.Split is taken back while
 	// the apply stands, and its splits stay counted here though the
@@ -945,9 +974,17 @@ type Doc struct {
 	guardedParking   bool
 	guarded          *guardedQueue
 	guardedObservers int
+	guardedProgress  uint64
 	onGuardedRefused func([]ID, error)
+	stagedReplay     func(origin any) []OwedPart
+	guardedRetry     func(origin any, progress uint64) bool
+	refusalNote      func(view *ApplyView, items []ID, cause error)
 	onGuardedCommit  []updateSub
 	commitNote       func(txn *Transaction, view *ApplyView) any
+	keepCommitFacts  bool
+	deleteOwners     func(origin any) []DeleteOwner
+	beforeDeletes    func(v *ApplyView, step DeleteStep) any
+	afterDeletes     func(v *ApplyView, step DeleteStep) any
 	applying         *applyTally
 	// discardRefusedDrain is SetDiscardRefusedDrain's setting, and parkedBy
 	// and parkedDsBy, kept only while it is on, the origin of the apply that
@@ -1658,7 +1695,8 @@ func callAll[T any](xs []T, fn func(T)) {
 // OnUpdate is called for, and every commit that parked something without
 // changing the document (an empty update beside its parked one, though
 // OnUpdate is not called for it). A commit that changes nothing and parks
-// nothing is not logged, as OnUpdate is not called for it. A commit whose
+// nothing is not logged, as OnUpdate is not called for it, unless it is one that
+// only tells of an owed part (SetStagedReplay). A commit whose
 // observer events could not be built changes the document with no observer
 // phase, so OnUpdate is not called for it either: it is logged, marked
 // unobserved (LoggedUpdate.Unobserved). A remote apply rolled back or refused
@@ -1699,7 +1737,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 	if state := txn.boundedApply; state != nil {
 		discarded = state.discardedStructs > 0 || state.discardedRanges > 0
 	}
-	logged := len(d.updateLogs) > 0 && (changed || parked != nil || guarded != nil || discarded)
+	logged := len(d.updateLogs) > 0 && (changed || parked != nil || guarded != nil || discarded || txn.frame.settles())
 	landing, isLanding := txn.Origin.(*GuardedLanding)
 	isLanding = isLanding && landing != nil
 	var encoded []byte
@@ -1717,7 +1755,7 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 		landing.Update = update
 	}
 	var note any
-	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0) {
+	if d.commitNote != nil && (changed || hasNewlyParked(d.store) || discarded || len(txn.newlyGuarded()) > 0 || len(txn.stepsSoFar()) > 0 || txn.frame.settles()) {
 		note, notePanic = d.noteCommit(txn)
 	}
 	if len(d.updateLogs) > 0 {
@@ -1753,6 +1791,9 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 				}
 			}
 		}()
+		// A transaction that never reached finishTransactionLocked, the format
+		// cleanup's or one whose fn panicked, still holds its deletions whole.
+		txn.facts().takeDeletes(txn)
 		phase2, firePanic = buildPhase2(d, txn)
 	}()
 	cleanup = !panicking && built == nil && d.prepareRemoteCleanup(txn)
@@ -1770,6 +1811,11 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 			built = notePanic
 		}
 	}()
+	// An observer that keeps the *Transaction must not keep what it deleted.
+	txn.frame = nil
+	if x := txn.extras; x != nil {
+		x.facts, x.bisected, x.deleteSteps = commitFacts{}, bisectedText{}, nil
+	}
 	if built == nil && !panicking {
 		built = firePanic
 	}
@@ -1820,6 +1866,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		// (the squashRuns target).
 		changed: make(map[*abstractType]changedType, 4),
 		ctx:     ctx,
+		extras:  d.newTransactionExtras(),
 	}
 
 	defer func() {
@@ -1842,6 +1889,9 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		if checked := checkPanicOf(txn); checked != nil && r == nil {
 			r = checked
 		}
+		if x := txn.extras; x != nil && x.stepPanic != nil && r == nil {
+			r = x.stepPanic
+		}
 		// The report of a remote apply that committed, after the commit's own
 		// work and under the lock the apply held, so the structs it reports are
 		// the ones the document is left holding and a panicking callback cannot
@@ -1861,6 +1911,15 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 			// A panic from the event build or commit note is raised after
 			// unlocking, like a panic in fn.
 			r = built
+		}
+		// Under the lock, so that no apply is admitted between a landing's
+		// refusal and its note, and past the last point the refusal could be
+		// taken back.
+		if x := txn.extras; x != nil {
+			if noted := d.noteRefusals(x.guardedRefusals); noted != nil && r == nil {
+				r = noted
+			}
+			txn.extras = nil
 		}
 
 		// The document's park record drops this transaction's views of the queue.
@@ -1882,7 +1941,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 		txn.done = true
 		d.mu.Unlock()
 		if watchGuarded {
-			defer d.afterGuardedObservers()
+			defer d.afterGuardedObservers(orig)
 		}
 
 		// The owner's callback for a remote apply that committed, before any
@@ -1922,6 +1981,7 @@ func (d *Doc) transactInternal(ctx context.Context, fn func(*Transaction) error,
 }
 
 func finishTransactionLocked(txn *Transaction) {
+	txn.facts().takeDeletes(txn)
 	rearbitrateMoves(txn)
 	txn.afterState = txn.doc.store.StateVector()
 
@@ -2348,6 +2408,10 @@ func (d *Doc) Destroy() {
 	d.store = newStructStore()
 	d.guarded = nil
 	d.onGuardedRefused = nil
+	d.stagedReplay = nil
+	d.guardedRetry = nil
+	d.refusalNote = nil
+	d.deleteOwners, d.beforeDeletes, d.afterDeletes = nil, nil, nil
 	d.linkMu.Lock()
 	d.item, d.parent, d.detached = nil, nil, true
 	d.linkMu.Unlock()

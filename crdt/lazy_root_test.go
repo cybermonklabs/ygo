@@ -464,6 +464,7 @@ func lazyRandomOp(r *rand.Rand, txn *Transaction) {
 // emitted, as connected peers do, and must all converge and reload
 // identically.
 func TestLazyRoot_Shuffled(t *testing.T) {
+	t.Parallel()
 	first := 0
 	if v, err := strconv.Atoi(os.Getenv("FUZZ_SEED")); err == nil {
 		first = v
