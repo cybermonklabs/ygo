@@ -204,10 +204,12 @@ var ErrParkedDeleteRefused = fmt.Errorf("%w: it would park a deletion under a cl
 // an allowance of its own, the bound again; a drain that would pass it is taken
 // back and the queue parked again as it was, while the update stands, and the
 // queue is drained again once an apply brings a clock it waits on further
-// (apply_rollback.go). Such a document refuses a remote update carrying a
-// subdocument or a move. Zero or negative, the default, sets no bound. Local
-// transactions are never bounded: their inserts name both neighbours. A budget
-// (WithIntegrateScanBudget) takes the bound's place while it is set.
+// (apply_rollback.go). A guarded landing (SetGuardedParking) that passes the
+// bound is refused for good, as WithIntegrateScanBudget says. Such a document
+// refuses a remote update carrying a subdocument or a move. Zero or negative,
+// the default, sets no bound. Local transactions are never bounded: their
+// inserts name both neighbours. A budget (WithIntegrateScanBudget) takes the
+// bound's place while it is set.
 func WithMaxIntegrateScan(n int) DocOption {
 	return func(d *Doc) { d.maxIntegrateScan = n }
 }
@@ -236,7 +238,11 @@ func (d *Doc) SetMaxIntegrateScan(n int) {
 // WithMaxIntegrateScan; a drain whose scans would pass what the update left of
 // it is taken back and the queue parked again as it was, while the update
 // stands, and the queue is drained again once an apply brings a clock it waits
-// on further (apply_rollback.go).
+// on further (apply_rollback.go). A guarded landing (SetGuardedParking) is an
+// apply with an allowance of its own, and one that passes it is refused for
+// good, as one past its ApplyBudget is: all that was ready, whoever sent it,
+// unless ApplyBudget.HeldMessages divides it. Only OnGuardedRefused and
+// SetGuardedRefusalNote tell of it.
 //
 // An owner keeping an account of scans learns what each apply cost from
 // Transaction.IntegrateScanned in an OnAfterTransaction observer when the
@@ -331,7 +337,9 @@ type ApplyBudget struct {
 	//
 	// A split inside a surrogate pair writes both halves of its text anew,
 	// with U+FFFD at the cut. It counts as one more for each 128 bytes of
-	// that text, once it is made, so the last one can pass the budget.
+	// that text, once it is made, so the last one can pass the budget. So
+	// does a split for each 512 structs of the item's client that come after
+	// the item, since its right half takes a place in their list.
 	//
 	// It is read where the split is made and not where Structs and Bytes
 	// are read (countSplit), because most splits are made after that point:
@@ -389,11 +397,13 @@ type ApplyBudget struct {
 	// and must not call the document.
 	GivenUp func(map[ClientID][]ClockRange)
 	// HeldMessages, when set, is asked where a guarded landing of everything
-	// that is ready passes the budget. It names the messages that then land one
-	// at a time, each with a budget of its own, as HeldMessagesError.Messages
-	// does. So only the message that passes it alone is refused. Where it is nil
-	// or names nothing of the landing, all that was ready is refused. It runs
-	// under the document's write lock and must not call the document.
+	// that is ready passes the budget or the document's scan bound or budget
+	// (WithMaxIntegrateScan, WithIntegrateScanBudget). It names the messages
+	// that then land one at a time, each with budgets of its own, as
+	// HeldMessagesError.Messages does. So only the message that passes one alone
+	// is refused. Where it is nil or names nothing of the landing, all that was
+	// ready is refused, whoever sent it. It runs under the document's write lock
+	// and must not call the document.
 	HeldMessages func() []GuardedMessage
 	// Integrated, when set, is called once for the apply, after it has
 	// integrated the update and the document's apply check, if any, has
@@ -506,8 +516,9 @@ type ApplyReport struct {
 	Bytes int
 	// Split is what this apply's splits of items the document already held
 	// count, as ApplyBudget.Split bounds them: at least one for each struct
-	// they made, and more for one inside a surrogate pair. The splits of its
-	// drain of the pending queue are included (countSplit).
+	// they made, and more for one inside a surrogate pair or before many
+	// structs of its client. The splits of its drain of the pending queue are
+	// included (countSplit).
 	//
 	// A drain whose splits passed ApplyBudget.Split is taken back while
 	// the apply stands, and its splits stay counted here though the

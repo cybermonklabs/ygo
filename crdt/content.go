@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/reearth/ygo/encoding"
@@ -63,25 +64,36 @@ const replacementChar = "�"
 // to the replacement character. The 2-unit character becomes two 1-unit
 // replacement chars, so left has exactly `offset` units and right the rest.
 // Verified against yjs@13.6.30; see TestUnit_YText_Insert_MidSurrogate_MatchesYjs.
-func splitUTF16(s string, offset int) (left, right string) {
-	u16 := 0
-	for i, r := range s {
-		if u16 == offset {
-			return s[:i], s[i:]
-		}
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if u16+w > offset {
-			// offset bisects this supplementary rune (w == 2, u16 == offset-1).
-			runeBytes := utf8.RuneLen(r)
-			return s[:i] + replacementChar, replacementChar + s[i+runeBytes:]
-		}
-		u16 += w
+//
+// It counts from the nearer end of s, whose length in code units is length. So the
+// cuts of one text read each byte of it a logarithmic number of times in all,
+// whatever their order.
+func splitUTF16(s string, offset, length int) (left, right string) {
+	if offset >= length {
+		return s, ""
 	}
-	// offset >= utf16Len(s): everything is on the left.
-	return s, ""
+	if len(s) == length { // each code unit is one byte
+		return s[:offset], s[offset:]
+	}
+	at, units := 0, 0
+	if offset <= length/2 {
+		for units < offset {
+			r, size := utf8.DecodeRuneInString(s[at:])
+			at, units = at+size, units+utf16.RuneLen(r)
+		}
+		if units > offset { // offset bisects the supplementary rune before at
+			return s[:at-utf8.UTFMax] + replacementChar, replacementChar + s[at:]
+		}
+		return s[:at], s[at:]
+	}
+	for at, units = len(s), length; units > offset; {
+		r, size := utf8.DecodeLastRuneInString(s[:at])
+		at, units = at-size, units-utf16.RuneLen(r)
+	}
+	if units < offset { // offset bisects the supplementary rune after at
+		return s[:at] + replacementChar, replacementChar + s[at+utf8.UTFMax:]
+	}
+	return s[:at], s[at:]
 }
 
 // ContentDeleted is a tombstone. It replaces real content when an item is
@@ -144,7 +156,7 @@ func (c *ContentString) Splice(offset uint64) Content {
 		panic("crdt: ContentString splice offset out of bounds")
 	}
 	n := int(offset)
-	left, right := splitUTF16(c.Str, n)
+	left, right := splitUTF16(c.Str, n, c.utf16Len)
 	whole := len(c.Str)
 	half := &ContentString{Str: right, utf16Len: c.utf16Len - n, slack: c.slack}
 	c.Str, c.utf16Len = left, n

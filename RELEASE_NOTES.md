@@ -1,3 +1,30 @@
+## v1.55.1-legion.39
+
+This fork release is v1.55.1-legion.38 with a bound on more of what one update can
+make a document do. No wire format changes.
+
+### A split reads the nearer part of its text
+
+A split of a text finds its place by counting UTF-16 code units. It counts from the
+nearer end now, so all splits of one text together read each byte of it only a
+logarithmic number of times, whatever their order. What a split gives is the same,
+also inside a surrogate pair.
+
+### `ApplyBudget.Split` counts the structs that a split moves
+
+A document keeps each client's structs in one list, and a split puts its right half
+into that list. The split counts as one more for each 512 structs that come after it
+there. An owner whose budget is close to what its updates need must raise it. Parked
+deletions that an update releases are given up by the same count.
+
+### A landing past its scan budget is refused for good
+
+A guarded message whose landing passes the allowance of `WithIntegrateScanBudget` is
+refused and reported to `Doc.OnGuardedRefused`, as one past its `ApplyBudget` is. It
+stayed in the queue before. The bound of `WithMaxIntegrateScan` does the same. A
+landing offers everything that is ready, and all of it is refused, whoever sent it,
+unless `ApplyBudget.HeldMessages` names the messages that then land one at a time.
+
 ## v1.55.1-legion.38
 
 This fork release is v1.55.1-legion.37 with staged replay and fixes to the guarded

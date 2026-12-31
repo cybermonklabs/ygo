@@ -353,16 +353,20 @@ func (s *StructStore) getItemCleanStart(txn *Transaction, id ID) *Item {
 
 // splitsAt is the most that a split just before clock can count (ApplyBudget.Split):
 // nothing where a struct begins there. It takes a text that is not ASCII as cut inside
-// a surrogate pair, since the exact answer reads the text up to clock.
-func (s *StructStore) splitsAt(client ClientID, clock uint64) int {
+// a surrogate pair, since the exact answer reads the text up to clock. made is how many
+// splits can come before this one, each of which can add a struct for it to move.
+func (s *StructStore) splitsAt(client ClientID, clock uint64, made int) int {
 	item := s.Find(ID{Client: client, Clock: clock})
 	if item == nil || item.ID.Clock >= clock || item.isGCOrphan() {
 		return 0
 	}
+	items := s.clients[client]
+	at, _ := indexOfItem(items, item)
+	count := 1 + (len(items)-at-1+made)/structsOfASplit
 	if text, ok := item.Content.(*ContentString); ok && len(text.Str) > text.utf16Len {
-		return 1 + len(text.Str)/bytesOfASplit
+		count += len(text.Str) / bytesOfASplit
 	}
-	return 1
+	return count
 }
 
 // addPendingMove records a ContentMove whose target was not resolvable at
@@ -550,8 +554,9 @@ func (s *StructStore) NextClock(client ClientID) uint64 {
 }
 
 // insertItem inserts item into the per-client slice at the correct clock position.
-// Used when splitting an existing item to register the right half.
-func (s *StructStore) insertItem(item *Item) {
+// Used when splitting an existing item to register the right half. It returns how many
+// structs it moved to make room.
+func (s *StructStore) insertItem(item *Item) (moved int) {
 	items := s.clients[item.ID.Client]
 	pos := sort.Search(len(items), func(i int) bool {
 		return items[i].ID.Clock >= item.ID.Clock
@@ -560,6 +565,7 @@ func (s *StructStore) insertItem(item *Item) {
 	copy(items[pos+1:], items[pos:])
 	items[pos] = item
 	s.clients[item.ID.Client] = items
+	return len(items) - pos - 1
 }
 
 // IterateFrom calls fn for every Item whose ID is not yet in sv,

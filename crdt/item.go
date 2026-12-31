@@ -717,7 +717,7 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 		right.Right.Left = right
 	}
 	item.Right = right
-	txn.doc.store.insertItem(right)
+	txn.doc.tally().movedAside(txn.doc.store.insertItem(right))
 	if unsplit != nil {
 		j.speculation.splits = append(j.speculation.splits, splitUndo{item, right, unsplit})
 	}

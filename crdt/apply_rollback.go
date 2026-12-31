@@ -1856,8 +1856,12 @@ func countSplit(txn *Transaction) {
 	}
 }
 
-// bytesOfASplit is how many bytes that a cut writes anew count as one split.
-const bytesOfASplit = 128
+// bytesOfASplit is how many bytes that a cut writes anew count as one split, and
+// structsOfASplit how many structs that it moves in its client's list.
+const (
+	bytesOfASplit   = 128
+	structsOfASplit = 512
+)
 
 // wroteAnew counts what a cut inside a surrogate pair wrote (ApplyBudget.Split). It
 // refuses nothing, since the cut is made. The next one is refused if this passed the
@@ -1865,6 +1869,14 @@ const bytesOfASplit = 128
 func (t *applyTally) wroteAnew(bytes int) {
 	if t != nil {
 		t.split += bytes / bytesOfASplit
+	}
+}
+
+// movedAside counts the structs that a split moved to put its right half into the
+// client's list, and refuses nothing, as wroteAnew does.
+func (t *applyTally) movedAside(structs int) {
+	if t != nil {
+		t.split += structs / structsOfASplit
 	}
 }
 

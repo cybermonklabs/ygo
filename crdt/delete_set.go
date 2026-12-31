@@ -290,17 +290,25 @@ func (txn *Transaction) parkedDeleteBudget(counted int) ApplyBudget {
 // the same updates one by one, in the same order and with the same owners, keeps the
 // same text, also where some of them hold the deletions that landed.
 func (steps *ownedDeletes) giveUpSplits(store *StructStore, allowed int) (count int, givenUp DeleteSet) {
-	for _, part := range steps.parts {
+	// A part cuts from the front, so what a split moves can only be more by the
+	// splits of the parts before it.
+	made := 0
+	for i, part := range steps.parts {
+		if i > 0 {
+			for _, ranges := range steps.parts[i-1].clients {
+				made += 2 * len(ranges)
+			}
+		}
 		for client, ranges := range part.clients {
 			for _, r := range ranges {
-				count += store.splitsAt(client, r.Clock)
+				count += store.splitsAt(client, r.Clock, made)
 			}
 		}
 	}
 	// Where a range of one part ends and another's begins is one split, counted above.
 	for client, ranges := range steps.whole.clients {
 		for _, r := range ranges {
-			count += store.splitsAt(client, r.Clock+r.Len)
+			count += store.splitsAt(client, r.Clock+r.Len, made)
 		}
 	}
 	if count <= allowed {
@@ -312,7 +320,7 @@ func (steps *ownedDeletes) giveUpSplits(store *StructStore, allowed int) (count 
 		for client, ranges := range part.clients {
 			var kept []DeleteRange // the journal of the apply can hold ranges
 			for _, r := range ranges {
-				if store.splitsAt(client, r.Clock)+store.splitsAt(client, r.Clock+r.Len) > 0 {
+				if store.splitsAt(client, r.Clock, 0)+store.splitsAt(client, r.Clock+r.Len, 0) > 0 {
 					givenUp.clients[client] = append(givenUp.clients[client], r)
 				} else {
 					kept = append(kept, r)

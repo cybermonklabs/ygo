@@ -319,48 +319,58 @@ func (b *bisectedText) takeBack(store *StructStore, tally *applyTally, kept int,
 		return cmp.Or(cmp.Compare(a.Client, b.Client), cmp.Compare(a.Clock, b.Clock))
 	})
 	for at := 0; at < len(since); {
-		id := since[at]
-		items := store.clients[id.Client]
-		first := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= id.Clock })
-		if first == len(items) || items[first].ID != id {
-			at++ // the rollback dropped the text itself
-			continue
-		}
-		left := items[first-1]
-		next := left.Right
-		last := left.Content.(*ContentString).Str
-		var whole strings.Builder
-		parts := structLen(left, 0, false)
-		end := first
-		for ; at < len(since) && end < len(items) && items[end].ID == since[at]; at, end = at+1, end+1 {
-			half := items[end]
-			parts += structLen(half, 0, false)
-			whole.WriteString(last[:len(last)-len(replacementChar)])
-			whole.WriteString(b.chars[since[at]])
-			last = half.Content.(*ContentString).Str[len(replacementChar):]
-			if half.ParentSub != nil && half.Parent != nil && half.Parent.itemMap[*half.ParentSub] == half {
-				half.Parent.itemMap[*half.ParentSub] = left
+		client := since[at].Client
+		items := store.clients[client]
+		n, read := 0, 0 // items[:n] stays, and items[read:] is still to be read
+		for at < len(since) && since[at].Client == client {
+			id := since[at]
+			first := read + sort.Search(len(items)-read, func(i int) bool { return items[read+i].ID.Clock >= id.Clock })
+			if first == len(items) || items[first].ID != id {
+				at++ // the rollback dropped the text itself
+				continue
 			}
-			next = half.Right
-			half.Left, half.Right = nil, nil
+			if read == 0 {
+				n = first
+			} else {
+				n += copy(items[n:], items[read:first])
+			}
+			left := items[n-1]
+			next := left.Right
+			last := left.Content.(*ContentString).Str
+			var whole strings.Builder
+			parts := structLen(left, 0, false)
+			read = first
+			for ; at < len(since) && read < len(items) && items[read].ID == since[at]; at, read = at+1, read+1 {
+				half := items[read]
+				parts += structLen(half, 0, false)
+				whole.WriteString(last[:len(last)-len(replacementChar)])
+				whole.WriteString(b.chars[since[at]])
+				last = half.Content.(*ContentString).Str[len(replacementChar):]
+				if half.ParentSub != nil && half.Parent != nil && half.Parent.itemMap[*half.ParentSub] == half {
+					half.Parent.itemMap[*half.ParentSub] = left
+				}
+				next = half.Right
+				half.Left, half.Right = nil, nil
+			}
+			whole.WriteString(last)
+			left.Content = NewContentString(whole.String())
+			tally.rejoined(left, parts, read-first)
+			left.Right = next
+			if next != nil {
+				next.Left = left
+			}
+			if left.Parent != nil {
+				touched[left.Parent] = struct{}{}
+			}
 		}
-		whole.WriteString(last)
-		left.Content = NewContentString(whole.String())
-		tally.rejoined(left, parts, end-first)
-		left.Right = next
-		if next != nil {
-			next.Left = left
+		if read > 0 {
+			n += copy(items[n:], items[read:])
+			clear(items[n:])
+			store.clients[client] = shrunkStructs(items[:n])
 		}
-		if left.Parent != nil {
-			touched[left.Parent] = struct{}{}
-		}
-		store.clients[id.Client] = slices.Delete(items, first, end)
 	}
-	for i, id := range since {
+	for _, id := range since {
 		delete(b.chars, id)
-		if items := store.clients[id.Client]; len(items) > 0 && (i == 0 || since[i-1].Client != id.Client) {
-			store.clients[id.Client] = shrunkStructs(items)
-		}
 	}
 	b.order = b.order[:kept]
 }
