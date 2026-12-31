@@ -442,8 +442,8 @@ func formattedRuns(runs int) (update []byte, structs int) {
 	return EncodeStateAsUpdateV1(writer, nil), writer.StructCount()
 }
 
-// What a judged apply keeps of each struct for its check, for the commit note and
-// for a replay in stages decides how much a large update holds at its peak.
+// It counts every allocation of an apply, freed or not, since a test cannot read
+// the peak that these lists of each struct raise.
 func TestUnit_ApplyCheck_ALargeUpdateKeepsLittleOfEachStruct(t *testing.T) {
 	update, structs := formattedRuns(1 << 13)
 	allocatedWith := func(set func(*Doc)) int64 {

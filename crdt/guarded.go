@@ -224,6 +224,10 @@ func isGuardedCommitOrigin(origin any) bool {
 // after the queueing transaction's observers. An incomplete group stays
 // guarded. Already held structs leave as held. The update's delete set follows
 // the ordinary apply path, since deletions are not guarded.
+//
+// The stored form holds no list of allowed roots (WithAllowedRoots), so a
+// restored struct has none of its sender's: only the list of the landing that
+// integrates it holds for it.
 func (d *Doc) ApplyGuardedUpdateV1(update []byte) error {
 	structs, ds, err := decodeStructsV1(New(), update)
 	if err != nil {

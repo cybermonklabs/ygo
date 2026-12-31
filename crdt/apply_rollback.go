@@ -1533,24 +1533,36 @@ func refuseOverBudget(txn *Transaction) error {
 	return err
 }
 
+// checkLandingRoots refuses the apply when item is about to join the list of a
+// parent, or to wait with one (notePark), under a root the document's
+// allowed-roots list does not name (checkItemRoot), or under one the list of the
+// apply that parked it did not name (checkParkedRoot). Both hold for a struct
+// that the drain of the pending queue adds too, since what a list keeps out of a
+// root must stay out of it however it arrives.
+//
+// Item.integrate asks before it links the item: a drain drops the item that is
+// refused and goes on (tryIntegrateOrDrop), so nothing would take a linked one
+// out of its parent's list again.
+func checkLandingRoots(txn *Transaction, item *Item) {
+	checkParkedRoot(txn, item)
+	if t := txn.doc.tally(); t != nil {
+		t.checkItemRoot(txn.doc, item.Parent)
+	}
+}
+
 // noteIntegrated records item with txn's apply, where the apply adds a struct
 // of its update to the store (Item.integrate, integrateGroup, appendTrimmed):
-// it refuses the apply when the item lands under a root the document's
-// allowed-roots list does not name (checkItemRoot), or under one the list of
-// the apply that parked it did not name (checkParkedRoot), counts the struct
-// and its bytes against the budget, and records its client for the apply
-// check (touch).
+// it counts the struct and its bytes against the budget, and records its client
+// for the apply check (touch).
 //
 // It also shows the struct to the apply check (EachInserted) and keeps it for
-// the commit note (EachCommittedInsert), after the root checks, so that neither
-// has a struct that a root check then keeps out. A GC struct has no parent and
-// is in neither.
+// the commit note (EachCommittedInsert). A GC struct has no parent and is in
+// neither.
 //
 // A struct the drain of the pending queue adds is not the update's and is not
 // counted: refusing the update for what an earlier update parked would let
 // one sender have every later update that fills its gap refused
-// (drainParked). The root checks do run for it, since what a list keeps out
-// of a root must stay out of it however it arrives.
+// (drainParked).
 //
 // The asymmetry with notePark is the point of both: the update that brings
 // content is charged for it where it arrives, whether the content integrates
@@ -1560,11 +1572,7 @@ func refuseOverBudget(txn *Transaction) error {
 // which are structs the document gains at that moment and which nothing
 // charged at park (countSplit).
 func noteIntegrated(txn *Transaction, item *Item) {
-	checkParkedRoot(txn, item)
 	t, j := txn.doc.tally(), txn.applyJournal()
-	if t != nil {
-		t.checkItemRoot(txn.doc, item.Parent)
-	}
 	checked, facts := t != nil && j != nil && j.check != nil, txn.facts()
 	if item.Parent != nil && checked {
 		j.inserted.add(item, contentHeader(item.Content))
@@ -1607,10 +1615,11 @@ func (j *applyJournal) touch(client ClientID) {
 // its update in the pending queue instead of the store
 // (parkWithinUpdatePending), as noteIntegrated records one it integrated:
 // the item is charged against the struct and byte budget, refused when it
-// hangs under a root the document's allowed-roots list does not name, and -
-// when its parent is not resolved yet, so that no root can be read off it, or
-// when it waits in the guarded queue - made to carry that list, which authorises
-// it when the drain finally integrates it (checkParkedRoot).
+// hangs under a root the document's allowed-roots list does not name, and made
+// to carry that list, which authorises it when the drain finally integrates it
+// (checkParkedRoot). The root it hangs under now does not settle that: another
+// sender's struct can take its first clocks, and then what is left of it lands
+// where that one does, whatever parent it named.
 //
 // A parked struct is the update's whatever becomes of it. The document holds
 // it in memory from the moment it parks, returns it in its encoded state and
@@ -1622,9 +1631,8 @@ func (j *applyJournal) touch(client ClientID) {
 // byte count (noteIntegrated), so the apply that fills the gap pays nothing
 // for it (TestUnit_ApplyBudget_CountsTheStructsAnUpdateParks).
 func notePark(txn *Transaction, item *Item) {
-	checkParkedRoot(txn, item)
+	checkLandingRoots(txn, item)
 	if tally := txn.doc.tally(); tally != nil {
-		tally.checkItemRoot(txn.doc, item.Parent)
 		if j := txn.applyJournal(); !j.inDrain() {
 			tally.integrated(item)
 			j.touch(item.ID.Client)
@@ -1634,13 +1642,6 @@ func notePark(txn *Transaction, item *Item) {
 		// A guarded struct is in no encoded state (SetGuardedParking), so
 		// only an ordinary park grows the report's StateBytes.
 		noteStatePark(txn, item)
-	}
-	if item.Parent != nil && !txn.doc.guardsApply(txn) {
-		// The root is readable now and was just checked; nothing is left to
-		// decide later. A guarded struct carries the list all the same: another
-		// sender's struct can take its first clocks, and then what is left of it
-		// lands where that one does, whatever parent it named.
-		return
 	}
 	if len(item.parkedRoots) > 0 {
 		// A guarded landing re-parking an item preserves the original parking

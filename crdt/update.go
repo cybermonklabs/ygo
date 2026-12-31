@@ -2095,8 +2095,9 @@ func jsonNumbers(v any) any {
 // appendTrimmed stores an item without integrating it, dropping the prefix the
 // store already has for its client. existingEnd must be at least the item's
 // clock. It takes the transaction rather than the store so that a struct of
-// the update that enters the store this way is checked and counted like one
-// that integrates (noteIntegrated, WithApplyBudget).
+// the update that enters the store this way is counted like one that
+// integrates (noteIntegrated, WithApplyBudget). It is a GC struct, whose
+// missing parent leaves no root to check.
 func appendTrimmed(txn *Transaction, item *Item, existingEnd uint64) {
 	if offset := existingEnd - item.ID.Clock; offset > 0 {
 		item.ID.Clock += offset

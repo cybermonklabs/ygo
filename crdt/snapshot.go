@@ -458,7 +458,7 @@ func gcTypeItems(root *abstractType, contents *gcContents, state *int, s *Struct
 			if t == root {
 				return
 			}
-			child, t = t.item, t.item.Parent
+			child, t = t.item, t.collectedFrom
 		} else if ct, ok := child.Content.(*ContentType); ok && ct.Type != nil {
 			// child becomes a GC struct below, with no parent; the type keeps
 			// the one its item had, as Yjs keeps it on the replaced item.

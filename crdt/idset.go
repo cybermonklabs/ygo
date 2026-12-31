@@ -19,9 +19,11 @@ type idRanges struct {
 
 // add appends a range, merging with the trailing range when adjacent.
 func (r *idRanges) add(clock, length uint64) {
-	if n := len(r.ids); n > 0 && r.ids[n-1].Clock+r.ids[n-1].Len == clock {
-		r.ids[n-1].Len += length
-		return
+	if n := len(r.ids); n > 0 {
+		if last := &r.ids[n-1]; clock > last.Clock && clock-last.Clock == last.Len {
+			last.Len += length
+			return
+		}
 	}
 	r.sorted = false
 	r.ids = append(r.ids, IDRange{Clock: clock, Len: length})
@@ -41,10 +43,8 @@ func (r *idRanges) getIDs() []IDRange {
 		left := ids[j-1]
 		right := ids[i]
 		switch {
-		case left.Clock+left.Len >= right.Clock:
-			if end := right.Clock + right.Len; end > left.Clock+left.Len {
-				ids[j-1] = IDRange{Clock: left.Clock, Len: end - left.Clock}
-			}
+		case right.Clock-left.Clock <= left.Len: // the end of a range at the last clock overflows
+			ids[j-1].Len = max(left.Len, right.Clock-left.Clock+right.Len)
 		case left.Len == 0:
 			ids[j-1] = right
 		default:
@@ -99,8 +99,8 @@ func (s *IDSet) Has(client ClientID, clock uint64) bool {
 		return false
 	}
 	ids := r.getIDs()
-	at := sort.Search(len(ids), func(i int) bool { return ids[i].Clock+ids[i].Len > clock })
-	return at < len(ids) && ids[at].Clock <= clock
+	after := sort.Search(len(ids), func(i int) bool { return ids[i].Clock > clock })
+	return after > 0 && clock-ids[after-1].Clock < ids[after-1].Len
 }
 
 // HasID reports whether id is in the set.

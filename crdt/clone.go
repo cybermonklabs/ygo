@@ -362,6 +362,7 @@ func (c *docCloner) copyStruct(it, cp *Item, integrated bool) {
 	cp.ParentSub = it.ParentSub
 	cp.parentID = it.parentID
 	cp.redone = it.redone
+	cp.parkedRoots = it.parkedRoots
 	cp.Deleted = it.Deleted
 	cp.Content = c.copyContent(it.Content)
 	if !integrated {

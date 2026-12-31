@@ -24,14 +24,42 @@ lock is released, so the deletions that the drain kept stand. After a panic in
 
 A panic in the garbage collection or in the encode of a commit, such as one for a value
 that JSON cannot hold, kept the document locked for good. It is raised now once the lock
-is released. No observer runs for that commit. An update log holds it as `Unobserved`,
-with no update, so its reader learns that the document holds a change that it cannot
-have.
+is released. No observer and no format cleanup runs for that commit. An update log holds
+it as `Unobserved`, with no update, so its reader learns that the document holds a change
+that it cannot have.
+
+Under `Server.AnswerOnceStored`, such a commit counts as one that no store holds, so each
+answer after it is 0.
+
+### The rest of a struct that the document holds in part
+
+An update can bring a struct of which the document holds the first part already. Its rest
+goes under the parent of that part now, as in each document that reads the encoded state.
+It went under the parent that the update named before. `v1.55.1-legion.37.1` has this fix
+too.
+
+### Which allowed roots a struct that waited is checked against
+
+A document with `WithAllowedRoots` checks a struct that waited against the roots that its
+own sender may write, also where a part of it landed earlier, and in a clone of the
+document. The check comes before the struct enters a list, so a struct that is refused is
+in none.
+
+The form in which guarded structs are stored holds no such list. A struct that
+`Doc.ApplyGuardedUpdateV1` restores is checked only against the roots that hold for the
+landing that takes it in.
+
+### An `IDSet` that holds the last clock
+
+`IDSet.Has` finds an ID in a range that ends at the last clock, and `IDSet.Add` joins such a
+range with its neighbours. `Has` missed it before, and `Add` could lose it.
 
 ### Which parked deletions are given up
 
-The estimate counts the splits between the deletions of two owners, and those that the
-owners before them add. Where every deletion that has an owner is given up, the rest is
+The estimate counts each split at the place where it is made. The end of a range counted
+the splits of the parts behind it too, so deletions within the budget could be given up.
+The estimate is never higher than before, so a budget that you set keeps at least as many
+deletions. Where every deletion that has an owner is given up, the rest is
 applied as it is without owners, and is no delete step.
 
 ## v1.55.1-legion.39

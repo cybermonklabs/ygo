@@ -25,13 +25,26 @@ memory, with fixes to how parked deletions are given up. No wire format changes.
 
 - **`crdt`: a panic in the garbage collection or the encode of a commit no longer
   leaves the document locked.** It is raised once the lock is released, and an update
-  log holds the commit as `Unobserved`, with no update.
+  log holds the commit as `Unobserved`, with no update. No format cleanup follows it.
+- **`provider/websocket`: under `Server.AnswerOnceStored`, a commit whose update could
+  not be built counts as one that no store holds.** Each answer after it is 0.
+- **`crdt`: the rest of a struct that the document holds in part goes under the parent
+  of the part that it holds,** as in each document that reads its encoded state. It went
+  under the parent that the update named before. `v1.55.1-legion.37.1` has this fix too.
+- **`crdt`: a struct that waited is checked against its own sender's allowed roots,**
+  also where a part of it landed earlier, and in a clone of the document. Each struct is
+  checked before it enters a list. A struct that `Doc.ApplyGuardedUpdateV1` restores has no
+  such list.
+- **`crdt`: an `IDSet` holds a range that ends at the last clock.** `Has` did not find it,
+  and `Add` could lose it when it joined the range with another.
 - **`crdt`: a panic in `ApplyBudget.GivenUp` or `ApplyBudget.HeldMessages` loses
   nothing that waits.** One in `GivenUp` is raised once the transaction has committed.
 - **`crdt`: where all deletions of the delete owners are given up, the rest is no
   delete step.** An observer saw a step without an owner before.
-- **`crdt`: the estimate that decides which parked deletions are given up counts the
-  splits between two owners' deletions** and what earlier splits add.
+- **`crdt`: the estimate that decides which parked deletions are given up counts each
+  split where it is made.** The end of a range counted the splits of the parts behind it
+  too, so deletions within the budget could be given up. The estimate is never higher
+  than before.
 
 ## [1.55.1-legion.39] — 2026-12-31
 

@@ -24,14 +24,18 @@ type unbuiltOrigin struct{}
 // document but runs no OnUpdate observer, so the room's persistence never
 // stores it. Under AnswerOnceStored it holds back no later answer: a peer's
 // edit after it is answered once the edit's own store is done, and answered
-// 0, since the room now holds content no store holds. The control, whose
-// embedder commit's events are built and stored, has the edit answered 1.
+// 0, since the room now holds content no store holds. So is one after a commit
+// whose update cannot be built, for a value that the embedder changed after it
+// set it. The control, whose embedder commit's events are built and stored, has
+// the edit answered 1.
 func TestInteg_AnswerOnceStored_ACommitWhoseEventsCannotBeBuiltHoldsBackNoLaterAnswer(t *testing.T) {
 	for name, tc := range map[string]struct {
-		unbuilt bool
-		want    uint64
+		unbuilt     bool
+		unencodable bool
+		want        uint64
 	}{
 		"events not built":      {unbuilt: true, want: 0},
+		"update not built":      {unencodable: true, want: 0},
 		"control: events built": {unbuilt: false, want: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -47,12 +51,22 @@ func TestInteg_AnswerOnceStored_ACommitWhoseEventsCannotBeBuiltHoldsBackNoLaterA
 			editorDoc := crdt.New(crdt.WithClientID(7))
 			editor := hpDial(t, ts, "room", false, editorDoc)
 			room := <-docs
-			embedderText := room.GetText("embedder")
+			embedderText, embedderMap := room.GetText("embedder"), room.GetMap("embedder map")
 			commit := func() {
-				room.Transact(func(txn *crdt.Transaction) { embedderText.Insert(txn, 0, "e", nil) }, unbuiltOrigin{})
+				room.Transact(func(txn *crdt.Transaction) {
+					embedderText.Insert(txn, 0, "e", nil)
+					if tc.unencodable {
+						value := map[string]any{}
+						embedderMap.Set(txn, "a", value)
+						value["no update holds it"] = func() {}
+					}
+				}, unbuiltOrigin{})
 			}
 
-			if tc.unbuilt {
+			switch {
+			case tc.unencodable:
+				require.Panics(t, commit, "the commit's update was not built")
+			case tc.unbuilt:
 				var once atomic.Bool
 				t.Cleanup(seam.Set("crdt.buildPhase2", func(origin any) {
 					if _, ok := origin.(unbuiltOrigin); ok && once.CompareAndSwap(false, true) {
@@ -60,7 +74,7 @@ func TestInteg_AnswerOnceStored_ACommitWhoseEventsCannotBeBuiltHoldsBackNoLaterA
 					}
 				}))
 				require.PanicsWithValue(t, "events not built", commit, "the commit's events were not built")
-			} else {
+			default:
 				commit()
 				gate.waitStore(t)
 				gate.release <- storeVerdict{stored: true}

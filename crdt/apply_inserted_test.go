@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"fmt"
+	"iter"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -393,6 +394,41 @@ func TestUnit_ApplyView_EachInsertedStopsWhenVisitReturnsFalse(t *testing.T) {
 		rootItem(ID{Client: 10, Clock: 2}, "three", nil, NewContentString("c")),
 	), nil)
 	assert.Equal(t, []string{`10:0 string "a"`, `10:1 string "b"`}, visited)
+}
+
+func TestUnit_ApplyView_InsertedUnderWalksOneParentWhileItsCheckRuns(t *testing.T) {
+	d := New(WithClientID(7))
+	one := d.GetText("one")
+	walked := func(items iter.Seq[InsertedItem], most int) []string {
+		visited := []string{}
+		for item := range items {
+			if visited = append(visited, insertedAs(item)); len(visited) == most {
+				break
+			}
+		}
+		return visited
+	}
+	var kept iter.Seq[InsertedItem]
+	d.SetApplyCheck(func(_ any, v *ApplyView) error {
+		kept = v.InsertedUnder(one)
+		assert.Equal(t, []string{`10:0 string "a"`}, walked(kept, 1), "a walk that stops")
+		assert.Equal(t, []string{`10:0 string "a"`, `10:2 string "c"`}, walked(kept, 9), "a second walk")
+		return nil
+	})
+	notes := 0
+	d.SetCommitNote(func(_ *Transaction, v *ApplyView) any {
+		notes++
+		assert.Empty(t, walked(v.InsertedUnder(one), 9), "a commit note")
+		return nil
+	})
+	judgedApply(t, d, craftedUpdate(
+		rootItem(ID{Client: 10}, "one", nil, NewContentString("a")),
+		rootItem(ID{Client: 10, Clock: 1}, "two", nil, NewContentString("b")),
+		rootItem(ID{Client: 10, Clock: 2}, "one", nil, NewContentString("c")),
+	), nil)
+	require.Equal(t, 1, notes)
+	d.View(func(v *ApplyView) { assert.Empty(t, walked(v.InsertedUnder(one), 9), "a View callback") })
+	assert.Panics(t, func() { walked(kept, 9) }, "a walk after the check")
 }
 
 // A commit note and a View callback have a live view and no apply to judge, so

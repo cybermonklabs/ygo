@@ -554,6 +554,9 @@ func TestUnit_AllowedRoots_AParkedWriteKeepsItsOwnSendersPermissions(t *testing.
 			if got := doc.PendingStats().Items; got != 0 {
 				t.Fatalf("%d structs are still parked, want the forged one dropped", got)
 			}
+			if container := doc.store.clients[5][0].Content.(*ContentType).Type; container.start != nil || container.length != 0 {
+				t.Fatalf("the dropped write stands in its container all the same: length %d", container.length)
+			}
 
 			// The control their reviewer ran: with the container already
 			// there, the same write is refused outright, because its parent

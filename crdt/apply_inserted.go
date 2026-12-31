@@ -37,16 +37,19 @@ type InsertedItem struct {
 
 // Inserted returns the items this judged apply integrated directly under
 // parent, in integration order. Empty newly inserted types are included; old
-// items and items that only parked are not. It costs the number of items
-// integrated under parent, not the size of that parent or document. It returns
-// nil outside an apply check. The returned items and their content are read-only.
-// It makes the slice anew for each call, and InsertedUnder needs none.
+// items and items that only parked are not. It costs what InsertedUnder costs,
+// and makes its slice anew for each call. It returns nil outside an apply check.
+// The returned items and their content are read-only.
 func (v *ApplyView) Inserted(parent SharedType) []InsertedItem {
 	return slices.Collect(v.InsertedUnder(parent))
 }
 
 // InsertedUnder is what Inserted returns, one item at a time. An update can put
-// very many items under one parent.
+// very many items under one parent. The first walk of a check costs the number of
+// items the apply integrated, and each later one, for any parent, the number under
+// its parent. The sequence can be walked again. It yields nothing outside an apply
+// check. A walk that starts after the view's callback has returned panics. One that
+// started before must also end before, which nothing checks (iter.Pull).
 func (v *ApplyView) InsertedUnder(parent SharedType) iter.Seq[InsertedItem] {
 	return func(yield func(InsertedItem) bool) {
 		v.reads(parent.baseType())

@@ -1784,17 +1784,17 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 // so no goroutine sees a partly collected state and the observer events see
 // the content the GC removes. While a panic unwinds (panicking), a second
 // panic here is dropped. One in the GC or the encode drops the observer phase,
-// whose update would be missing, and logs the commit as unobserved, with no
-// update: a reader of the log must learn that the document holds more than it
-// was told. A type's failure to build its event
+// whose update would be missing, and the format cleanup, and logs the commit as
+// unobserved, with no update: a reader of the log must learn that the document
+// holds more than it was told. A type's failure to build its event
 // (a panic in its prepareFire) skips only that type's observers: the commit
 // completes, every other observer fires, and the panic is returned as built,
 // for the caller to raise after the observer phase. Otherwise a panic while
-// the events are built or the cleanup is decided is returned as built, for the caller to raise once
-// d.mu is released, with no observer phase; the GC, the encode and the update
-// logs still run, since the transaction's changes stand, and the logs mark
-// the commit unobserved (Transaction.observersDropped), as they do when a
-// second panic in building the events is dropped.
+// the events are built or the cleanup is decided is returned as built, for the
+// caller to raise once d.mu is released, with no observer phase; the GC, the
+// encode and the update logs still run, since the transaction's changes stand,
+// and the logs mark the commit unobserved (Transaction.observersDropped), as
+// they do when a second panic in building the events is dropped.
 // A panic in the commit note is also returned as built, but does not stop
 // observers or format cleanup.
 func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte), update []byte, cleanup bool, built any) {
@@ -1817,7 +1817,7 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				phase2, update = nil, nil
+				phase2, update, cleanup = nil, nil, false
 				txn.observersDropped = true
 				d.appendUpdateLogs(true, LoggedUpdate{Origin: txn.Origin, Unobserved: true})
 				if !panicking && built == nil {
