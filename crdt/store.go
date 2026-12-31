@@ -334,6 +334,20 @@ func (s *StructStore) getItemCleanStart(txn *Transaction, id ID) *Item {
 	return splitItem(txn, item, splitAt)
 }
 
+// splitsAt is the most that a split just before clock can count (ApplyBudget.Split):
+// nothing where a struct begins there. It takes a text that is not ASCII as cut inside
+// a surrogate pair, since the exact answer reads the text up to clock.
+func (s *StructStore) splitsAt(client ClientID, clock uint64) int {
+	item := s.Find(ID{Client: client, Clock: clock})
+	if item == nil || item.ID.Clock >= clock || item.isGCOrphan() {
+		return 0
+	}
+	if text, ok := item.Content.(*ContentString); ok && len(text.Str) > text.utf16Len {
+		return 1 + len(text.Str)/bytesOfASplit
+	}
+	return 1
+}
+
 // addPendingMove records a ContentMove whose target was not resolvable at
 // integration time, so it can be retried when the target's client reaches the
 // target clock. See the pendingMoves field doc.

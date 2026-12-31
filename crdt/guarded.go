@@ -268,7 +268,7 @@ type guardedQueue struct {
 	// later judged apply needs to compare overlapping parked ranges.
 	budget *pendingUpdate
 	// cut is the clients whose list is the end of a longer one. The array under it
-	// still holds the structs that have left, until the queue waits again (setWait).
+	// still holds the structs that have left, until the queue waits again (letGo).
 	cut map[ClientID]bool
 }
 
@@ -410,17 +410,24 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 	return q, added, nil
 }
 
-// setWait notes what q waits for now. That reads each struct of q, so here is also
-// where a list that was cut gets an array of its own: a copy at each landing would
-// cost the square of a long list. The old array cannot be cleared instead, since a
-// journal or a landing that is taken back may still read it.
-func (q *guardedQueue) setWait(s *StructStore) {
+// letGo gives each list that is the end of a longer one an array of its own. The old
+// array cannot be cleared instead, since a journal or a landing that is taken back may
+// still read it.
+func (q *guardedQueue) letGo() {
 	for client := range q.cut {
 		if items := q.clients[client]; len(items) > 0 {
 			q.clients[client] = slices.Clone(items)
 		}
 	}
 	q.cut = nil
+}
+
+// setWait notes what q waits for now. While messages land one by one, a copy at each
+// landing would cost the square of a long list, so the last of them lets go.
+func (q *guardedQueue) setWait(s *StructStore) {
+	if len(q.messages) == 0 {
+		q.letGo()
+	}
 	q.wait = make(StateVector)
 	for c, items := range q.clients {
 		q.addWaits(s, c, items)
@@ -451,6 +458,17 @@ func (q *guardedQueue) ready(s *StructStore) bool {
 	return false
 }
 func (q *guardedQueue) update() []byte { return encodeStructStoreV1(q.clients, newDeleteSet(), nil) }
+
+// ids is the ID of each struct in q.
+func (q *guardedQueue) ids() []ID {
+	ids := make([]ID, 0, q.count)
+	for _, items := range q.clients {
+		for _, it := range items {
+			ids = append(ids, it.ID)
+		}
+	}
+	return ids
+}
 
 func parkGuarded(txn *Transaction, items []*Item) error {
 	d := txn.doc
@@ -670,6 +688,9 @@ func (d *Doc) landReady() {
 			q.force, q.wait = false, nil
 		}
 		refused := false
+		// An attempt that used up the budget ends this transaction, so that the
+		// document is free before the list's next message uses as much.
+		goesOn := false
 		// Each round lands, or takes from q, from its unnamed structs or from
 		// the messages still to be offered, so the rounds end.
 		for {
@@ -765,6 +786,16 @@ func (d *Doc) landReady() {
 				}
 				return newContainment(pieces, d.store)
 			}
+			overBudget := errors.Is(err, ErrApplyBudget)
+			if overBudget {
+				d.guarded = q
+				if name := d.callApplyBudget(origin).HeldMessages; name != nil && message == nil && q.claim(name(), ready) {
+					q.order, goesOn = nil, true
+					break
+				}
+				// What passed the budget would pass it again.
+				origin.refusedRoots = ready.ids()
+			}
 			if dropped := pieces.refused(err, origin, message, contained); len(dropped) > 0 {
 				ids := make([]ID, 0, len(dropped))
 				for _, it := range dropped {
@@ -781,6 +812,10 @@ func (d *Doc) landReady() {
 				q.offerHeldAgain()
 				if q.count == 0 {
 					q = nil
+				}
+				if overBudget {
+					goesOn = true
+					break
 				}
 				continue
 			}
@@ -801,8 +836,11 @@ func (d *Doc) landReady() {
 		}
 		d.guarded = q
 		if q != nil {
-			q.messages, q.order = nil, nil
+			if !goesOn {
+				q.messages, q.order = nil, nil
+			}
 			q.setWait(d.store)
+			q.continueList(d.store)
 		}
 		origin.Message = nil
 		if refused {

@@ -28,6 +28,7 @@ func TestUnit_GuardedParking_WhatWaitsHoldsNothingOfWhatHasLeft(t *testing.T) {
 	waiting := craftedUpdate(append(text(), follows(ID{Client: 10, Clock: structs * size}, ID{Client: 7}, "end"))...)
 	firstHalf := messageOf("first", 10, ClockRange{0, structs / 2 * size})
 	secondHalf := messageOf("second", 10, ClockRange{structs / 2 * size, structs / 2 * size})
+	ordinary := craftedUpdate(follows(ID{Client: 30}, ID{Client: 10, Clock: structs*size - 1}, "z"))
 	refused := errors.New("refused")
 	for _, c := range []struct {
 		name   string
@@ -36,17 +37,20 @@ func TestUnit_GuardedParking_WhatWaitsHoldsNothingOfWhatHasLeft(t *testing.T) {
 		judge func(landing any) error
 		// document is what the document itself then holds of them.
 		document int64
+		// ordinary waits in the document's other queue for the same client.
+		ordinary []byte
 	}{
-		{"landed at once", landingSupply(), func(any) error { return nil }, structs * size},
-		{"landed by message", landingSupply(), askFor(nil, firstHalf, secondHalf), structs * size},
-		{"brought by another update", landingSupply(text()...), func(any) error { return nil }, structs * size},
+		{"landed at once", landingSupply(), func(any) error { return nil }, structs * size, nil},
+		{"landed by message", landingSupply(), askFor(nil, firstHalf, secondHalf), structs * size, nil},
+		{"landed by message beside an ordinary wait", landingSupply(), askFor(nil, firstHalf, secondHalf), structs * size, ordinary},
+		{"brought by another update", landingSupply(text()...), func(any) error { return nil }, structs * size, nil},
 		{"refused", landingSupply(), func(any) error {
 			ids := make([]ID, structs)
 			for i := range ids {
 				ids[i] = ID{Client: 10, Clock: uint64(i) * size}
 			}
 			return &RefusedItemsError{Items: ids, Cause: refused}
-		}, 0},
+		}, 0, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := newJudgedParkingDoc()
@@ -60,6 +64,9 @@ func TestUnit_GuardedParking_WhatWaitsHoldsNothingOfWhatHasLeft(t *testing.T) {
 			judgedApply(t, d, waiting, "page")
 			parked := int64(rv10HeapAlloc()) - int64(before)
 			require.Greater(t, parked, int64(structs*size))
+			if c.ordinary != nil {
+				judgedApply(t, d, c.ordinary, "load")
+			}
 
 			judgedApply(t, d, c.supply, "load")
 			require.Equal(t, 1, d.PendingStats().Guarded)

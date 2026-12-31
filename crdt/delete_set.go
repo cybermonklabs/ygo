@@ -224,7 +224,9 @@ func (ds *DeleteSet) orderedClients() []ClientID {
 // order Yjs re-reads its pending delete set. On a bounded document the take
 // writes into a copy of the pending deletes (ownPendingDs), which the journal
 // and the drain keep as they found them.
-func retryPendingDs(txn *Transaction) {
+//
+// counted is what the splits of the drain's earlier takes can have counted.
+func retryPendingDs(txn *Transaction, counted *int) {
 	store := txn.doc.store
 	if len(store.pendingDsMoved) > 0 {
 		ownPendingDs(txn, nil)
@@ -232,6 +234,13 @@ func retryPendingDs(txn *Transaction) {
 	ready := store.takeReadyDeletes()
 	if ready.clients == nil {
 		return
+	}
+	if budget := txn.parkedDeleteBudget(*counted); budget.Split >= 0 {
+		count, givenUp := ready.giveUpSplits(store, budget.Split)
+		*counted += count
+		if givenUp > 0 && budget.GivenUp != nil {
+			budget.GivenUp(givenUp)
+		}
 	}
 	slices.SortFunc(ready.order, func(a, b ClientID) int { return cmp.Compare(b, a) })
 	// A parked delete lands when it deletes an item, which adds to the span
@@ -245,6 +254,53 @@ func retryPendingDs(txn *Transaction) {
 	if report && deletedSpan(txn.deleteSet) != before {
 		noteDrained(txn)
 	}
+}
+
+// parkedDeleteBudget is the budget of the parked deletions that txn lands, whose
+// Split is what is left after the splits that counted, and below zero for no limit.
+func (txn *Transaction) parkedDeleteBudget(counted int) ApplyBudget {
+	d := txn.doc
+	journal, tally := txn.applyJournal(), d.tally()
+	budget := ApplyBudget{Split: -1}
+	if journal != nil && tally != nil {
+		budget, counted = tally.budget, tally.split
+	} else if d.applyBudget != nil {
+		budget = d.callApplyBudget(guardedPendingRetryOrigin{})
+	}
+	if journal != nil && journal.speculation != nil {
+		budget.GivenUp = nil // the document gets those deletions back
+	}
+	if budget.Split >= 0 {
+		budget.Split = max(budget.Split-counted, 0)
+	}
+	return budget
+}
+
+// giveUpSplits drops from ds the ranges that would split a struct, where all of them
+// together could count more than allowed splits. It returns what those it keeps can
+// count and how many it dropped. It drops all or none: so a document that loads the
+// same updates later, some of them with the deletions that landed, keeps the same
+// text.
+func (ds *DeleteSet) giveUpSplits(store *StructStore, allowed int) (count, givenUp int) {
+	splits := func(client ClientID, r DeleteRange) int {
+		return store.splitsAt(client, r.Clock) + store.splitsAt(client, r.Clock+r.Len)
+	}
+	for client, ranges := range ds.clients {
+		for _, r := range ranges {
+			count += splits(client, r)
+		}
+	}
+	if count <= allowed {
+		return count, 0
+	}
+	for client, ranges := range ds.clients {
+		// The journal of the apply can hold the same list.
+		ds.clients[client] = slices.DeleteFunc(slices.Clone(ranges), func(r DeleteRange) bool {
+			return splits(client, r) > 0
+		})
+		givenUp += len(ranges) - len(ds.clients[client])
+	}
+	return 0, givenUp
 }
 
 // applyDecodedDeleteSet parks the ranges it cannot apply only when the decode

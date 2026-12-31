@@ -1261,8 +1261,9 @@ func resolveDeferred(txn *Transaction, pending []*Item) ([]*Item, error) {
 func drainPending(txn *Transaction) error {
 	// pendingDs may be drainable even if pending items aren't — integrated
 	// items from this update might be targets of previously-parked deletes.
+	splits := 0
 	if len(txn.doc.store.pendingDs.clients) > 0 {
-		retryPendingDs(txn)
+		retryPendingDs(txn, &splits)
 	}
 
 	// Drain pending items whose dependencies have been satisfied by
@@ -1312,7 +1313,7 @@ func drainPending(txn *Transaction) error {
 		// Retry pendingDs — freshly-integrated items may now be targets
 		// of previously-parked delete entries.
 		if progressed && len(txn.doc.store.pendingDs.clients) > 0 {
-			retryPendingDs(txn)
+			retryPendingDs(txn, &splits)
 		}
 		if !progressed {
 			// No progress this pass — infinite-loop guard. Items remain parked.

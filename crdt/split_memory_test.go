@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -165,6 +166,16 @@ func TestUnit_StructStore_AListHoldsNoSlotsForStructsThatLeftIt(t *testing.T) {
 	require.Equal(t, 1, doc.StructCount())
 	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the frame that only deletes was refused")
 
+	pairs := budgetDoc(t, strings.Repeat("\U0001F600", n))
+	pairs.SetApplyBudget(func(any) ApplyBudget { return ApplyBudget{Decoded: -1, Structs: -1, Bytes: -1, Split: 100_000} })
+	fromPairToPair := clocks(1, 4, n/2)
+	for i := range fromPairToPair {
+		fromPairToPair[i].Len = 2 // a cut between two pairs would be joined like that of plain text
+	}
+	require.Error(t, ApplyUpdateV1(pairs, deleteSetUpdate(map[ClientID][]DeleteRange{1: fromPairToPair}), nil))
+	require.Equal(t, 1, pairs.StructCount())
+	require.LessOrEqual(t, cap(pairs.store.clients[1]), fewSlots, "the frame that cut surrogate pairs was refused")
+
 	doc.SetApplyBudget(nil)
 	cut := 0
 	_, err := doc.Speculate(5, [][]byte{deletion}, func(txn *Transaction) error {
@@ -175,6 +186,86 @@ func TestUnit_StructStore_AListHoldsNoSlotsForStructsThatLeftIt(t *testing.T) {
 	require.Greater(t, cut, n/2, "the deletion cut the struct while the speculation ran")
 	require.Equal(t, 1, doc.StructCount())
 	require.LessOrEqual(t, cap(doc.store.clients[9]), fewSlots, "the speculation was undone")
+}
+
+// The room that a document made for an update goes with it when it is refused, also where
+// the update waited and was refused as it landed.
+func TestUnit_ApplyCheck_ARefusedUpdateGivesItsMemoryBack(t *testing.T) {
+	const n = 10_000
+	writer := New(WithClientID(9))
+	writer.Transact(func(txn *Transaction) {
+		txn.GetMap("m").Set(txn, "kept", true)
+		for range n {
+			txn.GetXmlFragment("x").InsertElement(txn, 0, NewYXmlElement("p"))
+		}
+	})
+	base := EncodeStateAsUpdateV1(writer, nil)
+	// first holds the clock that second waits for.
+	written := func(client ClientID, change func(txn *Transaction)) (first, second []byte) {
+		d := New(WithClientID(client))
+		require.NoError(t, ApplyUpdateV1(d, base, nil))
+		sv := d.StateVector()
+		d.Transact(func(txn *Transaction) { txn.GetText("t").Insert(txn, 0, "a", nil) })
+		first, sv = EncodeStateAsUpdateV1(d, sv), d.StateVector()
+		d.Transact(change)
+		return first, EncodeStateAsUpdateV1(d, sv)
+	}
+	keysFirst, keys := written(10, func(txn *Transaction) {
+		for i := range n {
+			txn.GetMap("m").Set(txn, fmt.Sprintf("key %d", i), true)
+		}
+	})
+	attributesFirst, attributes := written(11, func(txn *Transaction) {
+		for _, element := range txn.GetXmlFragment("x").Children() {
+			element.(*YXmlElement).SetAttribute(txn, "k", "v")
+		}
+	})
+	clients := make([]*Item, n)
+	for i := range clients {
+		clients[i] = follows(ID{Client: ClientID(1000 + i)}, ID{Client: 5}, "x")
+	}
+	for _, c := range []struct {
+		name          string
+		first, update []byte
+	}{
+		{"map keys", keysFirst, keys},
+		{"attributes", attributesFirst, attributes},
+		{"clients", landingSupply(), craftedUpdate(clients...)},
+	} {
+		for _, waits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, waits %t", c.name, waits), func(t *testing.T) {
+				d := newJudgedParkingDoc()
+				d.SetMaxPendingItems(2 * n)
+				judgedApply(t, d, base, "load")
+				refusals := 0
+				d.SetApplyCheck(func(_ any, v *ApplyView) error {
+					refusals++
+					refused := &RefusedItemsError{Cause: errors.New("refused")}
+					v.EachInserted(func(item InsertedItem) bool {
+						refused.Items = append(refused.Items, item.ID)
+						return true
+					})
+					return refused
+				})
+				before := rv10HeapAlloc()
+				if waits {
+					judgedApply(t, d, c.update, "page")
+					require.NotZero(t, d.PendingStats().Guarded)
+					judgedApply(t, d, c.first, "load")
+				} else {
+					judgedApply(t, d, c.first, "load")
+					require.Error(t, ApplyUpdateV1(d, c.update, "page"))
+				}
+				held := int64(rv10HeapAlloc()) - int64(before)
+				t.Logf("%d bytes held after %d bytes were refused", held, len(c.update))
+				require.Equal(t, 1, refusals)
+				require.Zero(t, d.PendingStats().Guarded)
+				require.Less(t, held, int64(100<<10))
+				require.Equal(t, map[string]any{"kept": true}, d.GetMap("m").Entries())
+				runtime.KeepAlive(d)
+			})
+		}
+	}
 }
 
 // A map holds room for the entries it has, not for each time that the update

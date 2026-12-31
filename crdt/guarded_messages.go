@@ -382,5 +382,6 @@ func (q *guardedQueue) continueList(s *StructStore) {
 		q.force = true
 	} else {
 		q.messages, q.order = nil, nil
+		q.letGo()
 	}
 }

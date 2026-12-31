@@ -998,6 +998,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 	}
 
 	// Every struct added since point: unlinked, and dropped from the store.
+	clients := len(s.clients)
 	for client, items := range s.clients {
 		start := point.sv.Clock(client)
 		cut := sort.Search(len(items), func(i int) bool { return items[i].ID.Clock >= start })
@@ -1019,6 +1020,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 			s.clients[client] = shrunkStructs(items[:cut])
 		}
 	}
+	s.clients = fittedMap(s.clients, clients-len(s.clients))
 
 	j.restoreMapKeys(point, touched)
 
@@ -1065,11 +1067,13 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 	}
 
 	// Root types named since point.
+	roots := len(d.share)
 	for name := range d.share {
 		if _, held := point.roots[name]; !held {
 			delete(d.share, name)
 		}
 	}
+	d.share = fittedMap(d.share, roots-len(d.share))
 
 	j.restoreFormatting(point)
 
@@ -1114,13 +1118,20 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 // restoreMapKeys gives each map key a new item took since point its value
 // there back.
 func (j *applyJournal) restoreMapKeys(point *applyPoint, touched map[*abstractType]struct{}) {
+	gone := make(map[*abstractType]int)
 	for slot, prev := range point.mapPrev {
 		if prev == nil {
 			delete(slot.parent.itemMap, slot.key)
+			gone[slot.parent]++
 		} else {
 			slot.parent.itemMap[slot.key] = prev
 		}
 		touched[slot.parent] = struct{}{}
+	}
+	for parent, keys := range gone {
+		if parent.itemMap = fittedMap(parent.itemMap, keys); len(parent.itemMap) == 0 {
+			parent.itemMap = nil
+		}
 	}
 }
 
@@ -1841,6 +1852,18 @@ func countSplit(txn *Transaction) {
 	t.split++
 	if t.budget.Split >= 0 && t.split > t.budget.Split {
 		panic(applyBudgetExceeded{})
+	}
+}
+
+// bytesOfASplit is how many bytes that a cut writes anew count as one split.
+const bytesOfASplit = 128
+
+// wroteAnew counts what a cut inside a surrogate pair wrote (ApplyBudget.Split). It
+// refuses nothing, since the cut is made. The next one is refused if this passed the
+// budget (countSplit).
+func (t *applyTally) wroteAnew(bytes int) {
+	if t != nil {
+		t.split += bytes / bytesOfASplit
 	}
 }
 

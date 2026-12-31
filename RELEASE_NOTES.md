@@ -1,5 +1,9 @@
 ## v1.55.1-legion.38
 
+This fork release is v1.55.1-legion.37 with staged replay and fixes to the guarded
+queue. It also holds the changes of v1.55.1-legion.34 and v1.55.1-legion.35, which
+v1.55.1-legion.36 and v1.55.1-legion.37 do not.
+
 ### Replay a frame that repeats waiting messages
 
 `Doc.SetStagedReplay` changes how a judged frame that repeats structs of the
@@ -43,7 +47,31 @@ only the part that had committed.
 A page's structs that wait stay in a list for each client. When the first
 of them landed or were refused, those behind kept the whole list, with all of
 its content, until they left too. The list now gets memory of its own when
-it waits again.
+it waits again. A struct that landed in part keeps all of its content until its
+last clock has landed.
+
+### `ApplyBudget.Split` bounds what splits write
+
+`ApplyBudget.Split` counts a split by what it writes. Most count as one. A split
+inside a surrogate pair writes U+FFFD on both sides, as in Yjs, and so both halves
+of its text: it counts as one more for each 128 bytes of that text. An update past
+its budget is refused and taken back, as before.
+
+Parked deletions keep to the same budget. Where those that an update releases could
+pass it, the ones that would split a struct are given up: they wait no longer, and
+the update stands. `ApplyBudget.GivenUp` is told how many ranges it was. Where the
+update has no budget of its own, `Doc.SetApplyBudget`'s callback is asked for one with
+an origin of an unexported type. A document without `ApplyBudget` has no such bound.
+
+A guarded landing past its budget is refused for good and reported to
+`Doc.OnGuardedRefused`. A landing offers everything that is ready at once, so set
+`ApplyBudget.HeldMessages` to name the messages in it. Each then lands alone, in a
+transaction with a budget of its own, and only one that passes it alone is refused.
+
+### A refused update gives its memory back
+
+A document that refuses an update gives back the room that it made for it, also where
+the update waited and was refused as it landed.
 
 ## v1.55.1-legion.37
 
@@ -108,7 +136,8 @@ receiver, so the editor sees the change whole.
 
 One message can be as long as everything the peer missed, and a browser
 applies it in one task. `Server.PeerWriteQueueBytes` bounds it as it bounds
-every queued message; the server sends no message longer than that.
+every queued message: it queues the message that reaches the bound, and closes
+the peer at the next one while that much still waits.
 
 This release is v1.55.1-legion.33 with this one change. It does not hold the
 changes of v1.55.1-legion.34 and v1.55.1-legion.35.

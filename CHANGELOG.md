@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.55.1-legion.38] — 2026-12-29
+## [1.55.1-legion.38] — 2026-12-31
+
+Fork release: v1.55.1-legion.37 with staged replay and fixes to the guarded queue.
+It also holds the changes of v1.55.1-legion.34 and v1.55.1-legion.35, which
+v1.55.1-legion.36 and v1.55.1-legion.37 do not.
 
 ### Added
 
@@ -20,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The callback names what the caller stored of earlier messages (`OwedPart`), and
   `ApplyView.FramePart` and `ApplyView.FrameRest` tell a check or a commit note
   which part it is of and what is left.
+- **`crdt`: `ApplyBudget.HeldMessages`.** It names the messages in a guarded landing
+  that passes its budget. Each then lands alone, and only one that passes the budget
+  alone is refused.
 - **`crdt`: `Doc.SetGuardedRetry`.** With `Doc.SetStagedReplay`, the callback is
   asked for each frame that repeats a message that waits although the document
   has all that it depends on. It is asked whether or not the rest of the frame
@@ -36,6 +43,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`crdt`: the guarded queue lets go of what has left it.** When the front of
   a client's waiting structs landed or was refused, the ones behind it kept
   the whole list in memory, with the content of all that had left.
+- **`crdt`: a refused update gives its memory back.** The document gives back the
+  room that it made for the update.
+- **`crdt`: a guarded landing past its `ApplyBudget` is refused for good** and
+  reported to `Doc.OnGuardedRefused`.
+
+### Changed
+
+- **`crdt`: `ApplyBudget.Split` counts a split by what it writes.** One inside a
+  surrogate pair writes both halves of its text anew, and counts as one more for
+  each 128 bytes of that text.
+- **`crdt`: parked deletions keep to `ApplyBudget.Split`.** Where those that an
+  update releases could pass it, the ones that would split a struct are given up,
+  and `ApplyBudget.GivenUp` is told how many.
 
 ## [1.55.1-legion.37] — 2026-12-30
 

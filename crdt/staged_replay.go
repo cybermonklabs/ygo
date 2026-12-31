@@ -127,7 +127,8 @@ func (d *Doc) SetStagedReplay(owed func(origin any) []OwedPart) {
 // depends on, not only of those that the frame repeats. Then the frame is applied,
 // in the same call and with its own origin. If the message still waits, the frame
 // gets the answer that it gets without a retry. If its landing refused it for
-// good, the frame's error is a PartialApplyError whose Rest names it.
+// good, the frame's error is a PartialApplyError whose Rest names it, unless the
+// frame's own check refuses the frame too: that refusal is then the whole error.
 //
 // A panic of the landing is the apply's. Nothing of the frame has gone then, not
 // even what could have committed or waited without the retry. The one exception is

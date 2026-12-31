@@ -276,6 +276,7 @@ func (txn *Transaction) splice(item *Item, offset uint64) Content {
 		// A substring would keep all of whole, once for each character of it.
 		b.chars[id] = strings.Clone(whole[at : at+utf8.UTFMax])
 		b.order = append(b.order, id)
+		txn.doc.tally().wroteAnew(len(whole))
 	}
 	return right
 }
@@ -355,8 +356,11 @@ func (b *bisectedText) takeBack(store *StructStore, tally *applyTally, kept int,
 		}
 		store.clients[id.Client] = slices.Delete(items, first, end)
 	}
-	for _, id := range since {
+	for i, id := range since {
 		delete(b.chars, id)
+		if items := store.clients[id.Client]; len(items) > 0 && (i == 0 || since[i-1].Client != id.Client) {
+			store.clients[id.Client] = shrunkStructs(items)
+		}
 	}
 	b.order = b.order[:kept]
 }

@@ -329,6 +329,10 @@ type ApplyBudget struct {
 	// loaded, which reads as "crdt: invalid update" on the next load and
 	// not as a refusal of the update that caused it.
 	//
+	// A split inside a surrogate pair writes both halves of its text anew,
+	// with U+FFFD at the cut. It counts as one more for each 128 bytes of
+	// that text, once it is made, so the last one can pass the budget.
+	//
 	// It is read where the split is made and not where Structs and Bytes
 	// are read (countSplit), because most splits are made after that point:
 	// the delete set runs after it, and the splits of a delete-only update
@@ -347,6 +351,14 @@ type ApplyBudget struct {
 	// apply may add by cutting, its drain included, and Structs is what it
 	// may add by carrying. Together they bound what one apply adds to the
 	// document; without the drain's splits in Split, neither does.
+	//
+	// Parked deletions never pass Split. Before a drain applies those that it
+	// finds ready, it adds up what their splits could count at most. Where
+	// that is more than Split has left, the ones that would split a struct
+	// are given up: they wait no longer and delete nothing. An update that
+	// SetJudgedOrigins leaves out has no budget of its own, so for its
+	// parked deletions the callback is asked with an origin of an
+	// unexported type.
 	//
 	// Passing Split in the drain does not refuse the update. The drain is
 	// taken back, the parked structs stay parked whole, and the apply that
@@ -368,6 +380,17 @@ type ApplyBudget struct {
 	// an apply that parks nothing never calls it. Nil lets every client
 	// park, as before.
 	MayParkDeletes func(ClientID) bool
+	// GivenUp, when set, is told how many ranges of parked deletions a drain gave
+	// up (Split). It runs under the document's write lock and must not call the
+	// document.
+	GivenUp func(ranges int)
+	// HeldMessages, when set, is asked where a guarded landing of everything
+	// that is ready passes the budget. It names the messages that then land one
+	// at a time, each with a budget of its own, as HeldMessagesError.Messages
+	// does. So only the message that passes it alone is refused. Where it is nil
+	// or names nothing of the landing, all that was ready is refused. It runs
+	// under the document's write lock and must not call the document.
+	HeldMessages func() []GuardedMessage
 	// Integrated, when set, is called once for the apply, after it has
 	// integrated the update and the document's apply check, if any, has
 	// passed it, and before the commit's observers run: the types'
