@@ -1552,8 +1552,8 @@ type Server struct {
 	// pattern.
 	//
 	// It must hold the frames of one answer to a SyncStep1, which carry the
-	// room's state 64 KiB at a time and end with a SyncStep2 (see
-	// stateFrameBytes in peer.go), after the StateAnswerStateless message
+	// room's state 64 KiB at a time and end with a SyncStep2 for a peer that
+	// holds none of it (see stateFrameBytes in peer.go), after the StateAnswerStateless message
 	// when one is set; a peer whose answer does not fit is closed as a slow
 	// peer is.
 	//

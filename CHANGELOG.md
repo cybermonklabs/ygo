@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.55.1-legion.36] — 2026-12-29
+## [1.55.1-legion.38] — 2026-12-29
 
 ### Added
 
@@ -33,6 +33,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only where the room holds all of it.** Otherwise `OnPeerUpdate` refuses it and
   closes the peer with 4205, and the room's other peers are sent only the part
   that had committed.
+
+## [1.55.1-legion.36] — 2026-12-30
+
+### Fixed
+
+- **`provider/websocket`: a peer that holds part of a document gets the rest in
+  one message.** Its SyncStep1 was answered in frames of at most 64 KiB. An
+  editor bound to the peer's document read it between two frames, and
+  y-prosemirror deleted a list item, a table row or a quote whose content was
+  in the next one, and sent the deletion back. Yjs did the same to formats. A
+  peer whose state vector is empty still gets the state in frames.
+
+This release is v1.55.1-legion.33 with this one change. It does not hold the
+changes of v1.55.1-legion.34 and v1.55.1-legion.35.
 
 ## [1.55.1-legion.35] — 2026-12-25
 
