@@ -38,6 +38,50 @@ panic a peer is answered that its update is saved only where the room holds all 
 it. Otherwise the peer is closed with 4205, and the room's other peers are sent
 only the part that had committed.
 
+## v1.55.1-legion.37
+
+This fork release is v1.55.1-legion.36 with fixes to what a document keeps
+in memory. There are no wire format or API changes. Two `ContentString`
+with one text can now differ under `reflect.DeepEqual`, because each records
+what its memory holds: compare `Str`. Like it, this release does not hold
+the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+
+### A part of a split holds little beside itself
+
+When a document splits a text, both halves stayed in the memory of the
+whole text. When it splits an array, the front half stayed in the memory
+of the whole array. A deletion that takes most of a text or an array
+splits it, so the little that it left could keep all of the rest.
+
+A split now gives the smaller half memory of its own. The larger half
+stays where it is until the parts taken from that memory outweigh it, and
+then moves too. So a part holds about twice its own size at most, and
+cutting content at each of its clocks copies about its length in all.
+
+There are two exceptions, both as before. A cut inside a surrogate pair
+writes both halves of the text anew. The texts that came in one V2 update
+share one string, which stays as long as one of them does.
+
+### A binary value holds its own bytes
+
+A binary value inside an array, a map entry or an attribute was a slice of
+the update it came in, which stayed in memory as long as the value. The
+value now has bytes of its own.
+
+### A map holds room for its own entries
+
+A map inside an array, a map entry or an attribute was made with room for
+each key that the update counted. When a key repeated, the room of the other
+times stayed for as long as the map. Such a map now moves to one of its own
+size.
+
+### A list of structs gives up its empty slots
+
+A client's list of structs kept a slot for each struct that an update
+brought or cut, also after those structs joined into one or the document
+took the update back. A list of more than 16 slots now moves to a smaller
+array once it fills less than a quarter.
+
 ## v1.55.1-legion.36
 
 ### A peer that holds part of a document gets the rest in one message

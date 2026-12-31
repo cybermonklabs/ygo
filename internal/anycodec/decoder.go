@@ -5,6 +5,7 @@ package anycodec
 import (
 	"encoding/binary"
 	"errors"
+	"maps"
 	"math"
 	"unicode/utf8"
 )
@@ -314,10 +315,13 @@ func (d *Decoder) readAny(bigInt func(int64) any, depth int, skip bool) (any, er
 		return d.ReadVarString()
 	case 116:
 		b, err := d.ReadVarBytes()
-		if skip {
+		if skip || err != nil {
 			return nil, err
 		}
-		return b, err
+		// The value outlives the buffer, which it would otherwise keep whole.
+		own := make([]byte, len(b))
+		copy(own, b)
+		return own, nil
 	case 117:
 		n, err := d.ReadVarUint()
 		if err != nil {
@@ -385,6 +389,13 @@ func (d *Decoder) readAny(bigInt func(int64) any, depth int, skip bool) (any, er
 			if !skip {
 				out[k] = v
 			}
+		}
+		if uint64(len(out)) < n && !skip {
+			// A key repeated. The map keeps the room made for n entries, so the
+			// entries move to one made for them; maps.Clone can keep the room.
+			own := make(map[string]any, len(out))
+			maps.Copy(own, out)
+			return own, nil
 		}
 		return out, nil
 	default:
