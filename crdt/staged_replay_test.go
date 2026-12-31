@@ -1107,6 +1107,21 @@ func TestUnit_Doc_SetGuardedRetry_ARefusedMessageIsNotTheFrames(t *testing.T) {
 	assert.Equal(t, 1, r.PendingStats().Guarded, "N2 has the room that M had")
 }
 
+// Two structs wait for M, and M's place has room for one. The frame has no room and
+// has lost M, so the sender must hear of all three.
+func TestUnit_Doc_SetGuardedRetry_ARefusedMessageIsNamedWhereTheFrameHasNoRoom(t *testing.T) {
+	r := stalledRoom(t)
+	r.land = func(any) error { return &RefusedItemsError{Items: []ID{stagedM}, Cause: errCheckRefused} }
+	r.SetGuardedRetry(func(any, uint64) bool { return true })
+
+	partial := requirePartial(t, r.page(resend(nil, follows(stagedN2, stagedM, "xy"), follows(ID{Client: 60}, stagedM, "z"))))
+
+	require.NoError(t, partial.Err)
+	assert.Equal(t, map[ClientID][]ClockRange{10: {{1, 2}}, 20: {{0, 1}}, 60: {{0, 1}}}, partial.Rest)
+	assert.Equal(t, "n", r.text())
+	assert.Zero(t, r.PendingStats().Guarded)
+}
+
 // A caller that waits for progress offers M once however often the frame comes
 // again. A change of the text is no progress. A struct that leaves the queue is.
 func TestUnit_Doc_SetGuardedRetry_ProgressIsWhatLeavesTheQueue(t *testing.T) {

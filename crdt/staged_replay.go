@@ -43,10 +43,14 @@ const (
 //
 // A sender that connects again repeats all that it has not seen acknowledged. Of
 // such a frame, the clocks that wait in the queue stay there with the bytes that
-// arrived first, and belong to the message that brought them. So a server that
-// relays a frame as it was sent can pass on other content for them than the document
-// has. A deletion that waits stays its first owner's too (SetDeleteOwners). Only the
-// rest is the frame's own.
+// arrived first, and belong to the message that brought them. A deletion that waits
+// stays its first owner's too (SetDeleteOwners). Only the rest is the frame's own.
+//
+// Nothing of a repeat is checked, and neither is its root (WithAllowedRoots). A server
+// that relays a frame as it was sent can so pass on other content for these clocks than
+// the document has, or content under a root that the sender may not write. One that
+// relays only what the document integrated does neither (Server.RelayIntegratedOnly in
+// provider/websocket).
 //
 // Where the frame's own structs that must wait have no room, what can go is
 // applied, checked and committed alone. The observers of that commit run, and
@@ -263,8 +267,10 @@ func (v *ApplyView) stagedPlan() *stagedPlan {
 type stagedFrame struct {
 	owed  func(origin any) []OwedPart
 	retry func(origin any, progress uint64) bool
-	// retried is whether retry was asked.
+	// retried is whether retry was asked, and offered the clocks that the frame
+	// repeats of the messages that were offered because it said so.
 	retried bool
+	offered map[ClientID][]ClockRange
 	// given is the owed parts as the caller gave them, and parts those that the
 	// frame brings something of, in that order, and then the frame's own message.
 	given []OwedPart
@@ -405,12 +411,13 @@ var errOfferGuarded = errors.New("the messages that wait are offered first")
 // back for one retry of the queue (SetGuardedRetry). Each other one that is not
 // the last commits something of the frame, and each after it needs a part that was
 // ready, a clock that has arrived since or room that a drain or a landing has made, so
-// the frame's own structs and the queue's messages bound them.
+// the frame's own structs, the owed parts and the queue's messages bound them.
 func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*Transaction) error) error {
 	var drain error
 	for {
 		panicked, err := f.attempt(d, origin, options, apply)
 		stands := err == nil || errors.Is(err, ErrApplyCheckDrain)
+		full := errors.Is(err, ErrPendingCap) && !errors.Is(err, ErrApplyCheck)
 		switch {
 		case panicked != nil && (f.commits == 0 || !f.incomplete() && f.ends(d, nil) == nil):
 			panic(panicked)
@@ -418,10 +425,10 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 			return f.partial(d, nil, panicked)
 		case errors.Is(err, errOfferGuarded):
 			continue
+		case !stands && full && (f.commits > 0 || f.offerRefused(d)):
+			return f.ends(d, drain)
 		case !stands && f.commits == 0:
 			return err
-		case !stands && errors.Is(err, ErrPendingCap) && !errors.Is(err, ErrApplyCheck):
-			return f.ends(d, drain)
 		case !stands:
 			return f.partial(d, err, nil)
 		case f.now == nil && f.structs != nil && f.commits == 0:
@@ -545,15 +552,29 @@ func (f *stagedFrame) goesOn(d *Doc) bool {
 	return !f.swept && len(f.lacking) == 0 && f.settlesPart(d)
 }
 
-// repeatsStalled reports whether the frame repeats a message that waits although
-// the document has all that it depends on, and that no landing is due for.
-func (f *stagedFrame) repeatsStalled(d *Doc) bool {
+// stalledRepeats is the clocks that the frame repeats of messages that wait although
+// the document has all that they depend on, and that no landing is due for.
+func (f *stagedFrame) stalledRepeats(d *Doc) map[ClientID][]ClockRange {
 	if len(f.repeats) == 0 || d.guarded.ready(d.store) {
-		return false
+		return nil
 	}
+	repeated := make(map[ClientID][]ClockRange)
 	stalled, _ := d.guarded.withoutHeld(d.store).partitionReady(d.store)
 	for client, clocks := range stalled.clocksPast(d.store) {
-		if len(intersectRanges(clocks, f.carried[client])) > 0 {
+		if both := intersectRanges(clocks, f.carried[client]); len(both) > 0 {
+			repeated[client] = both
+		}
+	}
+	return repeated
+}
+
+// offerRefused reports whether a landing has refused for good some of what was
+// offered, so that the document has it no more and the frame's error must name it.
+func (f *stagedFrame) offerRefused(d *Doc) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for client, clocks := range f.offered {
+		if len(d.clocksMissing(client, clocks)) > 0 {
 			return true
 		}
 	}
@@ -639,12 +660,14 @@ func (f *stagedFrame) take(txn *Transaction, room, deleteRoom int, pending, grou
 		if err := f.lookAtAll(txn); err != nil {
 			return nil, DeleteSet{}, err
 		}
-		if f.retry != nil && !f.retried && f.repeatsStalled(d) {
-			f.retried = true
-			retry := func(origin any) bool { return f.retry(origin, d.guardedProgress) }
-			if askCaller("SetGuardedRetry", retry, txn.Origin) {
-				f.anew = true
-				return nil, DeleteSet{}, errOfferGuarded
+		if f.retry != nil && !f.retried {
+			if stalled := f.stalledRepeats(d); len(stalled) > 0 {
+				f.retried = true
+				retry := func(origin any) bool { return f.retry(origin, d.guardedProgress) }
+				if askCaller("SetGuardedRetry", retry, txn.Origin) {
+					f.anew, f.offered = true, stalled
+					return nil, DeleteSet{}, errOfferGuarded
+				}
 			}
 		}
 	}

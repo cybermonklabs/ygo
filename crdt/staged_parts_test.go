@@ -184,6 +184,35 @@ func TestUnit_StagedReplay_DeletionsFarApartCostTheSameBesideManyBetweenThem(t *
 	assert.Less(t, many, 1.5*few)
 }
 
+// Nor are the structs that wait between two that it repeats.
+func TestUnit_StagedReplay_StructsFarApartCostTheSameBesideManyBetweenThem(t *testing.T) {
+	cost := func(waiting int) (bytes float64) {
+		absent := ID{Client: 7}
+		at := func(clock int) *Item { return follows(ID{Client: 20, Clock: uint64(clock)}, absent, "w") }
+		items := make([]*Item, waiting)
+		for i := range items {
+			items[i] = at(i)
+		}
+		ends, err := MergeUpdatesV1(craftedUpdate(at(0)), craftedUpdate(at(waiting-1)))
+		require.NoError(t, err)
+		for range 2 { // the first is not counted: it fills what later ones reuse
+			d := newJudgedParkingDoc()
+			d.SetStagedReplay(func(any) []OwedPart { return nil })
+			require.NoError(t, ApplyUpdateV1(d, craftedUpdate(items...), "page"))
+			require.Equal(t, waiting, d.PendingStats().Guarded)
+			_, bytes = allocated(func() { err = ApplyUpdateV1(d, ends, "page") })
+			require.NoError(t, err)
+			require.Equal(t, waiting, d.PendingStats().Guarded)
+		}
+		return bytes
+	}
+
+	few, many := cost(1000), cost(10_000)
+
+	t.Logf("%.0f bytes beside 1,000 that wait, %.0f beside 10,000", few, many)
+	assert.Less(t, many, 1.5*few)
+}
+
 // A caller is told of an owed part that is complete only once no other part lacks
 // room, so a transaction for it alone would do nothing.
 func TestUnit_StagedReplay_APartThatIsHeldIsNotTriedWhileAnotherLacksRoom(t *testing.T) {

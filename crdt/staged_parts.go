@@ -168,7 +168,12 @@ func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stage
 	named := f.named(rangesOfPart, spans)
 	for client, items := range all {
 		below := []ClockRange{{0, d.store.NextClock(client)}}
-		waiting := subtractClocks(d.waitingNear(client, spans[client]), below)
+		var near []ClockRange
+		for _, r := range f.carried[client] {
+			// Asked for each range, since far more can wait between two of them.
+			near = append(near, d.waitingNear(client, r)...)
+		}
+		waiting := subtractClocks(mergeRanges(near), below)
 		var owners []listedClocks
 		for _, r := range waiting {
 			owners = append(owners, listedClocks{r, queue})

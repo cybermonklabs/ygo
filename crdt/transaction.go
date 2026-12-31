@@ -182,8 +182,6 @@ func (t *Transaction) noteGone(item *Item) {
 	}
 }
 
-func (p *transactionParked) any() bool { return p != nil && len(p.items)+len(p.deletes) > 0 }
-
 // parkRecord allocates the document's record only when a transaction parks,
 // or takes a parked struct out of the queue for good (noteGone).
 func (t *Transaction) parkRecord() *transactionParked {
