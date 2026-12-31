@@ -231,18 +231,23 @@ func retryPendingDs(txn *Transaction, counted *int) {
 	if len(store.pendingDsMoved) > 0 {
 		ownPendingDs(txn, nil)
 	}
+	// A panic in the budget's callback must find the ready deletions parked.
+	budget := noApplyBudget
+	if store.anyDeletesReady() {
+		budget = txn.parkedDeleteBudget(*counted)
+	}
 	ready := store.takeReadyDeletes()
 	if ready.clients == nil {
 		return
 	}
-	if budget := txn.parkedDeleteBudget(*counted); budget.Split >= 0 {
-		count, givenUp := ready.giveUpSplits(store, budget.Split)
-		*counted += count
-		if givenUp > 0 && budget.GivenUp != nil {
-			budget.GivenUp(givenUp)
-		}
-	}
 	slices.SortFunc(ready.order, func(a, b ClientID) int { return cmp.Compare(b, a) })
+	steps := txn.divideDeletes(ready)
+	var givenUp DeleteSet
+	if budget.Split >= 0 {
+		var count int
+		count, givenUp = steps.giveUpSplits(store, budget.Split)
+		*counted += count
+	}
 	// A parked delete lands when it deletes an item, which adds to the span
 	// of the transaction's delete set (ApplyOutcome.Drained).
 	report := reportsDrain(txn)
@@ -250,9 +255,12 @@ func retryPendingDs(txn *Transaction, counted *int) {
 	if report {
 		before = deletedSpan(txn.deleteSet)
 	}
-	store.parkDeletes(txn.applyOwnedDeletes(ready))
+	store.parkDeletes(steps.apply(txn))
 	if report && deletedSpan(txn.deleteSet) != before {
 		noteDrained(txn)
+	}
+	if len(givenUp.clients) > 0 && budget.GivenUp != nil {
+		callGivenUp(budget.GivenUp, givenUp)
 	}
 }
 
@@ -261,7 +269,7 @@ func retryPendingDs(txn *Transaction, counted *int) {
 func (txn *Transaction) parkedDeleteBudget(counted int) ApplyBudget {
 	d := txn.doc
 	journal, tally := txn.applyJournal(), d.tally()
-	budget := ApplyBudget{Split: -1}
+	budget := noApplyBudget
 	if journal != nil && tally != nil {
 		budget, counted = tally.budget, tally.split
 	} else if d.applyBudget != nil {
@@ -276,31 +284,66 @@ func (txn *Transaction) parkedDeleteBudget(counted int) ApplyBudget {
 	return budget
 }
 
-// giveUpSplits drops from ds the ranges that would split a struct, where all of them
-// together could count more than allowed splits. It returns what those it keeps can
-// count and how many it dropped. It drops all or none: so a document that loads the
-// same updates later, some of them with the deletions that landed, keeps the same
-// text.
-func (ds *DeleteSet) giveUpSplits(store *StructStore, allowed int) (count, givenUp int) {
-	splits := func(client ClientID, r DeleteRange) int {
-		return store.splitsAt(client, r.Clock) + store.splitsAt(client, r.Clock+r.Len)
+// giveUpSplits drops from steps the ranges that would split a struct, where all of
+// them together could count more than allowed splits. It returns what those it keeps
+// can count and the ones it dropped. It drops all or none: so a document that applies
+// the same updates one by one, in the same order and with the same owners, keeps the
+// same text, also where some of them hold the deletions that landed.
+func (steps *ownedDeletes) giveUpSplits(store *StructStore, allowed int) (count int, givenUp DeleteSet) {
+	for _, part := range steps.parts {
+		for client, ranges := range part.clients {
+			for _, r := range ranges {
+				count += store.splitsAt(client, r.Clock)
+			}
+		}
 	}
-	for client, ranges := range ds.clients {
+	// Where a range of one part ends and another's begins is one split, counted above.
+	for client, ranges := range steps.whole.clients {
 		for _, r := range ranges {
-			count += splits(client, r)
+			count += store.splitsAt(client, r.Clock+r.Len)
 		}
 	}
 	if count <= allowed {
-		return count, 0
+		return count, givenUp
 	}
-	for client, ranges := range ds.clients {
-		// The journal of the apply can hold the same list.
-		ds.clients[client] = slices.DeleteFunc(slices.Clone(ranges), func(r DeleteRange) bool {
-			return splits(client, r) > 0
-		})
-		givenUp += len(ranges) - len(ds.clients[client])
+	givenUp = newDeleteSet()
+	for i := range steps.parts {
+		part := &steps.parts[i]
+		for client, ranges := range part.clients {
+			var kept []DeleteRange // the journal of the apply can hold ranges
+			for _, r := range ranges {
+				if store.splitsAt(client, r.Clock)+store.splitsAt(client, r.Clock+r.Len) > 0 {
+					givenUp.clients[client] = append(givenUp.clients[client], r)
+				} else {
+					kept = append(kept, r)
+				}
+			}
+			part.clients[client] = kept
+			if len(kept) == 0 {
+				delete(part.clients, client)
+			}
+		}
+		part.order = slices.DeleteFunc(part.order, func(client ClientID) bool { return len(part.clients[client]) == 0 })
+	}
+	for client := range givenUp.clients {
+		givenUp.sortAndCompact(client)
 	}
 	return 0, givenUp
+}
+
+// callGivenUp calls ApplyBudget.GivenUp, tagging a panic it raises as
+// callApplyBudget does; the caller holds d.mu.
+func callGivenUp(fn func(map[ClientID][]ClockRange), givenUp DeleteSet) {
+	defer func() {
+		if r := recover(); r != nil {
+			panic(budgetCallbackPanic{"ApplyBudget.GivenUp", r})
+		}
+	}()
+	ranges := make(map[ClientID][]ClockRange, len(givenUp.clients))
+	for client, dropped := range givenUp.clients {
+		ranges[client] = clockRangesOf(dropped)
+	}
+	fn(ranges)
 }
 
 // applyDecodedDeleteSet parks the ranges it cannot apply only when the decode
@@ -310,7 +353,7 @@ func (ds *DeleteSet) giveUpSplits(store *StructStore, allowed int) (count, given
 func applyDecodedDeleteSet(txn *Transaction, ds DeleteSet, err error) error {
 	var unresolvable DeleteSet
 	if txn.applyJournal() == nil {
-		unresolvable = txn.applyOwnedDeletes(ds)
+		unresolvable = txn.divideDeletes(ds).apply(txn)
 	} else {
 		unresolvable = ds.applyToPartial(txn)
 	}

@@ -470,6 +470,7 @@ func endRemoteApply(txn *Transaction, err error) error {
 		// (checkDrain), and that is the apply's error.
 		return state.drainRefused
 	}
+	state.heldMessages = j.tally.budget.HeldMessages
 	if j.speculation == nil {
 		j.rollBack(txn)
 	} else if !txn.doc.scanBounded() {

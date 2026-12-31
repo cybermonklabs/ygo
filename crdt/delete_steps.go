@@ -50,12 +50,13 @@ type DeleteStep struct {
 // shown it whole. Doc.Speculate makes no steps.
 //
 // The callbacks decide nothing: the same clocks are deleted at the same point of
-// the same transaction whatever they do. They run under the document's write
-// lock and must not call the document. Each view is read-only and expires when
-// its callback returns; ApplyView.EachStepItem reads the step's items. A panic
-// in a callback is raised once the transaction has committed and the lock is
-// released. A panic in before leaves out after, and one in either leaves the
-// step without Facts.
+// the same transaction whatever they do. There is one exception: where
+// ApplyBudget.Split bounds parked deletions, a split between the clocks of two
+// owners counts too. The callbacks run under the document's write lock and must
+// not call the document. Each view is read-only and expires when its callback
+// returns; ApplyView.EachStepItem reads the step's items. A panic in a callback is
+// raised once the transaction has committed and the lock is released. A panic in
+// before leaves out after, and one in either leaves the step without Facts.
 //
 // The commit note reads the steps (ApplyView.EachDeleteStep). A refused apply or
 // drain keeps none of its own: its deletions wait as they did, and owners is
@@ -143,25 +144,44 @@ type deleteStepRun struct {
 	applied bool
 }
 
-// applyOwnedDeletes is ds.applyToPartial(txn), in steps where an owner lists
-// any of what it applies. It takes ds over.
-func (txn *Transaction) applyOwnedDeletes(ds DeleteSet) DeleteSet {
+// ownedDeletes is the deletions of whole, divided into the steps that apply them.
+type ownedDeletes struct {
+	whole  DeleteSet
+	owners []DeleteOwner
+	// parts is a step for each of owners and one for what none of them lists, then
+	// what is of no step. Where nothing is divided it is whole alone.
+	parts []DeleteSet
+}
+
+// divideDeletes divides ds where an owner lists any of what it would delete. It
+// takes ds over.
+func (txn *Transaction) divideDeletes(ds DeleteSet) ownedDeletes {
 	d := txn.doc
+	undivided := ownedDeletes{whole: ds, parts: []DeleteSet{ds}}
 	if d.deleteOwners == nil || txn.isSpeculative() || !ds.anyHeld(d.store) {
-		return ds.applyToPartial(txn)
+		return undivided
 	}
 	// The groups are cut before any callback runs, since one owner's callback
 	// could change what the caller holds of the next.
 	owners := txn.askDeleteOwners()
 	groups, listed, rest := ds.splitByOwner(owners, d.store)
 	if !listed && len(txn.stepsSoFar()) == 0 {
-		return ds.applyToPartial(txn)
+		return undivided
 	}
-	for i, owner := range owners {
-		txn.deleteStep(owner.ID, groups[i])
+	return ownedDeletes{whole: ds, owners: owners, parts: append(groups, rest)}
+}
+
+// apply is whole.applyToPartial(txn), in steps.
+func (steps ownedDeletes) apply(txn *Transaction) DeleteSet {
+	last := len(steps.parts) - 1
+	for i, part := range steps.parts[:last] {
+		var owner any
+		if i < len(steps.owners) {
+			owner = steps.owners[i].ID
+		}
+		txn.deleteStep(owner, part)
 	}
-	txn.deleteStep(nil, groups[len(owners)])
-	return rest.applyToPartial(txn)
+	return steps.parts[last].applyToPartial(txn)
 }
 
 func (txn *Transaction) askDeleteOwners() (owners []DeleteOwner) {

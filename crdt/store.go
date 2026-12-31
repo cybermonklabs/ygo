@@ -225,12 +225,29 @@ func (s *StructStore) shrinkPendingDsClients() {
 	s.pendingDs.clients, s.pendingDsClientsPeak = fresh, n
 }
 
+// deletesReady reports whether the structs of client reach its lowest parked range.
+func (s *StructStore) deletesReady(client ClientID) bool {
+	ranges := s.pendingDs.clients[client]
+	return len(ranges) > 0 && s.NextClock(client) > ranges[0].Clock
+}
+
+// anyDeletesReady reports whether takeReadyDeletes has any to take.
+func (s *StructStore) anyDeletesReady() bool {
+	for client := range s.pendingDsMoved {
+		if s.deletesReady(client) {
+			return true
+		}
+	}
+	return false
+}
+
 // takeReadyDeletes removes and returns the parked ranges of clients whose new
 // structs reach their lowest range, the only ones that can apply.
 func (s *StructStore) takeReadyDeletes() DeleteSet {
 	var ready DeleteSet
 	for client := range s.pendingDsMoved {
-		if ranges := s.pendingDs.clients[client]; len(ranges) > 0 && s.NextClock(client) > ranges[0].Clock {
+		if s.deletesReady(client) {
+			ranges := s.pendingDs.clients[client]
 			if ready.clients == nil {
 				ready = newDeleteSet()
 			}

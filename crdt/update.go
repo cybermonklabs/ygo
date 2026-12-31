@@ -70,8 +70,8 @@ var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass more items 
 // scans reached it.
 //
 // Decoded, Structs, Bytes and Split are what the refused apply reached of the
-// four counts of ApplyBudget, Split being the structs it made by splitting
-// items the document already held, which the Structs count excludes: a caller
+// four counts of ApplyBudget, Split being what its splits of items the document
+// already held count, which the Structs count excludes: a caller
 // that asks "did this update integrate anything of its own" reads Structs,
 // and one that wants to know what the document did for it reads Split too.
 // They are counted on every bounded document, whether or not a budget bounds

@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -70,20 +71,16 @@ func TestUnit_ApplyBudget_ParkedDeletionsPastItAreGivenUp(t *testing.T) {
 	} {
 		for _, by := range []string{"page", "load"} {
 			t.Run(c.name+", by "+by, func(t *testing.T) {
-				givenUp := 0
+				var givenUp []string
 				room := func(first string, splits int) *Doc {
-					givenUp = 0
+					givenUp = nil
 					d := newJudgedParkingDoc()
-					d.SetApplyBudget(func(any) ApplyBudget {
-						budget := splitsUpTo(splits)(nil)
-						budget.GivenUp = func(ranges int) { givenUp += ranges }
-						return budget
-					})
+					d.SetApplyBudget(namingGivenUp(splits, &givenUp))
 					judgedApply(t, d, c.waits, first)
 					require.Equal(t, textPairs+1, d.PendingStats().DeleteRanges)
 					_, err := d.Speculate(12, [][]byte{c.arrives}, func(*Transaction) error { return nil })
 					require.NoError(t, err)
-					require.Zero(t, givenUp, "a speculation gives nothing up")
+					require.Empty(t, givenUp, "a speculation gives nothing up")
 					require.Equal(t, textPairs+1, d.PendingStats().DeleteRanges)
 
 					judgedApply(t, d, c.arrives, by)
@@ -94,14 +91,121 @@ func TestUnit_ApplyBudget_ParkedDeletionsPastItAreGivenUp(t *testing.T) {
 
 				d := room("page", all-1)
 				assert.Equal(t, "P"+emoji, d.GetText("t").ToString(), "the deletion that cuts nothing landed alone")
-				assert.Equal(t, textPairs, givenUp)
+				assert.Equal(t, []string{rangesAs(map[ClientID][]ClockRange{10: clockRangesOf(inside)})}, givenUp)
 				requireDrainLinksSound(t, d)
 				requireSameRoom(t, d, room("load", all-1), "a document that loads the same updates")
 
 				assert.Equal(t, "P"+strings.Repeat(replacementChar, textPairs), room("page", all).GetText("t").ToString())
-				assert.Zero(t, givenUp)
+				assert.Empty(t, givenUp)
 			})
 		}
+	}
+}
+
+func namingGivenUp(splits int, givenUp *[]string) func(any) ApplyBudget {
+	return func(any) ApplyBudget {
+		budget := splitsUpTo(splits)(nil)
+		budget.GivenUp = func(ranges map[ClientID][]ClockRange) { *givenUp = append(*givenUp, rangesAs(ranges)) }
+		return budget
+	}
+}
+
+// Two owners' deletions that touch are one parked range, and are cut apart as they land.
+func TestUnit_ApplyBudget_ParkedDeletionsCountTheSplitsBetweenOwners(t *testing.T) {
+	const cuts = 2*textPairs - 1
+	even, odd := clocks(0, 2, textPairs), clocks(1, 2, textPairs)
+	owners := []DeleteOwner{owned("A", 10, clockRangesOf(even)...), owned("B", 10, clockRangesOf(odd)...)}
+	waits := follows(ID{Client: 10}, ID{Client: 5}, emoji)
+	for _, by := range []string{"page", "load"} {
+		for _, c := range []struct {
+			name    string
+			owners  []DeleteOwner
+			splits  int
+			text    string
+			steps   int
+			givenUp []string
+		}{
+			{"nobody", nil, 0, "P", 0, nil},
+			{"two in turn, past it", owners, cuts*pairCut - 1, "P" + emoji, 0, []string{" 10:0+2048"}},
+			{"two in turn, within it", owners, cuts * pairCut, "P", 2, nil},
+		} {
+			t.Run("owned by "+c.name+", released by "+by, func(t *testing.T) {
+				var givenUp []string
+				d := newJudgedParkingDoc()
+				d.SetApplyBudget(namingGivenUp(c.splits, &givenUp))
+				log := recordDeleteSteps(d, nil, nil, c.owners...)
+				for _, ranges := range [][]DeleteRange{even, odd} {
+					judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: ranges}), "page")
+				}
+				require.Equal(t, 1, d.PendingStats().DeleteRanges)
+
+				judgedApply(t, d, landingSupply(waits), by)
+
+				assert.Equal(t, c.text, d.GetText("t").ToString())
+				assert.Len(t, log.last(), c.steps)
+				assert.Equal(t, c.givenUp, givenUp)
+				assert.Zero(t, d.PendingStats().DeleteRanges)
+				requireDrainLinksSound(t, d)
+			})
+		}
+	}
+}
+
+func TestUnit_ApplyBudget_APanicInItLosesNoParkedDeletion(t *testing.T) {
+	parent := ID{Client: 5}
+	arrives := landingSupply(follows(ID{Client: 10}, parent, emoji), follows(ID{Client: 11}, parent, "x"))
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		callback string
+		budget   func(any) ApplyBudget
+		waits    int
+		text     string
+	}{
+		{"WithApplyBudget", func(any) ApplyBudget { panic(boom) }, 3, "Px" + emoji},
+		{"ApplyBudget.GivenUp", func(any) ApplyBudget {
+			budget := splitsUpTo(0)(nil)
+			budget.GivenUp = func(map[ClientID][]ClockRange) { panic(boom) }
+			return budget
+		}, 1, "P" + emoji},
+	} {
+		t.Run(c.callback, func(t *testing.T) {
+			d := newJudgedParkingDoc()
+			judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 1, Len: 1}}, 11: {{Len: 1}}, 12: {{Len: 1}}}), "page")
+			d.SetApplyBudget(c.budget)
+
+			err := ApplyUpdateV1(d, arrives, "load")
+
+			require.ErrorContains(t, err, "panic in the "+c.callback+" callback: boom")
+			assert.Equal(t, c.waits, d.PendingStats().DeleteRanges)
+			assert.ElementsMatch(t, []rune(c.text), []rune(d.GetText("t").ToString()))
+
+			d.SetApplyBudget(nil)
+			judgedApply(t, d, craftedUpdate(follows(ID{Client: 12}, parent, "y")), "load")
+			assert.Zero(t, d.PendingStats().DeleteRanges)
+			assert.NotContains(t, d.GetText("t").ToString(), "x")
+			assert.NotContains(t, d.GetText("t").ToString(), "y")
+		})
+	}
+}
+
+// A check can try a message on a document of its own that has a budget.
+func TestUnit_ApplyBudget_ACheckThatRefusesForAnotherBudgetRefusesItsOwnItems(t *testing.T) {
+	for _, budget := range []func(any) ApplyBudget{nil, splitsUpTo(100)} {
+		d := newJudgedParkingDoc()
+		judgedApply(t, d, abc(), "page")
+		refused := []error{&RefusedItemsError{Items: []ID{{Client: 10}}, Cause: ErrApplyBudget}, nil}
+		trace := traceLandings(d, func(any) (err error) {
+			err, refused = refused[0], refused[1:]
+			return err
+		})
+		d.SetApplyBudget(budget)
+
+		judgedApply(t, d, landingSupply(), "load")
+
+		assert.Equal(t, []string{
+			"check rest 10:0 a,20:0 b,30:0 c", "check rest 20:0 b,30:0 c",
+			"commit rest Pbc", "refused 10:0: " + ErrApplyBudget.Error(),
+		}, *trace)
 	}
 }
 
@@ -147,12 +251,13 @@ func TestUnit_ApplyBudget_ALandingPastItIsRefusedForGood(t *testing.T) {
 	}
 	refused := func(ids string) string { return "refused " + ids + ": " + ErrApplyBudget.Error() }
 	for _, c := range []struct {
-		name  string
-		names func() []GuardedMessage
-		trace []string
-		text  string
+		name     string
+		names    func() []GuardedMessage
+		trace    []string
+		text     string
+		attempts int
 	}{
-		{"with all that is ready", nil, []string{refused("10:0,10:1,10:2,10:3,20:0,30:0,30:1,30:2,30:3")}, "P"},
+		{"with all that is ready", nil, []string{refused("10:0,10:1,10:2,10:3,20:0,30:0,30:1,30:2,30:3")}, "P", 1},
 		{
 			// A refusal is told once its transaction has let go of the document.
 			"alone, in a transaction of its own, where the caller names the messages",
@@ -160,7 +265,7 @@ func TestUnit_ApplyBudget_ALandingPastItIsRefusedForGood(t *testing.T) {
 				return []GuardedMessage{messageOf("A", 10, ClockRange{0, 4}), messageOf("C", 30, ClockRange{0, 4}), messageB}
 			},
 			[]string{refused("10:0,10:1,10:2,10:3"), refused("30:0,30:1,30:2,30:3"), "check B 20:0 b", "commit B Pb" + emoji},
-			"Pb",
+			"Pb", 4,
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -169,7 +274,11 @@ func TestUnit_ApplyBudget_ALandingPastItIsRefusedForGood(t *testing.T) {
 			judgedApply(t, d, craftedUpdate(waits...), "page")
 			require.Equal(t, len(waits), d.PendingStats().Guarded)
 			trace := traceLandings(d, func(any) error { return nil })
-			d.SetApplyBudget(func(any) ApplyBudget {
+			attempts := 0
+			d.SetApplyBudget(func(origin any) ApplyBudget {
+				if _, landing := origin.(*GuardedLanding); landing {
+					attempts++
+				}
 				budget := splitsUpTo(pairCut + 1)(nil)
 				budget.HeldMessages = c.names
 				return budget
@@ -181,6 +290,7 @@ func TestUnit_ApplyBudget_ALandingPastItIsRefusedForGood(t *testing.T) {
 			assert.Contains(t, text, emoji)
 			assert.Equal(t, c.text, strings.Replace(text, emoji, "", 1))
 			assert.Equal(t, c.trace, *trace)
+			assert.Equal(t, c.attempts, attempts, "each attempt has one budget")
 			assert.Zero(t, d.PendingStats().Guarded)
 			requireDrainLinksSound(t, d)
 		})

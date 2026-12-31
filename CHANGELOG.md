@@ -44,7 +44,8 @@ v1.55.1-legion.36 and v1.55.1-legion.37 do not.
   a client's waiting structs landed or was refused, the ones behind it kept
   the whole list in memory, with the content of all that had left.
 - **`crdt`: a refused update gives its memory back.** The document gives back the
-  room that it made for the update.
+  room that it made for the update. Two things stay: a root type that a waiting
+  struct named, and the room in a map where fewer entries went than are left.
 - **`crdt`: a guarded landing past its `ApplyBudget` is refused for good** and
   reported to `Doc.OnGuardedRefused`.
 
@@ -55,7 +56,7 @@ v1.55.1-legion.36 and v1.55.1-legion.37 do not.
   each 128 bytes of that text.
 - **`crdt`: parked deletions keep to `ApplyBudget.Split`.** Where those that an
   update releases could pass it, the ones that would split a struct are given up,
-  and `ApplyBudget.GivenUp` is told how many.
+  and `ApplyBudget.GivenUp` is told which clocks they covered.
 
 ## [1.55.1-legion.37] — 2026-12-30
 

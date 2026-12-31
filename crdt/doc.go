@@ -355,7 +355,10 @@ type ApplyBudget struct {
 	// Parked deletions never pass Split. Before a drain applies those that it
 	// finds ready, it adds up what their splits could count at most. Where
 	// that is more than Split has left, the ones that would split a struct
-	// are given up: they wait no longer and delete nothing. An update that
+	// are given up: they wait no longer and delete nothing. The sum takes
+	// each split of a text that is not ASCII as one inside a surrogate pair,
+	// so deletions in such a text can be given up although their splits would
+	// have kept to Split. An update that
 	// SetJudgedOrigins leaves out has no budget of its own, so for its
 	// parked deletions the callback is asked with an origin of an
 	// unexported type.
@@ -380,10 +383,11 @@ type ApplyBudget struct {
 	// an apply that parks nothing never calls it. Nil lets every client
 	// park, as before.
 	MayParkDeletes func(ClientID) bool
-	// GivenUp, when set, is told how many ranges of parked deletions a drain gave
-	// up (Split). It runs under the document's write lock and must not call the
-	// document.
-	GivenUp func(ranges int)
+	// GivenUp, when set, is told the clocks of the parked deletions that a drain
+	// gave up (Split), by client and in order. The map is its own copy. It runs
+	// under the document's write lock, after the deletions that the drain kept,
+	// and must not call the document.
+	GivenUp func(map[ClientID][]ClockRange)
 	// HeldMessages, when set, is asked where a guarded landing of everything
 	// that is ready passes the budget. It names the messages that then land one
 	// at a time, each with a budget of its own, as HeldMessagesError.Messages
@@ -417,12 +421,13 @@ type ApplyBudget struct {
 // forms) begins, the document calls budget with the apply's origin, and the
 // apply may decode at most ApplyBudget.Decoded values, integrate at most
 // ApplyBudget.Structs structs of its own, take at most ApplyBudget.Bytes
-// bytes of content and make at most ApplyBudget.Split structs by splitting
-// items the document already held; a field below zero leaves that one apply
-// unbounded in that measure. The owner sizes each update's allowance by what
-// it can see of the update before applying it - its length, the peer it came
-// from, what the document holds already (StructCount) - keyed by the origin
-// it applies it with, as the scan budget is (WithIntegrateScanBudget).
+// bytes of content and split items the document already held for at most
+// ApplyBudget.Split, which counts a split by what it writes; a field below zero
+// leaves that one apply unbounded in that measure. The owner sizes each
+// update's allowance by what it can see of the update before applying it - its
+// length, the peer it came from, what the document holds already (StructCount) -
+// keyed by the origin it applies it with, as the scan budget is
+// (WithIntegrateScanBudget).
 //
 // An update that passes its allowance is refused with ErrApplyBudget, and like
 // every remote update a bounded document refuses it leaves the document as it
@@ -499,9 +504,10 @@ type ApplyReport struct {
 	// carries, for a struct that parked as for one that integrated, and
 	// nothing for a deleted span (applyTally.integrated).
 	Bytes int
-	// Split is the structs this apply made by splitting items the document
-	// already held, the count ApplyBudget.Split bounds, the splits of its
-	// drain of the pending queue included (countSplit).
+	// Split is what this apply's splits of items the document already held
+	// count, as ApplyBudget.Split bounds them: at least one for each struct
+	// they made, and more for one inside a surrogate pair. The splits of its
+	// drain of the pending queue are included (countSplit).
 	//
 	// A drain whose splits passed ApplyBudget.Split is taken back while
 	// the apply stands, and its splits stay counted here though the

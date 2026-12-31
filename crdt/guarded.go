@@ -131,7 +131,8 @@ func (d *Doc) OnGuardedRefused(fn func(items []ID, cause error)) {
 // and cause, after the landing's commit note and its log row and before the
 // document lock is released. A landing that only refuses has neither of those,
 // and is reported too. An attempt that drops nothing is not: its check held a
-// message, panicked, or failed without refusing items.
+// message, panicked, or failed without refusing items, or it passed its budget
+// and ApplyBudget.HeldMessages divided what it offered.
 //
 // view reads the document as Doc.View does, and expires when fn returns. fn must
 // not call methods that take the document's lock. items is fn's own copy. A
@@ -786,10 +787,11 @@ func (d *Doc) landReady() {
 				}
 				return newContainment(pieces, d.store)
 			}
-			overBudget := errors.Is(err, ErrApplyBudget)
+			// A check can refuse items with another document's ErrApplyBudget.
+			overBudget := errors.Is(err, ErrApplyBudget) && !errors.Is(err, ErrApplyCheck)
 			if overBudget {
 				d.guarded = q
-				if name := d.callApplyBudget(origin).HeldMessages; name != nil && message == nil && q.claim(name(), ready) {
+				if name := txn.boundedApply.heldMessages; name != nil && message == nil && q.claim(name(), ready) {
 					q.order, goesOn = nil, true
 					break
 				}

@@ -59,7 +59,9 @@ its budget is refused and taken back, as before.
 
 Parked deletions keep to the same budget. Where those that an update releases could
 pass it, the ones that would split a struct are given up: they wait no longer, and
-the update stands. `ApplyBudget.GivenUp` is told how many ranges it was. Where the
+the update stands. `ApplyBudget.GivenUp` is told which clocks they covered. The sum
+takes each split of a text that is not ASCII as one inside a surrogate pair, and it
+counts the splits between two owners of `Doc.SetDeleteOwners` too. Where the
 update has no budget of its own, `Doc.SetApplyBudget`'s callback is asked for one with
 an origin of an unexported type. A document without `ApplyBudget` has no such bound.
 
@@ -71,7 +73,8 @@ transaction with a budget of its own, and only one that passes it alone is refus
 ### A refused update gives its memory back
 
 A document that refuses an update gives back the room that it made for it, also where
-the update waited and was refused as it landed.
+the update waited and was refused as it landed. Two things stay: a root type that a
+waiting struct named, and the room in a map where fewer entries went than are left.
 
 ## v1.55.1-legion.37
 
