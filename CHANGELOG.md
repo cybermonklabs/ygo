@@ -33,11 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only where the room holds all of it.** Otherwise `OnPeerUpdate` refuses it and
   closes the peer with 4205, and the room's other peers are sent only the part
   that had committed.
-- **`crdt`: a cut inside a surrogate pair copies only the smaller half.** An
-  update that cut a text inside each of its pairs wrote both halves anew at
-  every cut, so it cost the square of the text's length: 26 s for 1 MiB of
-  emoji, and now under half a second. An `ApplyBudget` counts such a cut as two
-  splits.
 - **`crdt`: the guarded queue lets go of what has left it.** When the front of
   a client's waiting structs landed or was refused, the ones behind it kept
   the whole list in memory, with the content of all that had left.

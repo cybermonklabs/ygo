@@ -299,7 +299,8 @@ func (s *StructStore) getItemCleanEnd(txn *Transaction, client ClientID, clock u
 	}
 	// Split so the left half ends exactly at clock.
 	splitAt := clock - item.ID.Clock + 1
-	return splitForUpdate(txn, item, splitAt).Left
+	splitItem(txn, item, splitAt)
+	return item // item is now the left half, ending at clock
 }
 
 // getItemCleanStart returns the item starting at exactly (client, clock).
@@ -330,37 +331,7 @@ func (s *StructStore) getItemCleanStart(txn *Transaction, id ID) *Item {
 	}
 	// Split so the right half starts exactly at id.Clock.
 	splitAt := id.Clock - item.ID.Clock
-	return splitForUpdate(txn, item, splitAt)
-}
-
-// splitForUpdate is splitItem for a cut that an update can ask for as often as it
-// likes. It returns the right half, whose Left is the left half: that need not be
-// item.
-//
-// A cut inside a surrogate pair writes both halves of its text anew, so a text cut
-// inside each of its pairs would cost the square of its length. Here the larger half
-// is first cut off beside the pair, where it keeps its memory, and only the smaller
-// one is written. The commit joins the pieces that nothing came between
-// (tryMergeWithLefts).
-func splitForUpdate(txn *Transaction, item *Item, offset uint64) *Item {
-	text, isText := item.Content.(*ContentString)
-	if !isText {
-		return splitItem(txn, item, offset)
-	}
-	total := text.Len()
-	noteCut := func(right *Item) {
-		if txn.needsCuts() {
-			txn.beginExtras().bisected.note(right.ID, "")
-		}
-	}
-	switch _, inPair := indexUTF16(text.Str, int(offset), text.utf16Len); {
-	case inPair && offset <= total/2 && offset+1 < total:
-		noteCut(splitItem(txn, item, offset+1))
-	case inPair && offset > total/2 && offset > 1:
-		item, offset = splitItem(txn, item, offset-1), 1
-		noteCut(item)
-	}
-	return splitItem(txn, item, offset)
+	return splitItem(txn, item, splitAt)
 }
 
 // addPendingMove records a ContentMove whose target was not resolvable at

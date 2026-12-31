@@ -6,10 +6,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
-	"unicode/utf16"
 
 	"github.com/stretchr/testify/require"
 
@@ -284,95 +282,6 @@ func TestUnit_Content_Splice_ContentCutAtEachClockAllocatesWhatItsLengthDoes(t *
 				t.Logf("%.0f bytes for each of %d clocks, %.0f for each of %d", few, short, many, long)
 				require.Less(t, many, 2*few)
 			})
-		}
-	}
-}
-
-// A page can cut a text of emoji inside each of them with one frame, in any order,
-// and the cuts allocate what the text's length does.
-func TestUnit_StructStore_ATextCutInsideEachPairAllocatesWhatItsLengthDoes(t *testing.T) {
-	const short, long = 500, 5000
-	ofText := func(d *Doc) *abstractType { return &d.GetText("t").abstractType }
-	deleting := func(first uint64) func(order []int) []byte {
-		return func(order []int) []byte {
-			ranges := make([]DeleteRange, len(order))
-			for i, pair := range order {
-				ranges[i] = DeleteRange{Clock: 2*uint64(pair) + first, Len: 1}
-			}
-			ds := newDeleteSet()
-			ds.clients[9] = ranges
-			return encodeStructStoreV1(nil, ds, nil)
-		}
-	}
-	for _, kind := range []struct {
-		name  string
-		frame func(order []int) []byte
-		left  string
-	}{
-		{"deleting first halves", deleting(0), "\ufffd"},
-		{"deleting second halves", deleting(1), "\ufffd"},
-		{"inserting between the halves", func(order []int) []byte {
-			items := make([]*Item, len(order))
-			for i, pair := range order {
-				at := 2 * uint64(pair)
-				items[i] = &Item{ID: ID{Client: 10, Clock: uint64(i)}, Origin: &ID{Client: 9, Clock: at}, OriginRight: &ID{Client: 9, Clock: at + 1}, Content: NewContentString("-")}
-			}
-			return craftedUpdate(items...)
-		}, "\ufffd-\ufffd"},
-	} {
-		for _, order := range []struct {
-			name string
-			sort func(pairs []int)
-		}{
-			{"from the front", func([]int) {}},
-			{"from the back", slices.Reverse[[]int]},
-			{"in random order", func(pairs []int) {
-				rand.New(rand.NewPCG(1, 2)).Shuffle(len(pairs), func(i, j int) { pairs[i], pairs[j] = pairs[j], pairs[i] })
-			}},
-		} {
-			t.Run(kind.name+" "+order.name, func(t *testing.T) {
-				perPair := func(n int) (fewest float64) {
-					pairs := make([]int, n)
-					for i := range pairs {
-						pairs[i] = i
-					}
-					order.sort(pairs)
-					text, frame := writtenBy(ofText, NewContentString(strings.Repeat("\U0001f600", n)), nil), kind.frame(pairs)
-					fewest = math.Inf(1)
-					for range 3 {
-						d := New(WithGC(false))
-						require.NoError(t, ApplyUpdateV1(d, text, nil))
-						var before, after runtime.MemStats
-						runtime.ReadMemStats(&before)
-						err := ApplyUpdateV1(d, frame, nil)
-						runtime.ReadMemStats(&after)
-						require.NoError(t, err)
-						require.Equal(t, strings.Repeat(kind.left, n), d.GetText("t").ToString())
-						fewest = min(fewest, float64(after.TotalAlloc-before.TotalAlloc)/float64(n))
-					}
-					return fewest
-				}
-				few, many := perPair(short), perPair(long)
-				t.Logf("%.0f bytes for each of %d pairs, %.0f for each of %d", few, short, many, long)
-				require.Less(t, many, 2*few)
-			})
-		}
-	}
-}
-
-// A text is cut where JavaScript cuts it, whichever end the cut is nearer to.
-func TestUnit_SplitUTF16_CutsWhereUTF16Does(t *testing.T) {
-	rng := rand.New(rand.NewPCG(3, 4))
-	for range 200 {
-		var text strings.Builder
-		for range rng.IntN(12) {
-			text.WriteString([]string{"a", "\u00e9", "\u6f22", "\U0001f600"}[rng.IntN(4)])
-		}
-		units := utf16.Encode([]rune(text.String()))
-		for offset := range len(units) + 1 {
-			left, right := splitUTF16(text.String(), offset, len(units))
-			require.Equal(t, string(utf16.Decode(units[:offset])), left, "%q at %d", text.String(), offset)
-			require.Equal(t, string(utf16.Decode(units[offset:])), right, "%q at %d", text.String(), offset)
 		}
 	}
 }

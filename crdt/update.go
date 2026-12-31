@@ -694,7 +694,7 @@ func encodeContent(enc *encoding.Encoder, c Content, offset uint64) {
 	case *ContentString:
 		// Emit only the tail from `offset`. splitUTF16 emits a leading U+FFFD
 		// when offset bisects a surrogate pair, matching Yjs's mid-surrogate slice.
-		_, tail := splitUTF16(ct.Str, int(min(offset, uint64(ct.utf16Len))), ct.utf16Len)
+		_, tail := splitUTF16(ct.Str, int(min(offset, uint64(ct.utf16Len))))
 		enc.WriteVarString(tail)
 	case *ContentEmbed:
 		// Yjs V1 encodes the embed via writeJSON = writeVarString(JSON.stringify).
