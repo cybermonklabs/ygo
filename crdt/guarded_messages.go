@@ -221,9 +221,6 @@ func cutItems(items []*Item, edges []uint64) []*Item {
 				it = right
 			}
 		}
-		if cuts {
-			it.Content = it.Content.Copy() // the last piece would keep all of the array alive
-		}
 		cut = append(cut, it)
 	}
 	return cut
