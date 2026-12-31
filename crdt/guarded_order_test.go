@@ -183,8 +183,9 @@ func randomLandings(seed uint64, step func(*Doc)) []string {
 // The order kept from one landing to the next is the one that reading the
 // queue again before each of them gives.
 func TestUnit_HeldMessagesError_AKeptOrderIsTheOneReadAgain(t *testing.T) {
-	seen := make(map[string]int)
-	for seed := range uint64(3000) {
+	t.Parallel()
+	seeds, seen := raceSeeds(3000), make(map[string]int)
+	for seed := range uint64(seeds) {
 		kept, again := randomLandings(seed, func(*Doc) {}), randomLandings(seed, forgetOrder)
 		require.Equal(t, again, kept, "seed %d", seed)
 		for _, line := range kept {
@@ -193,7 +194,7 @@ func TestUnit_HeldMessagesError_AKeptOrderIsTheOneReadAgain(t *testing.T) {
 		}
 	}
 	for _, word := range []string{"check", "commit", "refused", "waiting", "later:"} {
-		assert.Greater(t, seen[word], 100, "the random runs hardly ever reach %q", word)
+		assert.Greater(t, seen[word], seeds/30, "the random runs hardly ever reach %q", word)
 	}
 }
 
@@ -413,7 +414,10 @@ func (m manyMessages) waits(tb testing.TB, n int) *Doc {
 // must not cost more for the others that wait beside it. What it allocates says
 // so on any machine, which a time does not.
 func TestUnit_HeldMessagesError_ALandingCostsTheSameBesideManyMessages(t *testing.T) {
-	const few, many = 100, 1000
+	few, many := 100, 1000
+	if raceEnabled {
+		many = 300 // the race detector makes a thousand messages slow
+	}
 	supply := landingSupply()
 	for _, shape := range manyMessageShapes {
 		t.Run(shape.name, func(t *testing.T) {

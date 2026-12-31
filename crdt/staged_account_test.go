@@ -336,7 +336,7 @@ func deletedAt(d *Doc, id ID) bool {
 // each way in which one breaks the rule that SetStagedReplay states.
 func searchAccounts(t *testing.T, send accountSend) {
 	t.Helper()
-	const rooms = 2000
+	rooms := raceSeeds(2000)
 	broken, seen := map[string]int{}, map[string]int{
 		"frames that leave a rest": 0, "frames of several commits": 0,
 		"frames between two commits": 0, "messages refused as they landed": 0,
@@ -367,6 +367,7 @@ func searchAccounts(t *testing.T, send accountSend) {
 }
 
 func TestUnit_StagedReplay_EachStructOfAFrameIsInOnePlace(t *testing.T) {
+	t.Parallel()
 	searchAccounts(t, func(d *Doc, update []byte, origin any) ([]byte, error) {
 		landed, held, err := ApplyUpdateV1Held(d, update, origin)
 		switch {

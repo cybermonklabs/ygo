@@ -1331,6 +1331,7 @@ func TestUnit_PartialApplyError_SaysWhyTheRestIsNotKept(t *testing.T) {
 // A server that relays Integrated alone sends the other pages all that a frame
 // committed, also where it answers that a rest is left.
 func TestUnit_ApplyUpdateV1Outcome_EachStructOfAFrameIsInOnePlace(t *testing.T) {
+	t.Parallel()
 	searchAccounts(t, func(d *Doc, update []byte, origin any) ([]byte, error) {
 		var out ApplyOutcome
 		err := ApplyUpdateV1OutcomeInto(d, update, origin, &out)

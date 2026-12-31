@@ -58,7 +58,8 @@ func TestUnit_BuildDeleteSet_MatchesReferenceOnRandomStores(t *testing.T) {
 // texts, arrays and maps, with moves and deletes, GC on and off, and syncs
 // them in random order, checking every peer's delete set after each step.
 func TestUnit_BuildDeleteSet_MatchesReferenceOnRandomDocs(t *testing.T) {
-	for seed := range uint64(200) {
+	t.Parallel()
+	for seed := range uint64(raceSeeds(200)) {
 		r := rand.New(rand.NewPCG(seed, 0))
 		gc := seed%2 == 0
 		docs := make([]*Doc, 3)

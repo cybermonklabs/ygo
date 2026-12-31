@@ -23,6 +23,7 @@ func fuzzIter() uint64 {
 
 // TestFuzzConvergence runs the fixed CI seed set; deterministic, no node.
 func TestFuzzConvergence(t *testing.T) {
+	t.Parallel()
 	n := fuzzIter()
 	for seed := uint64(0); seed < n; seed++ {
 		peers, err := fuzz.RunGo(fuzz.Generate(seed))
@@ -43,6 +44,7 @@ func TestFuzzConvergence(t *testing.T) {
 // (move+delete mis-delete; insert-beyond-end into a moved array) are of exactly
 // this class.
 func TestFuzzConvergenceMoves(t *testing.T) {
+	t.Parallel()
 	n := fuzzIter()
 	for seed := uint64(0); seed < n; seed++ {
 		peers, err := fuzz.RunGo(fuzz.GenerateWith(seed, fuzz.GenOpts{Moves: true}))

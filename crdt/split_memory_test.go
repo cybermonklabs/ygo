@@ -381,6 +381,7 @@ func TestUnit_Content_Splice_ContentCutAtEachClockAllocatesWhatItsLengthDoes(t *
 // are cut and joined in random order, and each keeps its own clocks throughout.
 // No part holds more beside itself than it is long.
 func TestUnit_Content_Splice_PartsOfOneMemoryStayApart(t *testing.T) {
+	t.Parallel()
 	type part struct {
 		content Content
 		want    []any
@@ -416,6 +417,7 @@ func TestUnit_Content_Splice_PartsOfOneMemoryStayApart(t *testing.T) {
 		{"JSON array", func(want []any) Content { return NewContentJSON(append([]any{}, want...)...) }},
 	} {
 		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
 			for seed := range uint64(raceSeeds(40)) {
 				rng := rand.New(rand.NewPCG(seed, 7))
 				want := make([]any, 200)
