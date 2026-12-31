@@ -204,10 +204,12 @@ var ErrParkedDeleteRefused = fmt.Errorf("%w: it would park a deletion under a cl
 // an allowance of its own, the bound again; a drain that would pass it is taken
 // back and the queue parked again as it was, while the update stands, and the
 // queue is drained again once an apply brings a clock it waits on further
-// (apply_rollback.go). Such a document refuses a remote update carrying a
-// subdocument or a move. Zero or negative, the default, sets no bound. Local
-// transactions are never bounded: their inserts name both neighbours. A budget
-// (WithIntegrateScanBudget) takes the bound's place while it is set.
+// (apply_rollback.go). A guarded landing (SetGuardedParking) that passes the
+// bound is refused for good, as WithIntegrateScanBudget says. Such a document
+// refuses a remote update carrying a subdocument or a move. Zero or negative,
+// the default, sets no bound. Local transactions are never bounded: their
+// inserts name both neighbours. A budget (WithIntegrateScanBudget) takes the
+// bound's place while it is set.
 func WithMaxIntegrateScan(n int) DocOption {
 	return func(d *Doc) { d.maxIntegrateScan = n }
 }
@@ -238,7 +240,9 @@ func (d *Doc) SetMaxIntegrateScan(n int) {
 // stands, and the queue is drained again once an apply brings a clock it waits
 // on further (apply_rollback.go). A guarded landing (SetGuardedParking) is an
 // apply with an allowance of its own, and one that passes it is refused for
-// good, as one past its ApplyBudget is.
+// good, as one past its ApplyBudget is: all that was ready, whoever sent it,
+// unless ApplyBudget.HeldMessages divides it. Only OnGuardedRefused and
+// SetGuardedRefusalNote tell of it.
 //
 // An owner keeping an account of scans learns what each apply cost from
 // Transaction.IntegrateScanned in an OnAfterTransaction observer when the
@@ -393,11 +397,13 @@ type ApplyBudget struct {
 	// and must not call the document.
 	GivenUp func(map[ClientID][]ClockRange)
 	// HeldMessages, when set, is asked where a guarded landing of everything
-	// that is ready passes the budget. It names the messages that then land one
-	// at a time, each with a budget of its own, as HeldMessagesError.Messages
-	// does. So only the message that passes it alone is refused. Where it is nil
-	// or names nothing of the landing, all that was ready is refused. It runs
-	// under the document's write lock and must not call the document.
+	// that is ready passes the budget or the document's scan bound or budget
+	// (WithMaxIntegrateScan, WithIntegrateScanBudget). It names the messages
+	// that then land one at a time, each with budgets of its own, as
+	// HeldMessagesError.Messages does. So only the message that passes one alone
+	// is refused. Where it is nil or names nothing of the landing, all that was
+	// ready is refused, whoever sent it. It runs under the document's write lock
+	// and must not call the document.
 	HeldMessages func() []GuardedMessage
 	// Integrated, when set, is called once for the apply, after it has
 	// integrated the update and the document's apply check, if any, has

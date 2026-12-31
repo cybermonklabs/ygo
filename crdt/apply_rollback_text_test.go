@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -62,6 +63,47 @@ func TestUnit_ApplyRollback_ARefusedSplitGivesTheCharacterBack(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The halves of a refused update lie apart and in a row in the lists of two clients.
+func TestUnit_ApplyRollback_ARefusedUpdateGivesEachOfManyCharactersBack(t *testing.T) {
+	const pairs = 8
+	text := "a" + strings.Repeat("\U00010000", pairs) + "b"
+	inside := func(pair int) uint64 { return uint64(2 + 2*pair) }
+	const freed, last = 2, pairs - 1
+	places := []uint64{inside(freed) + 1, inside(freed) - 1, inside(freed), inside(0), inside(4), inside(5), inside(6), inside(last)}
+	inserts := make([]*Item, 0, 2*len(places))
+	for i, at := range places {
+		for _, held := range []ClientID{10, 11} {
+			inserts = append(inserts, &Item{
+				ID: ID{Client: held + 20, Clock: uint64(i)}, Content: NewContentString("x"),
+				Origin: &ID{Client: held, Clock: at - 1}, OriginRight: &ID{Client: held, Clock: at},
+			})
+		}
+	}
+	state := craftedUpdate(append([]*Item{
+		rootItem(ID{Client: 10}, "t", nil, NewContentString(text)),
+		rootItem(ID{Client: 11}, "u", nil, NewContentString(text)),
+	}, followers(utf16Len(text), 3)...)...)
+	update := craftedUpdate(inserts...)
+	d := New(WithClientID(7), WithGC(false))
+	judgedApply(t, d, state, nil)
+	before, structs := EncodeStateAsUpdateV1(d, nil), d.StructCount()
+	d.SetApplyCheck(refuseEverything)
+
+	for range 2 {
+		requireCheckRefused(t, ApplyUpdateV1(d, update, nil), errCheckRefused)
+		requireUntouched(t, d, before, text)
+		require.Equal(t, text, d.GetText("u").ToString())
+		require.Equal(t, structs, d.StructCount())
+	}
+
+	accepted := New(WithClientID(8), WithGC(false))
+	judgedApply(t, accepted, state, nil)
+	judgedApply(t, accepted, update, nil)
+	d.SetApplyCheck(passEverything)
+	judgedApply(t, d, update, nil)
+	assert.Equal(t, EncodeStateAsUpdateV1(accepted, nil), EncodeStateAsUpdateV1(d, nil), "the update lands as on a document that never refused it")
 }
 
 // A keyed run and deleted text are given back the same way, and the key keeps

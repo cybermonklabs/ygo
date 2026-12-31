@@ -17,6 +17,8 @@ make a document do. No wire format changes.
 - **`crdt`: a guarded landing past its scan budget is refused for good** and
   reported to `Doc.OnGuardedRefused`, as one past its `ApplyBudget` is. It stayed in
   the queue before.
+- **`crdt`: a refused update's cut characters are put back in one pass** over each
+  client's list.
 
 ### Changed
 

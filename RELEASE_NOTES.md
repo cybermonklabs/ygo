@@ -21,7 +21,9 @@ deletions that an update releases are given up by the same count.
 
 A guarded message whose landing passes the allowance of `WithIntegrateScanBudget` is
 refused and reported to `Doc.OnGuardedRefused`, as one past its `ApplyBudget` is. It
-stayed in the queue before.
+stayed in the queue before. The bound of `WithMaxIntegrateScan` does the same. A
+landing offers everything that is ready, and all of it is refused, whoever sent it,
+unless `ApplyBudget.HeldMessages` names the messages that then land one at a time.
 
 ## v1.55.1-legion.38
 

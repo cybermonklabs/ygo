@@ -787,7 +787,8 @@ func (d *Doc) landReady() {
 				}
 				return newContainment(pieces, d.store)
 			}
-			// A check can refuse items with another document's ErrApplyBudget.
+			// A check can refuse items with the ErrApplyBudget or the ErrIntegrateScanBudget of
+			// another document.
 			overBudget := (errors.Is(err, ErrApplyBudget) || errors.Is(err, ErrIntegrateScanBudget)) && !errors.Is(err, ErrApplyCheck)
 			if overBudget {
 				d.guarded = q
@@ -795,7 +796,7 @@ func (d *Doc) landReady() {
 					q.order, goesOn = nil, true
 					break
 				}
-				// What passed the budget would pass it again.
+				// What passed either budget would pass it again.
 				origin.refusedRoots = ready.ids()
 			}
 			if dropped := pieces.refused(err, origin, message, contained); len(dropped) > 0 {
