@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.37.1] — 2026-12-31
+
+Fork release: v1.55.1-legion.37 with one fix. No wire format or API changes.
+It does not hold the changes of v1.55.1-legion.34, v1.55.1-legion.35,
+v1.55.1-legion.38 and v1.55.1-legion.39.
+
+### Fixed
+
+- **`crdt`: the rest of a struct that the document holds in part goes under the
+  parent of the part that it holds,** as in each document that reads its encoded
+  state. It went under the parent that the update named before. The collection of
+  a deleted type goes back up by the type that it came down from.
+
 ## [1.55.1-legion.37] — 2026-12-30
 
 Fork release: v1.55.1-legion.36 with fixes to what a document keeps in
