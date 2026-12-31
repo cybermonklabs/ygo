@@ -37,9 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.55.1-legion.37] — 2026-12-30
 
 Fork release: v1.55.1-legion.36 with fixes to what a document keeps in
-memory. No wire format or API changes. Two `ContentString` with one text can
-now differ under `reflect.DeepEqual`: compare `Str`. Like it, this release
-does not hold the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+memory. No wire format changes. `ContentString`, `ContentAny` and `ContentJSON`
+have a new field, so two with the same content can differ under
+`reflect.DeepEqual`: compare `Str` or `Vals`. A literal of the last two must
+name its field. Like it, this release does not hold the changes of
+v1.55.1-legion.34 and v1.55.1-legion.35.
 
 ### Fixed
 
@@ -51,7 +53,8 @@ does not hold the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
   of its clocks from the front, which copied the rest at every cut, now
   copies about its length in all, as it does for a text. There are two
   exceptions, both as before. A cut inside a surrogate pair writes both
-  halves of the text anew, and the texts of one V2 update share one string.
+  halves of the text anew, and the texts, map keys and root names of one V2
+  update share one string.
 - **`encoding`: a binary value inside an Any value has bytes of its own.**
   `ReadAny` returned a slice of the buffer it read, which kept the whole
   update in memory for as long as the document held the value.

@@ -206,25 +206,14 @@ func TestUnit_ContentAny_AMapHoldsRoomForItsEntries(t *testing.T) {
 		}, map[string]any{"outer": []any{entry}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			enc := encoding.NewEncoder()
-			enc.WriteVarUint(1) // one client
-			enc.WriteVarUint(1) // one struct
-			enc.WriteVarUint(9)
-			enc.WriteVarUint(0)
-			enc.WriteUint8(wireAny)
-			enc.WriteVarUint(1) // the parent is a root type
-			enc.WriteVarString("t")
-			enc.WriteVarUint(1) // one value
-			c.value(enc)
-			enc.WriteVarUint(0) // no deletions
-			frame := bytes.Clone(enc.Bytes())
+			frame := anyValueUpdate(c.value)
 			before := rv10HeapAlloc()
 			doc := New(WithClientID(1))
 			require.NoError(t, ApplyUpdateV1(doc, frame, nil))
 			held := int64(rv10HeapAlloc()) - int64(before)
 			t.Logf("%d bytes received, %d held", len(frame), held)
 			require.Less(t, held, int64(64<<10))
-			require.Equal(t, []any{c.want}, doc.GetArray("t").ToSlice())
+			require.Equal(t, []any{c.want, nil, nil}, doc.GetArray("dense").ToSlice())
 			runtime.KeepAlive(frame)
 		})
 	}

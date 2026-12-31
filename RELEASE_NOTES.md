@@ -41,10 +41,12 @@ only the part that had committed.
 ## v1.55.1-legion.37
 
 This fork release is v1.55.1-legion.36 with fixes to what a document keeps
-in memory. There are no wire format or API changes. Two `ContentString`
-with one text can now differ under `reflect.DeepEqual`, because each records
-what its memory holds: compare `Str`. Like it, this release does not hold
-the changes of v1.55.1-legion.34 and v1.55.1-legion.35.
+in memory. There are no wire format changes. `ContentString`, `ContentAny` and
+`ContentJSON` have a new field that records what their memory holds. So two
+with the same content can differ under `reflect.DeepEqual`: compare `Str` or
+`Vals`. A literal of `ContentAny` or `ContentJSON` must name its field. Like
+it, this release does not hold the changes of v1.55.1-legion.34 and
+v1.55.1-legion.35.
 
 ### A part of a split holds little beside itself
 
@@ -55,12 +57,14 @@ splits it, so the little that it left could keep all of the rest.
 
 A split now gives the smaller half memory of its own. The larger half
 stays where it is until the parts taken from that memory outweigh it, and
-then moves too. So a part holds about twice its own size at most, and
-cutting content at each of its clocks copies about its length in all.
+then moves too. So a part holds about twice its own size at most. Cutting
+content at each of its clocks copies about its length in all from the front
+or the back, and a little more where the cuts halve it.
 
 There are two exceptions, both as before. A cut inside a surrogate pair
-writes both halves of the text anew. The texts that came in one V2 update
-share one string, which stays as long as one of them does.
+writes both halves of the text anew. The texts, map keys and root names that
+came in one V2 update share one string, which stays as long as one of them
+does.
 
 ### A binary value holds its own bytes
 
