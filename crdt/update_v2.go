@@ -522,7 +522,7 @@ func encodeContentV2(enc *v2Encoder, c Content, offset uint64) {
 	case *ContentString:
 		// Emit only the tail from `offset`. splitUTF16 emits a leading U+FFFD
 		// when offset bisects a surrogate pair, matching Yjs's mid-surrogate slice.
-		_, tail := splitUTF16(ct.Str, int(min(offset, uint64(ct.utf16Len))), ct.utf16Len)
+		_, tail := ct.splitUTF16(int(min(offset, uint64(ct.utf16Len))))
 		enc.writeString(tail)
 	case *ContentEmbed:
 		enc.restEnc.WriteAny(ct.Val)
@@ -808,6 +808,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 	}
 	applying = true
+	txn.applyJournal().expectInserts(len(group) + len(pending))
 	if numClients == 1 {
 		if pending, err = integrateGroup(txn, group, sv.Clock(groupClient), pending); err != nil {
 			return wrapUpdateErr(err)

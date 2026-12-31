@@ -312,10 +312,10 @@ func (t *Transaction) changesDocAmong(clients []ClientID) bool {
 // transaction that applies a part of a frame and kept that list. It can name one
 // twice, or one whose structs only wait.
 func (t *Transaction) touchedClients() (clients []ClientID, known bool) {
-	if t.frame == nil || t.frame.now == nil || t.frame.journal.check == nil {
+	if t.frame == nil || t.frame.now == nil {
 		return nil, false
 	}
-	return t.frame.journal.touched, true
+	return t.frame.touched.clients, t.frame.touched.known
 }
 
 // Ctx returns the context associated with this transaction. Transactions

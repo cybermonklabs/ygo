@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"cmp"
+	"iter"
 	"slices"
 	"sort"
 	"strings"
@@ -39,13 +40,20 @@ type InsertedItem struct {
 // items and items that only parked are not. It costs the number of items
 // integrated under parent, not the size of that parent or document. It returns
 // nil outside an apply check. The returned items and their content are read-only.
+// It makes the slice anew for each call, and InsertedUnder needs none.
 func (v *ApplyView) Inserted(parent SharedType) []InsertedItem {
-	v.reads(parent.baseType())
-	j := v.judging()
-	if j == nil {
-		return nil
+	return slices.Collect(v.InsertedUnder(parent))
+}
+
+// InsertedUnder is what Inserted returns, one item at a time. An update can put
+// very many items under one parent.
+func (v *ApplyView) InsertedUnder(parent SharedType) iter.Seq[InsertedItem] {
+	return func(yield func(InsertedItem) bool) {
+		v.reads(parent.baseType())
+		if j := v.judging(); j != nil {
+			j.inserted.under(parent.baseType())(yield)
+		}
 	}
-	return j.inserted[parent.baseType()]
 }
 
 // EachInserted calls visit for each item this judged apply integrated, under
@@ -70,11 +78,8 @@ func (v *ApplyView) EachInserted(visit func(InsertedItem) bool) {
 	if j == nil {
 		return
 	}
-	next := make(map[*abstractType]int)
-	for _, parent := range j.insertedOrder {
-		at := next[parent]
-		next[parent] = at + 1
-		if !visit(j.inserted[parent][at]) {
+	for at := range j.inserted.entries {
+		if !visit(j.inserted.item(at)) {
 			return
 		}
 	}
@@ -220,29 +225,11 @@ func (v *ApplyView) Deleted(t SharedType) bool {
 	return at.item != nil && at.item.Deleted
 }
 
-func (j *applyJournal) noteInserted(parent *abstractType, inserted InsertedItem) {
-	if j.inserted == nil {
-		j.inserted = make(map[*abstractType][]InsertedItem)
-	}
-	j.inserted[parent] = append(j.inserted[parent], inserted)
-	j.insertedOrder = append(j.insertedOrder, parent)
-}
-
-// insertedItem is item as it integrates, whatever later splits it.
-func insertedItem(item *Item) InsertedItem {
-	inserted := InsertedItem{ID: item.ID, Key: parentSubKey(item.ParentSub)}
-	inserted.Content, inserted.Type, inserted.Values = readContent(item)
-	inserted.Content = contentHeader(inserted.Content)
-	return inserted
-}
-
 // contentHeader is content with a header of its own, since splits and merges
 // change an item's content header but not the values it holds.
-func contentHeader(content any) any {
-	if wrapped, isContent := content.(Content); isContent {
-		if header := copySplitContent(wrapped); header != nil {
-			return header
-		}
+func contentHeader(content Content) Content {
+	if header := copySplitContent(content); header != nil {
+		return header
 	}
 	return content
 }
@@ -380,26 +367,27 @@ func deletedItem(item *Item, inserted bool) DeletedItem {
 	if _, unopened := item.Parent.owner.(*rawType); !unopened {
 		deleted.Parent = item.Parent.owner
 	}
-	deleted.Content, deleted.Type, deleted.Values = readContent(item)
+	deleted.Content, deleted.Type, deleted.Values = readContent(item.Content, item.ParentSub != nil)
 	return deleted
 }
 
-// readContent is item's Content, Type and Values as InsertedItem has them.
-func readContent(item *Item) (content any, nested SharedType, values []any) {
-	if ct, ok := item.Content.(*ContentType); ok && ct.Type != nil {
+// readContent is the Content, Type and Values that InsertedItem has for an item
+// that holds held, a keyed entry or not.
+func readContent(held Content, keyed bool) (content any, nested SharedType, values []any) {
+	if ct, ok := held.(*ContentType); ok && ct.Type != nil {
 		nested = ct.Type.owner
 	}
-	if item.ParentSub == nil {
-		return item.Content, nested, nil
+	if !keyed {
+		return held, nested, nil
 	}
 	if nested != nil {
 		return nested, nested, nil
 	}
-	if value, plain := lastPlainVal(item.Content); plain {
-		values, _ = plainVals(item.Content)
+	if value, plain := lastPlainVal(held); plain {
+		values, _ = plainVals(held)
 		return value, nil, values
 	}
-	return item.Content, nil, nil
+	return held, nil, nil
 }
 
 // since is what ds has gained since it was before.

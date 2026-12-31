@@ -53,49 +53,6 @@ func utf16Len(s string) int {
 // replacementChar is U+FFFD, emitted when a split lands inside a surrogate pair.
 const replacementChar = "�"
 
-// splitUTF16 splits s at the given UTF-16 code-unit offset and returns the
-// (left, right) substrings. Total UTF-16 length is preserved.
-//
-// If offset falls in the middle of a surrogate pair — i.e. it bisects a
-// supplementary character (U+10000 and above), which occupies 2 UTF-16 code
-// units — the straddled character is replaced by U+FFFD on BOTH halves. This
-// matches how JavaScript (and therefore Yjs) slices a string mid-surrogate:
-// String.prototype.slice yields a lone surrogate on each side, which normalises
-// to the replacement character. The 2-unit character becomes two 1-unit
-// replacement chars, so left has exactly `offset` units and right the rest.
-// Verified against yjs@13.6.30; see TestUnit_YText_Insert_MidSurrogate_MatchesYjs.
-//
-// It counts from the nearer end of s, whose length in code units is length. So the
-// cuts of one text read each byte of it a logarithmic number of times in all,
-// whatever their order.
-func splitUTF16(s string, offset, length int) (left, right string) {
-	if offset >= length {
-		return s, ""
-	}
-	if len(s) == length { // each code unit is one byte
-		return s[:offset], s[offset:]
-	}
-	at, units := 0, 0
-	if offset <= length/2 {
-		for units < offset {
-			r, size := utf8.DecodeRuneInString(s[at:])
-			at, units = at+size, units+utf16.RuneLen(r)
-		}
-		if units > offset { // offset bisects the supplementary rune before at
-			return s[:at-utf8.UTFMax] + replacementChar, replacementChar + s[at:]
-		}
-		return s[:at], s[at:]
-	}
-	for at, units = len(s), length; units > offset; {
-		r, size := utf8.DecodeLastRuneInString(s[:at])
-		at, units = at-size, units-utf16.RuneLen(r)
-	}
-	if units < offset { // offset bisects the supplementary rune after at
-		return s[:at] + replacementChar, replacementChar + s[at+utf8.UTFMax:]
-	}
-	return s[:at], s[at:]
-}
-
 // ContentDeleted is a tombstone. It replaces real content when an item is
 // deleted but must stay in the linked list to preserve position references.
 type ContentDeleted struct{ length uint64 }
@@ -146,6 +103,49 @@ func (c *ContentString) Copy() Content {
 	return &cp
 }
 
+// splitUTF16 splits the text at the given UTF-16 code-unit offset and returns the
+// (left, right) substrings. Total UTF-16 length is preserved.
+//
+// If offset falls in the middle of a surrogate pair — i.e. it bisects a
+// supplementary character (U+10000 and above), which occupies 2 UTF-16 code
+// units — the straddled character is replaced by U+FFFD on BOTH halves. This
+// matches how JavaScript (and therefore Yjs) slices a string mid-surrogate:
+// String.prototype.slice yields a lone surrogate on each side, which normalises
+// to the replacement character. The 2-unit character becomes two 1-unit
+// replacement chars, so left has exactly `offset` units and right the rest.
+// Verified against yjs@13.6.30; see TestUnit_YText_Insert_MidSurrogate_MatchesYjs.
+//
+// It counts from the nearer end, so that cuts from either end of a long text each
+// read only what they cut off.
+func (c *ContentString) splitUTF16(offset int) (left, right string) {
+	s, length := c.Str, c.utf16Len
+	if offset >= length {
+		return s, ""
+	}
+	if len(s) == length { // each code unit is one byte
+		return s[:offset], s[offset:]
+	}
+	at, units := 0, 0
+	if offset <= length/2 {
+		for units < offset {
+			r, size := utf8.DecodeRuneInString(s[at:])
+			at, units = at+size, units+utf16.RuneLen(r)
+		}
+		if units > offset { // offset bisects the supplementary rune before at
+			return s[:at-utf8.UTFMax] + replacementChar, replacementChar + s[at:]
+		}
+		return s[:at], s[at:]
+	}
+	for at, units = len(s), length; units > offset; {
+		r, size := utf8.DecodeLastRuneInString(s[:at])
+		at, units = at-size, units-utf16.RuneLen(r)
+	}
+	if units < offset { // offset bisects the supplementary rune after at
+		return s[:at] + replacementChar, replacementChar + s[at+utf8.UTFMax:]
+	}
+	return s[:at], s[at:]
+}
+
 // Splice gives the smaller half memory of its own and leaves the larger half
 // where it is until what others took of that memory outweighs it. Copying the
 // larger half at every split would cost the square of the text's length for a
@@ -156,7 +156,7 @@ func (c *ContentString) Splice(offset uint64) Content {
 		panic("crdt: ContentString splice offset out of bounds")
 	}
 	n := int(offset)
-	left, right := splitUTF16(c.Str, n, c.utf16Len)
+	left, right := c.splitUTF16(n)
 	whole := len(c.Str)
 	half := &ContentString{Str: right, utf16Len: c.utf16Len - n, slack: c.slack}
 	c.Str, c.utf16Len = left, n

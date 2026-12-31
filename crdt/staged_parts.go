@@ -53,14 +53,18 @@ func spanOf(ranges []ClockRange) ClockRange {
 func (f *stagedFrame) divide(txn *Transaction, deletes DeleteSet, lists ...[]*Item) error {
 	items := make(map[ClientID][]*Item)
 	for _, list := range lists {
-		for _, item := range list {
-			items[item.ID.Client] = append(items[item.ID.Client], item)
+		for len(list) > 0 {
+			client, run := list[0].ID.Client, 1
+			for run < len(list) && list[run].ID.Client == client {
+				run++
+			}
+			items[client] = append(items[client], list[:run]...)
+			list = list[run:]
 		}
 	}
-	f.structs, f.carried = make(map[ClientID][]ClockRange), make(map[ClientID][]ClockRange)
+	f.carried = make(map[ClientID][]ClockRange, len(items))
 	for client, run := range items {
-		f.structs[client] = clocksOf(run)
-		f.carried[client] = mergeRanges(f.structs[client])
+		f.carried[client] = joinedClocksOf(run)
 	}
 	f.given = askCaller("SetStagedReplay", f.owed, txn.Origin)
 	parts := make(map[int]*stagedPart)
@@ -158,7 +162,7 @@ func (f *stagedFrame) leaveToFirst(parts map[int]*stagedPart, kind func(*OwedPar
 // clocks or a waiting struct begin and end. It gives nobody the structs that wait.
 func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stagedPart, part func(int) *stagedPart) error {
 	const queue = -1
-	f.repeats, f.shared = make(map[ClientID][]ClockRange), make(map[ClientID][]stagedPiece)
+	f.structs, f.repeats, f.shared = make(map[ClientID][]ClockRange), make(map[ClientID][]ClockRange), make(map[ClientID][]stagedPiece)
 	spans := make(map[ClientID]ClockRange, len(all))
 	for client, carried := range f.carried {
 		if len(carried) > 0 {
@@ -193,7 +197,8 @@ func (f *stagedFrame) divideStructs(d *Doc, all map[ClientID][]*Item, own *stage
 		for _, o := range owners {
 			edges = append(edges, o.Clock, o.end())
 		}
-		wholes := f.structs[client]
+		wholes := clocksOf(items)
+		f.structs[client] = wholes
 		for _, whole := range wholes {
 			if len(clocksNear(whole, waiting)) > 0 {
 				f.repeats[client] = append(f.repeats[client], whole)

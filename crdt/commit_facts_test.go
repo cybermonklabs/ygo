@@ -198,6 +198,19 @@ func TestUnit_ApplyView_CommittedFactsOfADrainAreItsCommits(t *testing.T) {
 	assert.Equal(t, "U", d.GetText("t").ToString())
 }
 
+// A drain past a budget is taken back in the same transaction, on a document
+// that judges nothing too.
+func TestUnit_ApplyView_CommittedFactsOfAnUnjudgedDrainTakenBack(t *testing.T) {
+	d := budgetDoc(t, "hello world")
+	d.SetDiscardRefusedDrain(true)
+	require.NoError(t, ApplyUpdateV1(d, parkedRunAndSplitter(), nil))
+	d.SetApplyBudget(func(any) ApplyBudget { return ApplyBudget{Decoded: -1, Structs: -1, Bytes: -1, Split: 0} })
+	notes := recordCommitFacts(d)
+
+	requireDiscarded(t, ApplyUpdateV1(d, gapStringUpdate(0, "A", nil), nil), ErrApplyBudget)
+	assert.Equal(t, []commitFactsRead{{[]string{`2:0 string "A" +1`}, []string{}}}, *notes)
+}
+
 // A deletion that arrives before its target lands is applied in the target's
 // own commit when the drain that follows the landing passes, and in a later
 // commit when that drain is refused. Either commit shows the deleted content.
@@ -414,6 +427,54 @@ func TestUnit_CommittedInsert_ContentIsWhatTheWriterInserted(t *testing.T) {
 		2: []any{map[string]any{"in": []any{"deep"}}},
 		3: map[string]any{"data": []byte{1}},
 	}, read)
+}
+
+// formattedRuns is an update of as many characters, each marked otherwise than its
+// neighbours: a large update makes most of its structs this way.
+func formattedRuns(runs int) (update []byte, structs int) {
+	writer := New(WithClientID(10))
+	writer.Transact(func(txn *Transaction) {
+		text := txn.GetText("t")
+		for i := range runs {
+			text.Insert(txn, i, "x", Attributes{"mark": i % 2})
+		}
+	})
+	return EncodeStateAsUpdateV1(writer, nil), writer.StructCount()
+}
+
+// What a judged apply keeps of each struct for its check, for the commit note and
+// for a replay in stages decides how much a large update holds at its peak.
+func TestUnit_ApplyCheck_ALargeUpdateKeepsLittleOfEachStruct(t *testing.T) {
+	update, structs := formattedRuns(1 << 13)
+	allocatedWith := func(set func(*Doc)) int64 {
+		return int64(allocatedBy(func() {
+			d := New()
+			if set != nil {
+				d.SetApplyCheck(passEverything)
+				set(d)
+			}
+			require.NoError(t, ApplyUpdateV1(d, update, nil))
+		}))
+	}
+	unjudged, judged := allocatedWith(nil), allocatedWith(func(*Doc) {})
+	noted := allocatedWith(func(d *Doc) {
+		d.SetCommitFacts(true)
+		d.SetCommitNote(func(_ *Transaction, v *ApplyView) any {
+			inserted := 0
+			v.EachCommittedInsert(func(CommittedInsert) bool { inserted++; return inserted < 2 })
+			assert.Equal(t, 2, inserted)
+			return nil
+		})
+	})
+	staged := allocatedWith(func(d *Doc) {
+		d.SetGuardedParking(true)
+		d.SetStagedReplay(func(any) []OwedPart { return nil })
+	})
+	each := func(bytes int64) float64 { return float64(bytes) / float64(structs) }
+	t.Logf("bytes a struct: %.1f for the check, %.1f for the note, %.1f for the stages", each(judged-unjudged), each(noted-judged), each(staged-judged))
+	assert.Less(t, each(judged-unjudged), 70.0, "bytes a struct for the check")
+	assert.Less(t, each(noted-judged), 4.0, "bytes a struct more for the commit note")
+	assert.Less(t, each(staged-judged), 13.0, "bytes a struct more for a replay in stages")
 }
 
 func TestUnit_Doc_SetCommitFactsIsOptIn(t *testing.T) {

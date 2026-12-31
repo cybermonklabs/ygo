@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestUnit_SplitUTF16_CutsTheSameFromEitherEnd(t *testing.T) {
 		text := b.String()
 		length := utf16Len(text)
 		for offset := range length + 2 {
-			left, right := splitUTF16(text, offset, length)
+			left, right := NewContentString(text).splitUTF16(offset)
 			wantLeft, wantRight := splitFromTheFront(text, offset)
 			if left != wantLeft || right != wantRight {
 				t.Fatalf("%q at %d of %d: %q and %q, want %q and %q", text, offset, length, left, right, wantLeft, wantRight)
@@ -146,14 +147,14 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsTheyMove(t *testing.T) {
 func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEarlierSplitsMake(t *testing.T) {
 	const ranges = structsOfASplit/2 + 2
 	late, early := clocks(100, 2, ranges), clocks(2, 2, 1)
-	const splits = 2 * (ranges + 1)
+	const splits = 2*ranges + 2*(1+1) // each split for early moves one more 512 structs
 	for _, c := range []struct {
 		name    string
 		allowed int
 		deleted int
 	}{
-		{"past it", splits, 0},
-		{"within it", 2 * splits, ranges + 1},
+		{"past it", splits - 1, 0},
+		{"within it", splits, ranges + 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var givenUp []string
@@ -165,6 +166,7 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEarlierSplitsMake(t 
 			}
 			judgedApply(t, d, landingSupply(follows(ID{Client: 10}, ID{Client: 5}, strings.Repeat("a", 1000))), "page")
 			assert.Len(t, d.GetText("t").ToString(), 1001-c.deleted)
+			assert.Equal(t, c.deleted == 0, len(givenUp) > 0, "%v", givenUp)
 			assert.Zero(t, d.PendingStats().DeleteRanges, "nothing waits to be tried again")
 		})
 	}
@@ -194,8 +196,8 @@ func TestUnit_IntegrateScanBudget_ALandingPastItIsRefusedForGood(t *testing.T) {
 
 	judgedApply(t, d, landingSupply(), "load")
 
-	require.NotEmpty(t, *trace)
-	assert.Equal(t, "refused 30:0,30:1,30:2,30:3: "+ErrIntegrateScanBudget.Error(), (*trace)[0])
+	refused := "refused 30:0,30:1,30:2,30:3: " + ErrIntegrateScanBudget.Error()
+	assert.Len(t, slices.DeleteFunc(slices.Clone(*trace), func(entry string) bool { return entry != refused }), 1, "%v", *trace)
 	assert.Equal(t, "Pbt", d.GetText("t").ToString())
 	assert.Zero(t, d.PendingStats().Guarded)
 }

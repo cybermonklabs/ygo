@@ -98,6 +98,7 @@ func TestUnit_ApplyView_EachInsertedVisitsEveryParentInIntegrationOrder(t *testi
 		}
 		return nil
 	})
+	notes := recordCommitFacts(d)
 	judgedApply(t, d, EncodeStateAsUpdateV1(w, nil), nil)
 
 	want := []string{
@@ -113,6 +114,8 @@ func TestUnit_ApplyView_EachInsertedVisitsEveryParentInIntegrationOrder(t *testi
 	assert.Equal(t, want, first)
 	assert.Equal(t, want, second, "a second walk of the same run")
 	assert.Equal(t, []string{`10:0 string "a"`, `10:2 string "b"`, `10:10 string "c"`}, underText, "Inserted of the opened root")
+	require.Len(t, *notes, 1)
+	assert.Len(t, (*notes)[0].inserted, len(want), "the commit note reads each once")
 }
 
 // A keyed run of plain values shows only its last one to a reader of the map,

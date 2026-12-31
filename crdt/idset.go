@@ -98,15 +98,9 @@ func (s *IDSet) Has(client ClientID, clock uint64) bool {
 	if !ok {
 		return false
 	}
-	for _, rg := range r.getIDs() {
-		if rg.Clock <= clock && clock < rg.Clock+rg.Len {
-			return true
-		}
-		if rg.Clock > clock {
-			break
-		}
-	}
-	return false
+	ids := r.getIDs()
+	at := sort.Search(len(ids), func(i int) bool { return ids[i].Clock+ids[i].Len > clock })
+	return at < len(ids) && ids[at].Clock <= clock
 }
 
 // HasID reports whether id is in the set.

@@ -144,12 +144,11 @@ type deleteStepRun struct {
 	applied bool
 }
 
-// ownedDeletes is the deletions of whole, divided into the steps that apply them.
+// ownedDeletes is a delete set, divided into the steps that apply it.
 type ownedDeletes struct {
-	whole  DeleteSet
+	// owners ends with nobody, an owner without an ID, for what no owner lists.
 	owners []DeleteOwner
-	// parts is a step for each of owners and one for what none of them lists, then
-	// what is of no step. Where nothing is divided it is whole alone.
+	// parts is a step for each of owners, then what is of no step.
 	parts []DeleteSet
 }
 
@@ -157,7 +156,7 @@ type ownedDeletes struct {
 // takes ds over.
 func (txn *Transaction) divideDeletes(ds DeleteSet) ownedDeletes {
 	d := txn.doc
-	undivided := ownedDeletes{whole: ds, parts: []DeleteSet{ds}}
+	undivided := ownedDeletes{parts: []DeleteSet{ds}}
 	if d.deleteOwners == nil || txn.isSpeculative() || !ds.anyHeld(d.store) {
 		return undivided
 	}
@@ -168,25 +167,92 @@ func (txn *Transaction) divideDeletes(ds DeleteSet) ownedDeletes {
 	if !listed && len(txn.stepsSoFar()) == 0 {
 		return undivided
 	}
-	return ownedDeletes{whole: ds, owners: owners, parts: append(groups, rest)}
+	return ownedDeletes{owners: append(owners, DeleteOwner{}), parts: append(groups, rest)}
 }
 
-// apply is whole.applyToPartial(txn), in steps.
-func (steps ownedDeletes) apply(txn *Transaction) DeleteSet {
-	last := len(steps.parts) - 1
-	for i, part := range steps.parts[:last] {
-		var owner any
-		if i < len(steps.owners) {
-			owner = steps.owners[i].ID
+// giveUpSplits drops from steps, the parts of whole, the ranges that would split a
+// struct, where all of them together could count more than allowed splits. It returns
+// what those it keeps can count and the ones it dropped. It drops all or none: so a
+// document that applies the same updates one by one, in the same order, with the same
+// owners and with as many splits left over, keeps the same text, also where some of
+// them hold the deletions that landed.
+func (steps *ownedDeletes) giveUpSplits(store *StructStore, whole DeleteSet, allowed int) (count int, givenUp DeleteSet) {
+	// A part cuts from the front, so what a split moves can only be more by the
+	// splits of the parts before it.
+	made := 0
+	for i, part := range steps.parts {
+		if i > 0 {
+			for _, ranges := range steps.parts[i-1].clients {
+				made += 2 * len(ranges)
+			}
 		}
-		txn.deleteStep(owner, part)
+		for client, ranges := range part.clients {
+			all := whole.clients[client]
+			for _, r := range ranges {
+				count += store.splitsAt(client, r.Clock, made)
+				// Where a range of another part begins at this end, that one counts it.
+				end := r.Clock + r.Len
+				at := sort.Search(len(all), func(i int) bool { return all[i].Clock+all[i].Len >= end })
+				if at < len(all) && all[at].Clock+all[at].Len == end {
+					count += store.splitsAt(client, end, made)
+				}
+			}
+		}
 	}
-	return steps.parts[last].applyToPartial(txn)
+	if count <= allowed {
+		return count, givenUp
+	}
+	givenUp = newDeleteSet()
+	for i := range steps.parts {
+		part := &steps.parts[i]
+		for client, ranges := range part.clients {
+			var kept []DeleteRange // the journal of the apply can hold ranges
+			for _, r := range ranges {
+				if store.splitsAt(client, r.Clock, 0)+store.splitsAt(client, r.Clock+r.Len, 0) > 0 {
+					givenUp.clients[client] = append(givenUp.clients[client], r)
+				} else {
+					kept = append(kept, r)
+				}
+			}
+			part.clients[client] = kept
+			if len(kept) == 0 {
+				delete(part.clients, client)
+			}
+		}
+		part.order = slices.DeleteFunc(part.order, func(client ClientID) bool { return len(part.clients[client]) == 0 })
+	}
+	for client := range givenUp.clients {
+		givenUp.sortAndCompact(client)
+	}
+	return 0, givenUp
+}
+
+// apply deletes the parts in order and returns what waits on.
+func (steps ownedDeletes) apply(txn *Transaction) DeleteSet {
+	nobody := len(steps.owners) - 1
+	for i, owner := range steps.owners {
+		if i == nobody && len(txn.stepsSoFar()) == 0 {
+			steps.parts[i].applyToPartial(txn) // the owners' deletions were all given up
+			continue
+		}
+		txn.deleteStep(owner.ID, steps.parts[i])
+	}
+	return steps.parts[len(steps.owners)].applyToPartial(txn)
 }
 
 func (txn *Transaction) askDeleteOwners() (owners []DeleteOwner) {
 	defer txn.keepStepPanic()
 	return slices.Clone(txn.doc.deleteOwners(txn.Origin))
+}
+
+// callGivenUp calls ApplyBudget.GivenUp. The deletions are gone whatever it does.
+func (txn *Transaction) callGivenUp(fn func(map[ClientID][]ClockRange), givenUp DeleteSet) {
+	defer txn.keepStepPanic()
+	ranges := make(map[ClientID][]ClockRange, len(givenUp.clients))
+	for client, dropped := range givenUp.clients {
+		ranges[client] = clockRangesOf(dropped)
+	}
+	fn(ranges)
 }
 
 // keepStepPanic, deferred around a callback, keeps the first panic for

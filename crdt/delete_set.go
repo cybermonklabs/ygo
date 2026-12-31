@@ -245,7 +245,7 @@ func retryPendingDs(txn *Transaction, counted *int) {
 	var givenUp DeleteSet
 	if budget.Split >= 0 {
 		var count int
-		count, givenUp = steps.giveUpSplits(store, budget.Split)
+		count, givenUp = steps.giveUpSplits(store, ready, budget.Split)
 		*counted += count
 	}
 	// A parked delete lands when it deletes an item, which adds to the span
@@ -260,7 +260,7 @@ func retryPendingDs(txn *Transaction, counted *int) {
 		noteDrained(txn)
 	}
 	if len(givenUp.clients) > 0 && budget.GivenUp != nil {
-		callGivenUp(budget.GivenUp, givenUp)
+		txn.callGivenUp(budget.GivenUp, givenUp)
 	}
 }
 
@@ -282,76 +282,6 @@ func (txn *Transaction) parkedDeleteBudget(counted int) ApplyBudget {
 		budget.Split = max(budget.Split-counted, 0)
 	}
 	return budget
-}
-
-// giveUpSplits drops from steps the ranges that would split a struct, where all of
-// them together could count more than allowed splits. It returns what those it keeps
-// can count and the ones it dropped. It drops all or none: so a document that applies
-// the same updates one by one, in the same order and with the same owners, keeps the
-// same text, also where some of them hold the deletions that landed.
-func (steps *ownedDeletes) giveUpSplits(store *StructStore, allowed int) (count int, givenUp DeleteSet) {
-	// A part cuts from the front, so what a split moves can only be more by the
-	// splits of the parts before it.
-	made := 0
-	for i, part := range steps.parts {
-		if i > 0 {
-			for _, ranges := range steps.parts[i-1].clients {
-				made += 2 * len(ranges)
-			}
-		}
-		for client, ranges := range part.clients {
-			for _, r := range ranges {
-				count += store.splitsAt(client, r.Clock, made)
-			}
-		}
-	}
-	// Where a range of one part ends and another's begins is one split, counted above.
-	for client, ranges := range steps.whole.clients {
-		for _, r := range ranges {
-			count += store.splitsAt(client, r.Clock+r.Len, made)
-		}
-	}
-	if count <= allowed {
-		return count, givenUp
-	}
-	givenUp = newDeleteSet()
-	for i := range steps.parts {
-		part := &steps.parts[i]
-		for client, ranges := range part.clients {
-			var kept []DeleteRange // the journal of the apply can hold ranges
-			for _, r := range ranges {
-				if store.splitsAt(client, r.Clock, 0)+store.splitsAt(client, r.Clock+r.Len, 0) > 0 {
-					givenUp.clients[client] = append(givenUp.clients[client], r)
-				} else {
-					kept = append(kept, r)
-				}
-			}
-			part.clients[client] = kept
-			if len(kept) == 0 {
-				delete(part.clients, client)
-			}
-		}
-		part.order = slices.DeleteFunc(part.order, func(client ClientID) bool { return len(part.clients[client]) == 0 })
-	}
-	for client := range givenUp.clients {
-		givenUp.sortAndCompact(client)
-	}
-	return 0, givenUp
-}
-
-// callGivenUp calls ApplyBudget.GivenUp, tagging a panic it raises as
-// callApplyBudget does; the caller holds d.mu.
-func callGivenUp(fn func(map[ClientID][]ClockRange), givenUp DeleteSet) {
-	defer func() {
-		if r := recover(); r != nil {
-			panic(budgetCallbackPanic{"ApplyBudget.GivenUp", r})
-		}
-	}()
-	ranges := make(map[ClientID][]ClockRange, len(givenUp.clients))
-	for client, dropped := range givenUp.clients {
-		ranges[client] = clockRangesOf(dropped)
-	}
-	fn(ranges)
 }
 
 // applyDecodedDeleteSet parks the ranges it cannot apply only when the decode

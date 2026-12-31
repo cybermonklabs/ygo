@@ -82,13 +82,14 @@ import (
 // applyJournal is what one remote apply on a bounded document records so it
 // can leave the document as it found it.
 type applyJournal struct {
-	speculation   *speculativeJournal
-	start         applyPoint
-	pending       *pendingUpdate
-	guarded       *guardedQueue
-	inserted      map[*abstractType][]InsertedItem
-	insertedOrder []*abstractType
-	pendingItems  []*Item
+	speculation *speculativeJournal
+	start       applyPoint
+	pending     *pendingUpdate
+	guarded     *guardedQueue
+	// inserted is apart from the journal, since the commit note reads it once
+	// the journal is gone.
+	inserted     *insertLog
+	pendingItems []*Item
 	// pendingDead and pendingBytes are pending's count of emptied slots and
 	// of content bytes as the apply found it.
 	pendingDead, pendingBytes int
@@ -147,9 +148,9 @@ type applyPoint struct {
 	deleted  DeleteSet
 	changed  map[*abstractType]changedType
 	newItems int
-	inserted int
+	inserted insertPoint
 	bisected int
-	recorded int
+	recorded factsPoint
 	steps    int
 	roots    map[string]struct{}
 	mapPrev  map[mapSlot]*Item
@@ -180,7 +181,7 @@ func pointNow(txn *Transaction, sv StateVector) applyPoint {
 		deleted:  copyDeleteSet(txn.deleteSet),
 		changed:  make(map[*abstractType]changedType, len(txn.changed)),
 		newItems: len(txn.newItems),
-		recorded: txn.facts().insertions(),
+		recorded: txn.facts().point(),
 		roots:    make(map[string]struct{}, len(txn.doc.share)),
 	}
 	if x := txn.extras; x != nil {
@@ -210,6 +211,7 @@ func newApplyJournal(txn *Transaction, before StateVector) *applyJournal {
 		guarded:           txn.doc.guarded,
 		drainOwnAllowance: txn.doc.integrateScanBudget == nil,
 		tally:             applyTally{budget: noApplyBudget},
+		inserted:          &insertLog{},
 	}
 	j.at = &j.start
 	if s.pending != nil {
@@ -613,7 +615,7 @@ func drainParked(txn *Transaction, drain func()) {
 	}
 	s := txn.doc.store
 	point := pointNow(txn, s.StateVector())
-	point.inserted = len(j.insertedOrder)
+	point.inserted = j.inserted.point()
 	pending, pendingDs, pendingMoves := s.pending, parkedDeletesOf(s), pendingMovesOf(s)
 	moved, subdocs := movedAt(txn), subdocsAt(txn)
 	// A drain lands only what the queue and the pending deletes hold, so one
@@ -1104,11 +1106,7 @@ func (j *applyJournal) rollBackTo(txn *Transaction, point *applyPoint) {
 	clear(txn.newItems[point.newItems:])
 	txn.newItems = txn.newItems[:point.newItems]
 	txn.deleteSet = point.deleted
-	for _, parent := range j.insertedOrder[point.inserted:] {
-		items := j.inserted[parent]
-		j.inserted[parent] = items[:len(items)-1]
-	}
-	j.insertedOrder = j.insertedOrder[:point.inserted]
+	j.inserted.truncate(point.inserted)
 	txn.facts().forget(point.recorded)
 	if x := txn.extras; x != nil {
 		clear(x.deleteSteps[point.steps:])
@@ -1568,15 +1566,14 @@ func noteIntegrated(txn *Transaction, item *Item) {
 		t.checkItemRoot(txn.doc, item.Parent)
 	}
 	checked, facts := t != nil && j != nil && j.check != nil, txn.facts()
-	if item.Parent != nil && (checked || facts != nil) {
-		inserted := insertedItem(item)
-		if checked {
-			j.noteInserted(item.Parent, inserted)
-			if landing := replayingGuarded(txn); landing != nil && item.Parent.item != nil {
-				landing.parents[item.ID] = item.Parent.item.ID
-			}
+	if item.Parent != nil && checked {
+		j.inserted.add(item, contentHeader(item.Content))
+		facts.read(j.inserted)
+		if landing := replayingGuarded(txn); landing != nil && item.Parent.item != nil {
+			landing.parents[item.ID] = item.Parent.item.ID
 		}
-		facts.noteInserted(item, inserted)
+	} else if item.Parent != nil {
+		facts.noteInserted(item)
 	}
 	if t == nil {
 		return

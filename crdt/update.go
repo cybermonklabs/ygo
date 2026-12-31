@@ -67,7 +67,8 @@ var ErrIntegrateScanBudget = fmt.Errorf("%w: its conflict scans pass more items 
 // Scanned is the number of items the refused apply's conflict scans passed,
 // counted as Transaction.IntegrateScanned counts them for an apply that
 // commits: never more than the apply's limit, and exactly the limit when the
-// scans reached it.
+// scans reached it. A guarded landing that was tried more than once counts the
+// scans of its earlier attempts too.
 //
 // Decoded, Structs, Bytes and Split are what the refused apply reached of the
 // four counts of ApplyBudget, Split being what its splits of items the document
@@ -694,7 +695,7 @@ func encodeContent(enc *encoding.Encoder, c Content, offset uint64) {
 	case *ContentString:
 		// Emit only the tail from `offset`. splitUTF16 emits a leading U+FFFD
 		// when offset bisects a surrogate pair, matching Yjs's mid-surrogate slice.
-		_, tail := splitUTF16(ct.Str, int(min(offset, uint64(ct.utf16Len))), ct.utf16Len)
+		_, tail := ct.splitUTF16(int(min(offset, uint64(ct.utf16Len))))
 		enc.WriteVarString(tail)
 	case *ContentEmbed:
 		// Yjs V1 encodes the embed via writeJSON = writeVarString(JSON.stringify).
@@ -920,6 +921,7 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 	}
 	applying = true
+	txn.applyJournal().expectInserts(len(group) + len(withinUpdatePending))
 	// 2. Integrate them, a one-client update in clock order and the rest in
 	//    Yjs's order, and park what stays blocked.
 	if numClients == 1 {

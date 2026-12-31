@@ -1,3 +1,39 @@
+## v1.55.1-legion.40
+
+This fork release is v1.55.1-legion.39 in which a judged apply of a large update holds
+less memory, with fixes to how parked deletions are given up. No wire format changes.
+
+### A judged apply keeps one short list of what it integrated
+
+A document with an apply check notes each struct that an update brings.
+`Doc.SetCommitFacts` and `Doc.SetStagedReplay` each noted them again. There is one
+list now, and an `InsertedItem` is made when one is asked for. What a check or a
+commit note reads is the same.
+
+`ApplyView.Inserted` therefore makes its slice for each call. A check that asks for
+the items of a parent more than once, or of a parent that can have very many, can use
+the new `ApplyView.InsertedUnder`, which visits them one at a time.
+
+### A panic in a budget callback loses nothing that waits
+
+A panic in `ApplyBudget.GivenUp` is raised once the transaction has committed and the
+lock is released, so the deletions that the drain kept stand. After a panic in
+`ApplyBudget.HeldMessages`, each message of the landing still waits.
+
+### A panic in a commit no longer leaves the document locked
+
+A panic in the garbage collection or in the encode of a commit, such as one for a value
+that JSON cannot hold, kept the document locked for good. It is raised now once the lock
+is released. No observer runs for that commit. An update log holds it as `Unobserved`,
+with no update, so its reader learns that the document holds a change that it cannot
+have.
+
+### Which parked deletions are given up
+
+The estimate counts the splits between the deletions of two owners, and those that the
+owners before them add. Where every deletion that has an owner is given up, the rest is
+applied as it is without owners, and is no delete step.
+
 ## v1.55.1-legion.39
 
 This fork release is v1.55.1-legion.38 with a bound on more of what one update can
@@ -6,24 +42,26 @@ make a document do. No wire format changes.
 ### A split reads the nearer part of its text
 
 A split of a text finds its place by counting UTF-16 code units. It counts from the
-nearer end now, so all splits of one text together read each byte of it only a
-logarithmic number of times, whatever their order. What a split gives is the same,
-also inside a surrogate pair.
+nearer end now, so the splits of one text together read far less than its length for
+each of them, whatever their order. What a split gives is the same, also inside a
+surrogate pair.
 
 ### `ApplyBudget.Split` counts the structs that a split moves
 
 A document keeps each client's structs in one list, and a split puts its right half
 into that list. The split counts as one more for each 512 structs that come after it
 there. An owner whose budget is close to what its updates need must raise it. Parked
-deletions that an update releases are given up by the same count.
+deletions that an update releases are given up by an estimate of that count, which is
+never lower.
 
 ### A landing past its scan budget is refused for good
 
 A guarded message whose landing passes the allowance of `WithIntegrateScanBudget` is
 refused and reported to `Doc.OnGuardedRefused`, as one past its `ApplyBudget` is. It
 stayed in the queue before. The bound of `WithMaxIntegrateScan` does the same. A
-landing offers everything that is ready, and all of it is refused, whoever sent it,
-unless `ApplyBudget.HeldMessages` names the messages that then land one at a time.
+landing offers everything that is ready, and all of it is refused with what it
+contains, whoever sent it, unless `ApplyBudget.HeldMessages` names the messages that
+then land one at a time.
 
 ## v1.55.1-legion.38
 

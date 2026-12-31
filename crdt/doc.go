@@ -165,6 +165,8 @@ func (d *Doc) SetMaxPendingItems(n int) {
 // grow them past n is refused with ErrPendingCap before anything changes,
 // and one that parks only ranges already parked - the same frame sent again
 // - is not. n <= 0 leaves them under WithMaxPendingItems's cap, as before.
+// The ranges that the update releases make room for its own, so where a
+// WithApplyBudget callback panics, which leaves them parked, they can pass n.
 // A parked range costs a document two words in its pending deletes and, on
 // one that discards refused drains, two in the record of who parked it,
 // where a parked struct costs an item and its content, so the two caps are
@@ -240,8 +242,9 @@ func (d *Doc) SetMaxIntegrateScan(n int) {
 // stands, and the queue is drained again once an apply brings a clock it waits
 // on further (apply_rollback.go). A guarded landing (SetGuardedParking) is an
 // apply with an allowance of its own, and one that passes it is refused for
-// good, as one past its ApplyBudget is: all that was ready, whoever sent it,
-// unless ApplyBudget.HeldMessages divides it. Only OnGuardedRefused and
+// good, as one past its ApplyBudget is: all that was ready and what it
+// contains, whoever sent it, unless ApplyBudget.HeldMessages divides it. Only
+// OnGuardedRefused and
 // SetGuardedRefusalNote tell of it.
 //
 // An owner keeping an account of scans learns what each apply cost from
@@ -394,7 +397,8 @@ type ApplyBudget struct {
 	// GivenUp, when set, is told the clocks of the parked deletions that a drain
 	// gave up (Split), by client and in order. The map is its own copy. It runs
 	// under the document's write lock, after the deletions that the drain kept,
-	// and must not call the document.
+	// and must not call the document. A panic in it is raised once the transaction
+	// has committed and the lock is released.
 	GivenUp func(map[ClientID][]ClockRange)
 	// HeldMessages, when set, is asked where a guarded landing of everything
 	// that is ready passes the budget or the document's scan bound or budget
@@ -402,8 +406,8 @@ type ApplyBudget struct {
 	// that then land one at a time, each with budgets of its own, as
 	// HeldMessagesError.Messages does. So only the message that passes one alone
 	// is refused. Where it is nil or names nothing of the landing, all that was
-	// ready is refused, whoever sent it. It runs under the document's write lock
-	// and must not call the document.
+	// ready is refused with what it contains, whoever sent it. It runs under the
+	// document's write lock and must not call the document.
 	HeldMessages func() []GuardedMessage
 	// Integrated, when set, is called once for the apply, after it has
 	// integrated the update and the document's apply check, if any, has
@@ -1779,12 +1783,14 @@ func collectAndEncodeLocked(d *Doc, txn *Transaction) (update []byte, notePanic 
 // a remote transaction's format cleanup, and then runs the GC and the encode,
 // so no goroutine sees a partly collected state and the observer events see
 // the content the GC removes. While a panic unwinds (panicking), a second
-// panic here is dropped; one in the GC or the encode also drops the observer
-// phase, whose update would be missing. A type's failure to build its event
+// panic here is dropped. One in the GC or the encode drops the observer phase,
+// whose update would be missing, and logs the commit as unobserved, with no
+// update: a reader of the log must learn that the document holds more than it
+// was told. A type's failure to build its event
 // (a panic in its prepareFire) skips only that type's observers: the commit
 // completes, every other observer fires, and the panic is returned as built,
 // for the caller to raise after the observer phase. Otherwise a panic while
-// the events are built is returned as built, for the caller to raise once
+// the events are built or the cleanup is decided is returned as built, for the caller to raise once
 // d.mu is released, with no observer phase; the GC, the encode and the update
 // logs still run, since the transaction's changes stand, and the logs mark
 // the commit unobserved (Transaction.observersDropped), as they do when a
@@ -1796,7 +1802,7 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				txn.observersDropped = true
+				phase2, txn.observersDropped = nil, true
 				if !panicking {
 					built = r
 				}
@@ -1806,16 +1812,19 @@ func commitLocked(d *Doc, txn *Transaction, panicking bool) (phase2 func([]byte)
 		// cleanup's or one whose fn panicked, still holds its deletions whole.
 		txn.facts().takeDeletes(txn)
 		phase2, firePanic = buildPhase2(d, txn)
+		cleanup = !panicking && d.prepareRemoteCleanup(txn)
 	}()
-	cleanup = !panicking && built == nil && d.prepareRemoteCleanup(txn)
 	func() {
-		if panicking {
-			defer func() {
-				if recover() != nil {
-					phase2 = nil
+		defer func() {
+			if r := recover(); r != nil {
+				phase2, update = nil, nil
+				txn.observersDropped = true
+				d.appendUpdateLogs(true, LoggedUpdate{Origin: txn.Origin, Unobserved: true})
+				if !panicking && built == nil {
+					built = r
 				}
-			}()
-		}
+			}
+		}()
 		var notePanic any
 		update, notePanic = collectAndEncodeLocked(d, txn)
 		if !panicking && built == nil {

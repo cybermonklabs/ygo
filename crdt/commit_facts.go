@@ -52,11 +52,13 @@ func (v *ApplyView) EachCommittedInsert(visit func(CommittedInsert) bool) {
 	if facts == nil {
 		return
 	}
-	for _, kept := range facts.inserted {
-		shown := CommittedInsert{InsertedItem: kept.InsertedItem, Len: kept.length, Parent: v.liveDoc().openedType(kept.parent)}
-		shown.Content, shown.Values = ownContent(shown.Content, shown.Values)
-		if !visit(shown) {
-			return
+	for _, log := range facts.inserted {
+		for at := range log.entries {
+			shown := CommittedInsert{InsertedItem: log.item(at), Len: log.entries[at].content.Len(), Parent: v.liveDoc().openedType(log.parent(at))}
+			shown.Content, shown.Values = ownContent(shown.Content, shown.Values)
+			if !visit(shown) {
+				return
+			}
 		}
 	}
 }
@@ -102,17 +104,14 @@ func (v *ApplyView) commitFacts() *commitFacts {
 // commitFacts is what one transaction inserted and deleted. A nil one, which
 // every transaction has unless SetCommitFacts is on, keeps nothing.
 type commitFacts struct {
-	inserted     []insertedFact
+	// inserted is the lists of the transaction's judged applies, which their
+	// journals write, and those of what it integrated outside of them, in order.
+	inserted     []*insertLog
+	own          *insertLog // the newest of the latter
 	deleted      []DeletedItem
 	deletesTaken bool
 	// kept is false where a transaction has extras for something else only.
 	kept bool
-}
-
-type insertedFact struct {
-	InsertedItem
-	length uint64
-	parent *abstractType
 }
 
 func (txn *Transaction) facts() *commitFacts {
@@ -122,27 +121,54 @@ func (txn *Transaction) facts() *commitFacts {
 	return &txn.extras.facts
 }
 
-func (f *commitFacts) noteInserted(item *Item, inserted InsertedItem) {
-	if f != nil {
-		// A local writer still holds the lists and maps it inserted, and can
-		// change them before the commit.
-		inserted.Content, inserted.Values = ownContent(inserted.Content, inserted.Values)
-		f.inserted = append(f.inserted, insertedFact{inserted, item.Content.Len(), item.Parent})
+// read makes log, which a judged apply writes, the newest of f's lists.
+func (f *commitFacts) read(log *insertLog) {
+	if f != nil && (len(f.inserted) == 0 || f.inserted[len(f.inserted)-1] != log) {
+		f.inserted = append(f.inserted, log)
 	}
 }
 
-// insertions is the length forget takes f back to.
-func (f *commitFacts) insertions() int {
+func (f *commitFacts) noteInserted(item *Item) {
 	if f == nil {
-		return 0
+		return
 	}
-	return len(f.inserted)
+	if f.own == nil || f.inserted[len(f.inserted)-1] != f.own {
+		f.own = &insertLog{}
+		f.inserted = append(f.inserted, f.own)
+	}
+	// A local writer still holds the lists and maps it inserted, and can
+	// change them before the commit.
+	content, _ := ownContent(item.Content, nil)
+	f.own.add(item, content.(Content))
 }
 
-func (f *commitFacts) forget(kept int) {
-	if f != nil {
-		clear(f.inserted[kept:])
-		f.inserted = f.inserted[:kept]
+// factsPoint is what forget takes a transaction's facts back to. A judged apply
+// that is taken back shortens the list it writes itself.
+type factsPoint struct {
+	lists int
+	own   *insertLog
+	kept  insertPoint
+}
+
+func (f *commitFacts) point() factsPoint {
+	if f == nil {
+		return factsPoint{}
+	}
+	point := factsPoint{lists: len(f.inserted), own: f.own}
+	if f.own != nil {
+		point.kept = f.own.point()
+	}
+	return point
+}
+
+func (f *commitFacts) forget(to factsPoint) {
+	if f == nil {
+		return
+	}
+	clear(f.inserted[to.lists:])
+	f.inserted, f.own = f.inserted[:to.lists], to.own
+	if f.own != nil {
+		f.own.truncate(to.kept)
 	}
 }
 
@@ -155,7 +181,9 @@ func (f *commitFacts) takeDeletes(txn *Transaction) {
 	}
 	f.deletesTaken = true
 	visitDeleted(txn, txn.deleteSet, txn.beforeState, func(item DeletedItem) bool {
-		item.Content = contentHeader(item.Content)
+		if held, wrapped := item.Content.(Content); wrapped {
+			item.Content = contentHeader(held)
+		}
 		f.deleted = append(f.deleted, item)
 		return true
 	})

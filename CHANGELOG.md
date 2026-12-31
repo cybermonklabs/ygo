@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.40] — 2026-12-31
+
+Fork release: v1.55.1-legion.39 in which a judged apply of a large update holds less
+memory, with fixes to how parked deletions are given up. No wire format changes.
+
+### Added
+
+- **`crdt.ApplyView.InsertedUnder`.** It visits the items that `ApplyView.Inserted`
+  returns, one at a time.
+
+### Changed
+
+- **`crdt`: a judged apply keeps one short list of what it integrated.** The apply
+  check, `ApplyView.EachCommittedInsert` and a staged replay each kept a longer one.
+  `ApplyView.Inserted` makes its slice for each call now.
+
+### Fixed
+
+- **`crdt`: a panic in the garbage collection or the encode of a commit no longer
+  leaves the document locked.** It is raised once the lock is released, and an update
+  log holds the commit as `Unobserved`, with no update.
+- **`crdt`: a panic in `ApplyBudget.GivenUp` or `ApplyBudget.HeldMessages` loses
+  nothing that waits.** One in `GivenUp` is raised once the transaction has committed.
+- **`crdt`: where all deletions of the delete owners are given up, the rest is no
+  delete step.** An observer saw a step without an owner before.
+- **`crdt`: the estimate that decides which parked deletions are given up counts the
+  splits between two owners' deletions** and what earlier splits add.
+
 ## [1.55.1-legion.39] — 2026-12-31
 
 Fork release: v1.55.1-legion.38 with a bound on more of what one update can
@@ -23,8 +51,8 @@ make a document do. No wire format changes.
 ### Changed
 
 - **`crdt`: `ApplyBudget.Split` counts the structs that a split moves.** A split
-  counts as one more for each 512 structs of the same client after it, and parked
-  deletions are given up by the same count.
+  counts as one more for each 512 structs of the same client after it. Parked
+  deletions are given up by an estimate of that count, which is never lower.
 
 ## [1.55.1-legion.38] — 2026-12-31
 

@@ -792,9 +792,12 @@ func (d *Doc) landReady() {
 			overBudget := (errors.Is(err, ErrApplyBudget) || errors.Is(err, ErrIntegrateScanBudget)) && !errors.Is(err, ErrApplyCheck)
 			if overBudget {
 				d.guarded = q
-				if name := txn.boundedApply.heldMessages; name != nil && message == nil && q.claim(name(), ready) {
-					q.order, goesOn = nil, true
-					break
+				if name := txn.boundedApply.heldMessages; name != nil && message == nil {
+					q.setWait(d.store) // a panic in name leaves the queue as it is here
+					if q.claim(name(), ready) {
+						q.order, goesOn = nil, true
+						break
+					}
 				}
 				// What passed either budget would pass it again.
 				origin.refusedRoots = ready.ids()
