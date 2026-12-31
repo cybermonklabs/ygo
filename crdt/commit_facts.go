@@ -189,9 +189,9 @@ func ownContent(content any, values []any) (any, []any) {
 	case *ContentString, *ContentDeleted, *ContentBinary:
 		return c.(Content).Copy(), values
 	case *ContentAny:
-		return &ContentAny{copyVals(c.Vals)}, values
+		return &ContentAny{Vals: copyVals(c.Vals)}, values
 	case *ContentJSON:
-		return &ContentJSON{copyVals(c.Vals)}, values
+		return &ContentJSON{Vals: copyVals(c.Vals)}, values
 	case *ContentEmbed:
 		return &ContentEmbed{copyVal(c.Val)}, values
 	case *ContentFormat:

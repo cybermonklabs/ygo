@@ -113,11 +113,11 @@ func splitCutItem(item *Item, offset uint64) *Item {
 func spliceDecoded(c Content, offset uint64) Content {
 	switch c := c.(type) {
 	case *ContentAny:
-		right := &ContentAny{c.Vals[offset:]}
+		right := &ContentAny{Vals: c.Vals[offset:]}
 		c.Vals = slices.Clone(c.Vals[:offset])
 		return right
 	case *ContentJSON:
-		right := &ContentJSON{c.Vals[offset:]}
+		right := &ContentJSON{Vals: c.Vals[offset:]}
 		c.Vals = slices.Clone(c.Vals[:offset])
 		return right
 	}
