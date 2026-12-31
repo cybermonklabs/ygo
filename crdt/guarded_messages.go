@@ -297,6 +297,9 @@ func (q *guardedQueue) take(ready, pieces *guardedQueue) (giveBack func()) {
 }
 
 func (q *guardedQueue) set(client ClientID, items []*Item) {
+	if len(items) < len(q.clients[client]) {
+		q.noteCut(client)
+	}
 	q.count += len(items) - len(q.clients[client])
 	q.budget = nil
 	if len(items) == 0 {
@@ -304,6 +307,13 @@ func (q *guardedQueue) set(client ClientID, items []*Item) {
 	} else {
 		q.clients[client] = items
 	}
+}
+
+func (q *guardedQueue) noteCut(client ClientID) {
+	if q.cut == nil {
+		q.cut = make(map[ClientID]bool)
+	}
+	q.cut[client] = true
 }
 
 // dropHeld takes what s now holds of ready's clients out of q.

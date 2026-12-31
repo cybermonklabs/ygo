@@ -267,6 +267,9 @@ type guardedQueue struct {
 	// budget is the pending-cap check's read-only view, built only if a
 	// later judged apply needs to compare overlapping parked ranges.
 	budget *pendingUpdate
+	// cut is the clients whose list is the end of a longer one. The array under it
+	// still holds the structs that have left, until the queue waits again (setWait).
+	cut map[ClientID]bool
 }
 
 func (d *Doc) guardedCount() int {
@@ -330,6 +333,7 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 		q.count = old.count
 		q.force = old.force
 		q.messages = old.messages
+		q.cut = maps.Clone(old.cut)
 	}
 	arrived := make(map[ClientID][]*Item)
 	for _, it := range items {
@@ -406,7 +410,17 @@ func (d *Doc) mergeGuarded(items []*Item, spans map[ClientID][]ClockRange) (*gua
 	return q, added, nil
 }
 
+// setWait notes what q waits for now. That reads each struct of q, so here is also
+// where a list that was cut gets an array of its own: a copy at each landing would
+// cost the square of a long list. The old array cannot be cleared instead, since a
+// journal or a landing that is taken back may still read it.
 func (q *guardedQueue) setWait(s *StructStore) {
+	for client := range q.cut {
+		if items := q.clients[client]; len(items) > 0 {
+			q.clients[client] = slices.Clone(items)
+		}
+	}
+	q.cut = nil
 	q.wait = make(StateVector)
 	for c, items := range q.clients {
 		q.addWaits(s, c, items)
@@ -906,7 +920,7 @@ func (q *guardedQueue) withoutHeld(s *StructStore) *guardedQueue {
 	if q == nil {
 		return nil
 	}
-	next := &guardedQueue{clients: make(map[ClientID][]*Item), messages: q.messages}
+	next := &guardedQueue{clients: make(map[ClientID][]*Item), messages: q.messages, cut: maps.Clone(q.cut)}
 	for c, items := range q.clients {
 		first := sort.Search(len(items), func(i int) bool {
 			return items[i].ID.Clock+items[i].Content.Len() > s.NextClock(c)
@@ -914,6 +928,9 @@ func (q *guardedQueue) withoutHeld(s *StructStore) *guardedQueue {
 		if first < len(items) {
 			next.clients[c] = items[first:]
 			next.count += len(items) - first
+			if first > 0 {
+				next.noteCut(c)
+			}
 		}
 	}
 	if next.count == 0 {

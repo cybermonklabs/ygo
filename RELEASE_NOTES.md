@@ -48,6 +48,13 @@ The text that results is the same as before. One frame that cuts 1 MiB of emoji
 inside each of them took 26 seconds, and takes less than half a second now.
 An `ApplyBudget` counts such a cut as two splits.
 
+### What has landed leaves the waiting queue's memory
+
+A page's structs that wait stay in a list for each client. When the first
+of them landed or were refused, those behind kept the whole list, with all of
+its content, until they left too. The list now gets memory of its own when
+it waits again.
+
 ## v1.55.1-legion.37
 
 This fork release is v1.55.1-legion.36 with fixes to what a document keeps

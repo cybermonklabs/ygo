@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every cut, so it cost the square of the text's length: 26 s for 1 MiB of
   emoji, and now under half a second. An `ApplyBudget` counts such a cut as two
   splits.
+- **`crdt`: the guarded queue lets go of what has left it.** When the front of
+  a client's waiting structs landed or was refused, the ones behind it kept
+  the whole list in memory, with the content of all that had left.
 
 ## [1.55.1-legion.37] — 2026-12-30
 
