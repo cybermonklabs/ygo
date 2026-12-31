@@ -153,40 +153,85 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheSplitsBetweenOwners(t *testing.
 }
 
 func TestUnit_ApplyBudget_APanicInItLosesNoParkedDeletion(t *testing.T) {
+	const behind = 2 * textPairs // the clock after the text of client 10
 	parent := ID{Client: 5}
 	arrives := landingSupply(follows(ID{Client: 10}, parent, emoji), follows(ID{Client: 11}, parent, "x"))
 	boom := errors.New("boom")
+	panics := func(any) ApplyBudget { panic(boom) }
+	panicsAfterwards := func(any) ApplyBudget {
+		budget := splitsUpTo(0)(nil)
+		budget.GivenUp = func(map[ClientID][]ClockRange) { panic(boom) }
+		return budget
+	}
 	for _, c := range []struct {
-		callback string
-		budget   func(any) ApplyBudget
-		waits    int
-		text     string
+		callback, by string
+		budget       func(any) ApplyBudget
+		commits      bool // the panic is raised once the update stands
+		waits        int
+		text         string
 	}{
-		{"WithApplyBudget", func(any) ApplyBudget { panic(boom) }, 3, "Px" + emoji},
-		{"ApplyBudget.GivenUp", func(any) ApplyBudget {
-			budget := splitsUpTo(0)(nil)
-			budget.GivenUp = func(map[ClientID][]ClockRange) { panic(boom) }
-			return budget
-		}, 1, "P" + emoji},
+		{"WithApplyBudget", "load", panics, false, 3, "Px" + emoji},
+		{"ApplyBudget.GivenUp", "load", panicsAfterwards, true, 1, "P" + emoji},
+		{"ApplyBudget.GivenUp", "page", panicsAfterwards, true, 1, "P" + emoji},
 	} {
-		t.Run(c.callback, func(t *testing.T) {
+		t.Run(c.callback+", by "+c.by, func(t *testing.T) {
 			d := newJudgedParkingDoc()
-			judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 1, Len: 1}}, 11: {{Len: 1}}, 12: {{Len: 1}}}), "page")
+			judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 1, Len: 1}, {Clock: behind, Len: 1}}, 11: {{Len: 1}}}), "page")
 			d.SetApplyBudget(c.budget)
 
-			err := ApplyUpdateV1(d, arrives, "load")
-
-			require.ErrorContains(t, err, "panic in the "+c.callback+" callback: boom")
+			if c.commits {
+				assert.PanicsWithValue(t, boom, func() { _ = ApplyUpdateV1(d, arrives, c.by) })
+			} else {
+				require.ErrorContains(t, ApplyUpdateV1(d, arrives, c.by), "panic in the "+c.callback+" callback: boom")
+			}
 			assert.Equal(t, c.waits, d.PendingStats().DeleteRanges)
 			assert.ElementsMatch(t, []rune(c.text), []rune(d.GetText("t").ToString()))
 
 			d.SetApplyBudget(nil)
-			judgedApply(t, d, craftedUpdate(follows(ID{Client: 12}, parent, "y")), "load")
+			judgedApply(t, d, craftedUpdate(follows(ID{Client: 10, Clock: behind}, parent, "y")), "load")
 			assert.Zero(t, d.PendingStats().DeleteRanges)
 			assert.NotContains(t, d.GetText("t").ToString(), "x")
 			assert.NotContains(t, d.GetText("t").ToString(), "y")
+			requireDrainLinksSound(t, d)
 		})
 	}
+}
+
+func TestUnit_ApplyBudget_APanicInHeldMessagesLeavesEachMessageWaiting(t *testing.T) {
+	first, second := ID{Client: 5}, ID{Client: 6}
+	d := newJudgedParkingDoc()
+	judgedApply(t, d, craftedUpdate(follows(ID{Client: 10}, first, "a"), follows(ID{Client: 20}, second, "b")), "page")
+	d.SetApplyBudget(func(any) ApplyBudget {
+		budget := noApplyBudget
+		budget.Structs = 0
+		budget.HeldMessages = func() []GuardedMessage { panic("boom") }
+		return budget
+	})
+	assert.Panics(t, func() { _ = ApplyUpdateV1(d, landingSupply(), "load") })
+	require.Equal(t, 2, d.PendingStats().Guarded)
+
+	d.SetApplyBudget(nil)
+	judgedApply(t, d, craftedUpdate(rootItem(second, "t", nil, NewContentString("S"))), "load")
+
+	assert.Zero(t, d.PendingStats().Guarded)
+	assert.ElementsMatch(t, []rune("PaSb"), []rune(d.GetText("t").ToString()))
+}
+
+// Deletions that nobody owns are a step only behind an owner's (SetDeleteOwners).
+func TestUnit_ApplyBudget_WhereAllOfTheOwnersIsGivenUpTheRestIsNoStep(t *testing.T) {
+	parent := ID{Client: 5}
+	var givenUp []string
+	d := newJudgedParkingDoc()
+	d.SetApplyBudget(namingGivenUp(0, &givenUp))
+	log := recordDeleteSteps(d, nil, nil, owned("A", 10, ClockRange{1, 1}))
+	judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: {{Clock: 1, Len: 1}}, 11: {{Len: 1}}}), "page")
+
+	judgedApply(t, d, landingSupply(follows(ID{Client: 10}, parent, emoji), follows(ID{Client: 11}, parent, "x")), "load")
+
+	assert.Equal(t, "P"+emoji, d.GetText("t").ToString())
+	assert.Equal(t, []string{" 10:1+1"}, givenUp)
+	assert.Empty(t, log.calls)
+	assert.Empty(t, log.last())
 }
 
 // A check can try a message on a document of its own that has a budget.

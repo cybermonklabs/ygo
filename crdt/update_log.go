@@ -24,7 +24,9 @@ import (
 // Transact raises once the document is unlocked): it commits with no observer
 // phase, so no OnUpdate observer is handed Update, nor any other observer
 // called. A reader that waits for what an OnUpdate observer does with each
-// logged update (stores it, say) waits in vain for this one.
+// logged update (stores it, say) waits in vain for this one. Where the panic was
+// in the GC or in the encode of the commit, Update is nil: the document holds a
+// change that no reader can learn from the log.
 type LoggedUpdate struct {
 	Update []byte
 	Parked []byte

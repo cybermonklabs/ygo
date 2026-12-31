@@ -41,8 +41,8 @@ type Item struct {
 	// position-tracing follow the chain. Never encoded. (Yjs Item.redone parity.)
 	redone *ID
 	// parkedRoots is the allowed-roots list of the remote apply that put this
-	// struct in the pending queue, kept only while the struct waits with no
-	// parent to read a root off, or in the guarded queue, and nil for every
+	// struct in the pending or the guarded queue. The struct keeps it, whether
+	// or not it names a parent, also once it has landed. It is nil for every
 	// other struct and for an apply that allowed every root. The drain that
 	// finally integrates the struct runs under another update's list; this
 	// one is what the struct must still pass, so a sender cannot write under
@@ -124,22 +124,25 @@ func (item *Item) isXMLAttribute() bool {
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset uint64) {
-	if item.Parent != nil && !item.Deleted && item.countsInLength() &&
-		item.Content.Len()-offset > uint64(int(^uint(0)>>1)-item.Parent.length) {
-		panic("crdt: content length exceeds native positions")
-	}
 	if offset > 0 {
 		item.ID.Clock += offset
 		item.Left = txn.doc.store.getItemCleanEnd(txn, item.ID.Client, item.ID.Clock-1)
 		if item.Left != nil {
 			last := item.Left.ID.Clock + item.Left.Content.Len() - 1
 			item.Origin = &ID{Client: item.Left.ID.Client, Clock: last}
+			// Yjs keeps the parent that the struct names. This differs on
+			// purpose: the encoded state names this origin and no parent, so its
+			// readers take the parent of the left neighbour.
+			item.Parent, item.ParentSub = item.Left.Parent, item.Left.ParentSub
 		}
 		item.Content = item.Content.Splice(offset)
 	}
 
 	if item.Parent == nil {
 		return
+	}
+	if !item.Deleted && item.countsInLength() && item.Content.Len() > uint64(int(^uint(0)>>1)-item.Parent.length) {
+		panic("crdt: content length exceeds native positions")
 	}
 
 	// Resolve the right boundary from OriginRight (Yjs/yrs parity). The
@@ -154,9 +157,8 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 		// Yjs stores an item whose right origin is a GC struct as a GC struct.
 		if right != nil && right.isGCOrphan() {
 			item.markGCOrphan()
-			// A struct of a remote update that enters the store, checked
-			// against the document's allowed roots and counted against its
-			// budget, and in the encoded state a report keeps, where it does
+			// A struct of a remote update that enters the store, counted
+			// against its budget, and in the encoded state a report keeps
 			// (noteIntegrated, noteStateAppend).
 			noteIntegrated(txn, item)
 			noteStateAppend(txn, item)
@@ -287,6 +289,8 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 		}
 	}
 
+	checkLandingRoots(txn, item)
+
 	// Insert item between left and left.Right.
 	if j := txn.applyJournal(); j != nil {
 		j.integrating = item
@@ -351,10 +355,9 @@ func (item *Item) integrate(txn *Transaction, offset uint64) {
 		}
 	}
 
-	// Register in the document store, checked against the document's allowed
-	// roots and counted against a remote apply's budget as the struct it
-	// integrates, and in the encoded state a report keeps (noteIntegrated,
-	// noteStateAppend).
+	// Register in the document store, counted against a remote apply's budget as
+	// the struct it integrates, and in the encoded state a report keeps
+	// (noteIntegrated, noteStateAppend).
 	noteIntegrated(txn, item)
 	noteStateAppend(txn, item)
 	txn.doc.store.Append(item)

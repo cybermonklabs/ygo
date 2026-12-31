@@ -149,7 +149,8 @@ func (rs *roomStores) openLog(doc *crdt.Doc) {
 // persistence worker never stores it and nothing would settle it: numbered,
 // it would hold every later answer of the room for good. It is told by what
 // its update carries (changesNothing). A commit that changed the document but
-// whose observer events could not be built (crdt.LoggedUpdate.Unobserved) is
+// whose observer events or update could not be built
+// (crdt.LoggedUpdate.Unobserved), the latter with no update, is
 // not handed to any observer either, the persistence's included, so no store
 // will hold what it changed: it is settled at once, as not stored, so every
 // answer whose verdict the room instance reads from then on is 0, as after a
@@ -160,11 +161,11 @@ func (rs *roomStores) armLoggedLocked() {
 	}
 	_, updates := rs.log.Drain()
 	for _, u := range updates {
-		if changesNothing(u.Update) {
-			continue
-		}
 		if u.Unobserved {
 			rs.unstored.Store(true)
+			continue
+		}
+		if changesNothing(u.Update) {
 			continue
 		}
 		rs.numbered++

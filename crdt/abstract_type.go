@@ -112,7 +112,8 @@ type abstractType struct {
 
 	// collectedFrom is the type this type's item was in when the GC turned
 	// that item into a GC struct, which has no parent: Parent reads it then,
-	// as Yjs keeps the parent on the item a GC struct replaces.
+	// as Yjs keeps the parent on the item a GC struct replaces. gcTypeItems
+	// goes back up by it, since it is the type that the walk came from.
 	collectedFrom *abstractType
 
 	// fmtGen counts integrations and deletions of this type's format

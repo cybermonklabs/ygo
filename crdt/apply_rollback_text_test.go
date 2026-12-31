@@ -20,7 +20,11 @@ func requireUntouched(t *testing.T, d *Doc, before []byte, text string) {
 // client 10. One that names only its left would go after both halves of a
 // character it splits, since the second half's client is the lower.
 func insertedBetween(id ID, left uint64, value string) *Item {
-	return &Item{ID: id, Origin: &ID{Client: 10, Clock: left}, OriginRight: &ID{Client: 10, Clock: left + 1}, Content: NewContentString(value)}
+	return insertedInTextOf(10, id, left, value)
+}
+
+func insertedInTextOf(held ClientID, id ID, left uint64, value string) *Item {
+	return &Item{ID: id, Origin: &ID{Client: held, Clock: left}, OriginRight: &ID{Client: held, Clock: left + 1}, Content: NewContentString(value)}
 }
 
 // A refused update can split a supplementary character of text the document
@@ -71,14 +75,11 @@ func TestUnit_ApplyRollback_ARefusedUpdateGivesEachOfManyCharactersBack(t *testi
 	text := "a" + strings.Repeat("\U00010000", pairs) + "b"
 	inside := func(pair int) uint64 { return uint64(2 + 2*pair) }
 	const freed, last = 2, pairs - 1
-	places := []uint64{inside(freed) + 1, inside(freed) - 1, inside(freed), inside(0), inside(4), inside(5), inside(6), inside(last)}
+	places := []uint64{inside(freed) + 1, inside(freed) - 1, inside(freed), inside(0), inside(4) - 1, inside(4), inside(5), inside(6), inside(last)}
 	inserts := make([]*Item, 0, 2*len(places))
 	for i, at := range places {
 		for _, held := range []ClientID{10, 11} {
-			inserts = append(inserts, &Item{
-				ID: ID{Client: held + 20, Clock: uint64(i)}, Content: NewContentString("x"),
-				Origin: &ID{Client: held, Clock: at - 1}, OriginRight: &ID{Client: held, Clock: at},
-			})
+			inserts = append(inserts, insertedInTextOf(held, ID{Client: held + 20, Clock: uint64(i)}, at-1, "x"))
 		}
 	}
 	state := craftedUpdate(append([]*Item{

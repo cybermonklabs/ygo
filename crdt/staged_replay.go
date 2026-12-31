@@ -277,10 +277,11 @@ type stagedFrame struct {
 	given []OwedPart
 	parts []*stagedPart
 
-	// structs is the clocks of each struct as the sender wrote it, nil until a
-	// transaction has decoded the frame. carried is structs with those that follow
-	// each other joined, and repeats those of structs that overlap the guarded queue.
-	structs, carried, repeats map[ClientID][]ClockRange
+	// carried is the clocks of the frame's structs, nil until a transaction has
+	// decoded the frame. structs is those of each struct as the sender wrote it, for
+	// the clients of which some are another message's, since a large frame has very
+	// many, and repeats those of them that overlap the guarded queue.
+	carried, structs, repeats map[ClientID][]ClockRange
 	// deletes is the clocks that the frame deletes. With carried it is all that the
 	// frame brought, and missing reads both.
 	deletes map[ClientID][]ClockRange
@@ -322,11 +323,14 @@ type stagedFrame struct {
 	// charged is what the first transaction was charged for the parts of the frame
 	// that it did not apply.
 	charged struct{ structs, bytes int }
-	// journal is that of the last transaction. split and scans are what the document
-	// allowed the first one, split less what has been used, and negative and zero
-	// for no limit. scanned is the scans used, and ownScans those of the last
-	// transaction before its drain.
+	// journal is that of the running apply, and touched the clients that the last
+	// one touched, for its commit. split and scans are what the document
+	// allowed the first one (bounded: there was one), split less what has been used,
+	// and negative and zero for no limit. scanned is the scans used, and ownScans
+	// those of the last transaction before its drain.
 	journal  *applyJournal
+	touched  touchedClients
+	bounded  bool
 	split    int
 	scans    int
 	scanned  int
@@ -350,9 +354,9 @@ type stagedPlan struct {
 	index int
 	// novel is the part's structs in this frame that the document holds nowhere.
 	novel *guardedQueue
-	// structs and deletes are what the apply is given, and parks what of structs
+	// gives and deletes are what the apply is given, and parks what of gives
 	// waits then.
-	structs []*Item
+	gives   *guardedQueue
 	deletes DeleteSet
 	parks   *guardedQueue
 	// delays is what of deletes waits then.
@@ -432,7 +436,7 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 			return err
 		case !stands:
 			return f.partial(d, err, nil)
-		case f.now == nil && f.structs != nil && f.commits == 0:
+		case f.now == nil && f.carried != nil && f.commits == 0:
 			return ErrPendingCap
 		}
 		if drain == nil {
@@ -445,7 +449,7 @@ func (f *stagedFrame) run(d *Doc, origin any, options applyOptions, apply func(*
 }
 
 func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply func(*Transaction) error) (panicked any, err error) {
-	f.now = nil
+	f.now, f.touched = nil, touchedClients{}
 	var piece []byte
 	var report *ApplyOutcome
 	if f.outcome != nil {
@@ -470,12 +474,12 @@ func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply fu
 	d.Transact(func(txn *Transaction) {
 		txn.Local = false
 		txn.frame, txn.apply, txn.outcome = f, options, report
-		if f.structs == nil {
+		if f.carried == nil {
 			err = apply(txn)
 		} else {
 			err = applyV1Txn(txn, []byte{0, 0})
 		}
-		f.spend(txn)
+		decoded := f.spend(txn)
 		if err == nil || errors.Is(err, ErrApplyCheckDrain) {
 			f.stands(d)
 			if f.incomplete() && txn.boundedApply != nil {
@@ -483,7 +487,7 @@ func (f *stagedFrame) attempt(d *Doc, origin any, options applyOptions, apply fu
 			}
 		}
 		if errors.Is(err, errOfferGuarded) {
-			f.decoded = f.journal.tally.decoded
+			f.decoded = decoded
 			d.guarded.force = true
 		}
 		// This commit stands, but the apply can still return an error: this one or that
@@ -507,6 +511,7 @@ func (f *stagedFrame) stands(d *Doc) {
 	}
 	f.now.done, f.now.part.told = true, f.now.complete(d)
 	f.now.part.keepRest(f.now)
+	f.now.novel, f.now.gives = nil, nil
 	if f.now.goes || f.now.settles {
 		f.commits++
 	}
@@ -646,7 +651,7 @@ func joinCommits(updates [][]byte, err error) ([]byte, error) {
 func (f *stagedFrame) take(txn *Transaction, room, deleteRoom int, pending, group []*Item, deletes DeleteSet) ([]*Item, DeleteSet, error) {
 	d := txn.doc
 	f.takes++
-	if f.structs == nil {
+	if f.carried == nil {
 		if err := f.divide(txn, deletes, pending, group); err != nil {
 			return nil, DeleteSet{}, err
 		}
@@ -689,7 +694,11 @@ func (f *stagedFrame) take(txn *Transaction, room, deleteRoom int, pending, grou
 	}
 	now.index = f.commits
 	f.now = now
-	return now.structs, now.deletes, nil
+	if len(group) > 0 && now.gives != nil {
+		// Only a list of several clients' structs is written to (resolveDeferred).
+		return slices.Clip(now.gives.clients[group[0].ID.Client]), now.deletes, nil
+	}
+	return now.gives.flat(), now.deletes, nil
 }
 
 // bound keeps the transactions of f together within what the document allowed
@@ -699,8 +708,8 @@ func (f *stagedFrame) bound(state *boundedApplyState, journal *applyJournal) {
 		return
 	}
 	tally := &journal.tally
-	if f.journal == nil {
-		f.split, f.scans = tally.budget.Split, state.scanLimit
+	if !f.bounded {
+		f.bounded, f.split, f.scans = true, tally.budget.Split, state.scanLimit
 	} else {
 		if f.split >= 0 && (tally.budget.Split < 0 || tally.budget.Split > f.split) {
 			tally.budget.Split = f.split
@@ -713,13 +722,24 @@ func (f *stagedFrame) bound(state *boundedApplyState, journal *applyJournal) {
 	f.journal = journal
 }
 
-// spend takes what txn's apply used off what f was allowed.
-func (f *stagedFrame) spend(txn *Transaction) {
-	if f.journal == nil {
-		return
+// touchedClients is Transaction.touchedClients's answer. The zero one knows nothing.
+type touchedClients struct {
+	clients []ClientID
+	known   bool
+}
+
+// spend takes what txn's apply used off what f was allowed, and returns what it
+// decoded. It lets the journal go, which holds much that the commit does not need.
+func (f *stagedFrame) spend(txn *Transaction) (decoded int) {
+	journal := f.journal
+	if journal == nil {
+		return 0
 	}
+	f.journal = nil
+	// A copy, since a short list lies in the journal.
+	f.touched = touchedClients{slices.Clone(journal.touched), journal.check != nil}
 	if f.split >= 0 {
-		f.split = max(f.split-f.journal.tally.split, 0)
+		f.split = max(f.split-journal.tally.split, 0)
 	}
 	if txn.doc.integrateScanBudget == nil {
 		f.scanned += f.ownScans // the drain has an allowance of its own (drainParked)
@@ -727,6 +747,7 @@ func (f *stagedFrame) spend(txn *Transaction) {
 		f.scanned += txn.scanned
 	}
 	f.ownScans = 0
+	return journal.tally.decoded
 }
 
 // askCaller calls a callback that option set, and names option where it panics.
@@ -809,7 +830,7 @@ func (f *stagedFrame) plan(txn *Transaction, part *stagedPart) (*stagedPlan, err
 		plan.deleteSlots = f.deleteRoom + 1
 	}
 	if plan.slots <= f.room && plan.deleteSlots <= f.deleteRoom {
-		plan.structs, plan.parks, plan.deletes, plan.delays = all.flat(), left, now, later
+		plan.gives, plan.parks, plan.deletes, plan.delays = all, left, now, later
 		for client, ranges := range later {
 			if _, both := now.clients[client]; !both {
 				plan.deletes.order = append(plan.deletes.order, client)
@@ -822,7 +843,7 @@ func (f *stagedFrame) plan(txn *Transaction, part *stagedPart) (*stagedPlan, err
 		repeated := func(id ID) bool { return coversClocks(f.carried[id.Client], id.Clock, id.Clock+1) }
 		missing := slices.ContainsFunc(outsideClocks(left, nil, reach), func(id ID) bool { return !repeated(id) })
 		plan.waits = outsideClocks(left, later, reach)
-		plan.structs, plan.deletes = ready.flat(), now
+		plan.gives, plan.deletes = ready, now
 		plan.goes = changes && !missing && slices.ContainsFunc(plan.waits, repeated)
 	}
 	f.planOwed(d, plan)
@@ -1168,6 +1189,19 @@ func (q *guardedQueue) flat() []*Item {
 		items = append(items, q.clients[client]...)
 	}
 	return items
+}
+
+// joinedClocksOf is the clocks of items, one client's, as mergeRanges has them.
+func joinedClocksOf(items []*Item) []ClockRange {
+	var clocks []ClockRange
+	for _, it := range items {
+		if n := len(clocks); n > 0 && clocks[n-1].end() == it.ID.Clock {
+			clocks[n-1].Len += it.Content.Len()
+		} else {
+			clocks = append(clocks, clocksIn(it))
+		}
+	}
+	return mergeRanges(clocks)
 }
 
 func clocksOf(items []*Item) []ClockRange {

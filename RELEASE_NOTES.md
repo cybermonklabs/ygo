@@ -1,3 +1,67 @@
+## v1.55.1-legion.40
+
+This fork release is v1.55.1-legion.39 in which a judged apply of a large update holds
+less memory, with fixes to how parked deletions are given up. No wire format changes.
+
+### A judged apply keeps one short list of what it integrated
+
+A document with an apply check notes each struct that an update brings.
+`Doc.SetCommitFacts` and `Doc.SetStagedReplay` each noted them again. There is one
+list now, and an `InsertedItem` is made when one is asked for. What a check or a
+commit note reads is the same.
+
+`ApplyView.Inserted` therefore makes its slice for each call. A check that asks for
+the items of a parent more than once, or of a parent that can have very many, can use
+the new `ApplyView.InsertedUnder`, which visits them one at a time.
+
+### A panic in a budget callback loses nothing that waits
+
+A panic in `ApplyBudget.GivenUp` is raised once the transaction has committed and the
+lock is released, so the deletions that the drain kept stand. After a panic in
+`ApplyBudget.HeldMessages`, each message of the landing still waits.
+
+### A panic in a commit no longer leaves the document locked
+
+A panic in the garbage collection or in the encode of a commit, such as one for a value
+that JSON cannot hold, kept the document locked for good. It is raised now once the lock
+is released. No observer and no format cleanup runs for that commit. An update log holds
+it as `Unobserved`, with no update, so its reader learns that the document holds a change
+that it cannot have.
+
+Under `Server.AnswerOnceStored`, such a commit counts as one that no store holds, so each
+answer after it is 0.
+
+### The rest of a struct that the document holds in part
+
+An update can bring a struct of which the document holds the first part already. Its rest
+goes under the parent of that part now, as in each document that reads the encoded state.
+It went under the parent that the update named before. `v1.55.1-legion.37.1` has this fix
+too.
+
+### Which allowed roots a struct that waited is checked against
+
+A document with `WithAllowedRoots` checks a struct that waited against the roots that its
+own sender may write, also where a part of it landed earlier, and in a clone of the
+document. The check comes before the struct enters a list, so a struct that is refused is
+in none.
+
+The form in which guarded structs are stored holds no such list. A struct that
+`Doc.ApplyGuardedUpdateV1` restores is checked only against the roots that hold for the
+landing that takes it in.
+
+### An `IDSet` that holds the last clock
+
+`IDSet.Has` finds an ID in a range that ends at the last clock, and `IDSet.Add` joins such a
+range with its neighbours. `Has` missed it before, and `Add` could lose it.
+
+### Which parked deletions are given up
+
+The estimate counts each split at the place where it is made. The end of a range counted
+the splits of the parts behind it too, so deletions within the budget could be given up.
+The estimate is never higher than before, so a budget that you set keeps at least as many
+deletions. Where every deletion that has an owner is given up, the rest is
+applied as it is without owners, and is no delete step.
+
 ## v1.55.1-legion.39
 
 This fork release is v1.55.1-legion.38 with a bound on more of what one update can
@@ -6,24 +70,26 @@ make a document do. No wire format changes.
 ### A split reads the nearer part of its text
 
 A split of a text finds its place by counting UTF-16 code units. It counts from the
-nearer end now, so all splits of one text together read each byte of it only a
-logarithmic number of times, whatever their order. What a split gives is the same,
-also inside a surrogate pair.
+nearer end now, so the splits of one text together read far less than its length for
+each of them, whatever their order. What a split gives is the same, also inside a
+surrogate pair.
 
 ### `ApplyBudget.Split` counts the structs that a split moves
 
 A document keeps each client's structs in one list, and a split puts its right half
 into that list. The split counts as one more for each 512 structs that come after it
 there. An owner whose budget is close to what its updates need must raise it. Parked
-deletions that an update releases are given up by the same count.
+deletions that an update releases are given up by an estimate of that count, which is
+never lower.
 
 ### A landing past its scan budget is refused for good
 
 A guarded message whose landing passes the allowance of `WithIntegrateScanBudget` is
 refused and reported to `Doc.OnGuardedRefused`, as one past its `ApplyBudget` is. It
 stayed in the queue before. The bound of `WithMaxIntegrateScan` does the same. A
-landing offers everything that is ready, and all of it is refused, whoever sent it,
-unless `ApplyBudget.HeldMessages` names the messages that then land one at a time.
+landing offers everything that is ready, and all of it is refused with what it
+contains, whoever sent it, unless `ApplyBudget.HeldMessages` names the messages that
+then land one at a time.
 
 ## v1.55.1-legion.38
 

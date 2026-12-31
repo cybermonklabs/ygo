@@ -22,7 +22,8 @@ func shrunk[E any](s []E) []E {
 }
 
 // fittedMap is m after gone entries were deleted from it, copied into a map of its own
-// size where more went than are left. A map never gives up the room that it grew to.
+// size where more went than are left. A map never gives up the room that it grew to,
+// and m keeps it where no more went than are left.
 func fittedMap[K comparable, V any](m map[K]V, gone int) map[K]V {
 	if gone <= len(m) {
 		return m

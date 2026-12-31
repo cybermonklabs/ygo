@@ -1,7 +1,9 @@
 package crdt
 
 import (
+	"math"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -52,5 +54,36 @@ func TestIDSet_RangesUnknownClient(t *testing.T) {
 	s := NewIDSet()
 	if got := s.Ranges(99); got != nil {
 		t.Fatalf("Ranges(unknown) = %v, want nil", got)
+	}
+}
+
+func TestUnit_IDSet_HasReadsARangeAtTheLastClock(t *testing.T) {
+	s := NewIDSet()
+	s.Add(7, 1, 1)
+	s.Add(7, math.MaxUint64, 1)
+	for clock, want := range map[uint64]bool{0: false, 1: true, 2: false, math.MaxUint64 - 1: false, math.MaxUint64: true} {
+		if got := s.Has(7, clock); got != want {
+			t.Errorf("Has(7, %d) = %t, want %t", clock, got, want)
+		}
+	}
+}
+
+func TestUnit_IDSet_AddJoinsRangesUpToTheLastClock(t *testing.T) {
+	const last = math.MaxUint64
+	for name, row := range map[string]struct {
+		added []uint64
+		want  []IDRange
+	}{
+		"the last clock, then the one before": {[]uint64{last, last - 1}, []IDRange{{Clock: last - 1, Len: 2}}},
+		"the last clock, then the first":      {[]uint64{last, 0}, []IDRange{{Clock: 0, Len: 1}, {Clock: last, Len: 1}}},
+		"the last clock twice":                {[]uint64{last, last}, []IDRange{{Clock: last, Len: 1}}},
+	} {
+		s := NewIDSet()
+		for _, clock := range row.added {
+			s.Add(7, clock, 1)
+		}
+		if got := s.Ranges(7); !slices.Equal(got, row.want) {
+			t.Errorf("%s: the ranges are %v, want %v", name, got, row.want)
+		}
 	}
 }
