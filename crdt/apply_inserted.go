@@ -249,40 +249,62 @@ func contentHeader(content any) any {
 
 // bisectedText is the supplementary characters a transaction's splits cut in
 // two, by the ID of the half on the right. The store holds U+FFFD for each half
-// (splitUTF16), from which the character cannot be read back.
+// (splitUTF16), from which the character cannot be read back. A cut that was made
+// only to bring such a cut near an end of its text (splitForUpdate) is here with no
+// character, since nobody asked for it.
 type bisectedText struct {
 	chars map[ID]string
 	order []ID
 }
 
+func (b *bisectedText) note(right ID, char string) {
+	if b.chars == nil {
+		b.chars = make(map[ID]string)
+	}
+	b.chars[right] = char
+	b.order = append(b.order, right)
+}
+
+// rejoinCut writes left to whole, with char where the cut between left and right
+// took it, and returns what of right is still to write.
+func rejoinCut(whole *strings.Builder, left, char, right string) string {
+	if char == "" {
+		whole.WriteString(left)
+		return right
+	}
+	whole.WriteString(left[:len(left)-len(replacementChar)])
+	whole.WriteString(char)
+	return right[len(replacementChar):]
+}
+
+// needsCuts reports whether the transaction can still need the characters that its
+// splits cut in two: for an apply that can be taken back, a commit whose note reads
+// its deletions, or a step of deletions that an owner's callback reads.
+func (txn *Transaction) needsCuts() bool {
+	return txn.facts() != nil || txn.applyJournal() != nil || txn.doc.deleteOwners != nil
+}
+
 // splice is item.Content.Splice(offset) for a split of item. It keeps a
-// character the split cuts in two where the transaction can still need it: an
-// apply that can be taken back, a commit whose note reads its deletions, or a
-// step of deletions that an owner's callback reads.
+// character the split cuts in two where the transaction can still need it.
 func (txn *Transaction) splice(item *Item, offset uint64) Content {
 	left, isText := item.Content.(*ContentString)
-	if txn.facts() == nil && txn.applyJournal() == nil && txn.doc.deleteOwners == nil || !isText {
+	if !isText || !txn.needsCuts() {
 		return item.Content.Splice(offset)
 	}
 	whole := left.Str
 	right := left.Splice(offset)
 	if len(left.Str)+len(right.(*ContentString).Str) > len(whole) {
-		b := &txn.beginExtras().bisected
-		if b.chars == nil {
-			b.chars = make(map[ID]string)
-		}
-		id := ID{Client: item.ID.Client, Clock: item.ID.Clock + offset}
 		at := len(left.Str) - len(replacementChar)
 		// A substring would keep all of whole, once for each character of it.
-		b.chars[id] = strings.Clone(whole[at : at+utf8.UTFMax])
-		b.order = append(b.order, id)
+		char := strings.Clone(whole[at : at+utf8.UTFMax])
+		txn.beginExtras().bisected.note(ID{Client: item.ID.Client, Clock: item.ID.Clock + offset}, char)
 	}
 	return right
 }
 
-// rejoin adds to shown each item after it, up to clock end, that begins with
-// the second half of the character shown ends with, and gives the character
-// back. It returns how many items it added.
+// rejoin adds to shown each item after it, up to clock end, that a cut of b
+// begins, and gives the character back that the cut took. It returns how many items
+// it added.
 func (b *bisectedText) rejoin(shown *DeletedItem, after []*Item, end uint64) int {
 	var whole strings.Builder
 	var last string
@@ -295,10 +317,8 @@ func (b *bisectedText) rejoin(shown *DeletedItem, after []*Item, end uint64) int
 		if added == 0 {
 			last = shown.Content.(*ContentString).Str
 		}
-		whole.WriteString(last[:len(last)-len(replacementChar)])
-		whole.WriteString(char)
 		right := after[added].Content.(*ContentString)
-		last = right.Str[len(replacementChar):]
+		last = rejoinCut(&whole, last, char, right.Str)
 		shown.Len += right.Len()
 	}
 	if added > 0 {
@@ -308,10 +328,10 @@ func (b *bisectedText) rejoin(shown *DeletedItem, after []*Item, end uint64) int
 	return added
 }
 
-// takeBack undoes, in store, the splits past the first kept that cut a
-// character of text the store still holds, and records their parents as
-// touched. A rollback runs it once nothing is left between the halves. The
-// commit's merge pass would join them as U+FFFD twice. tally is the apply's.
+// takeBack undoes, in store, the cuts past the first kept of text the store still
+// holds, and records their parents as touched. A rollback runs it once nothing is
+// left between the halves. The commit's merge pass would join those of a character
+// as U+FFFD twice. tally is the apply's.
 func (b *bisectedText) takeBack(store *StructStore, tally *applyTally, kept int, touched map[*abstractType]struct{}) {
 	since := b.order[kept:]
 	slices.SortFunc(since, func(a, b ID) int {
@@ -334,9 +354,7 @@ func (b *bisectedText) takeBack(store *StructStore, tally *applyTally, kept int,
 		for ; at < len(since) && end < len(items) && items[end].ID == since[at]; at, end = at+1, end+1 {
 			half := items[end]
 			parts += structLen(half, 0, false)
-			whole.WriteString(last[:len(last)-len(replacementChar)])
-			whole.WriteString(b.chars[since[at]])
-			last = half.Content.(*ContentString).Str[len(replacementChar):]
+			last = rejoinCut(&whole, last, b.chars[since[at]], half.Content.(*ContentString).Str)
 			if half.ParentSub != nil && half.Parent != nil && half.Parent.itemMap[*half.ParentSub] == half {
 				half.Parent.itemMap[*half.ParentSub] = left
 			}

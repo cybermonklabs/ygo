@@ -52,8 +52,8 @@ func utf16Len(s string) int {
 // replacementChar is U+FFFD, emitted when a split lands inside a surrogate pair.
 const replacementChar = "�"
 
-// splitUTF16 splits s at the given UTF-16 code-unit offset and returns the
-// (left, right) substrings. Total UTF-16 length is preserved.
+// splitUTF16 splits s, which is total UTF-16 code units long, at the given offset
+// and returns the (left, right) substrings. Total UTF-16 length is preserved.
 //
 // If offset falls in the middle of a surrogate pair — i.e. it bisects a
 // supplementary character (U+10000 and above), which occupies 2 UTF-16 code
@@ -63,25 +63,41 @@ const replacementChar = "�"
 // to the replacement character. The 2-unit character becomes two 1-unit
 // replacement chars, so left has exactly `offset` units and right the rest.
 // Verified against yjs@13.6.30; see TestUnit_YText_Insert_MidSurrogate_MatchesYjs.
-func splitUTF16(s string, offset int) (left, right string) {
-	u16 := 0
-	for i, r := range s {
-		if u16 == offset {
-			return s[:i], s[i:]
-		}
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if u16+w > offset {
-			// offset bisects this supplementary rune (w == 2, u16 == offset-1).
-			runeBytes := utf8.RuneLen(r)
-			return s[:i] + replacementChar, replacementChar + s[i+runeBytes:]
-		}
-		u16 += w
+func splitUTF16(s string, offset, total int) (left, right string) {
+	i, inPair := indexUTF16(s, offset, total)
+	if inPair {
+		return s[:i] + replacementChar, replacementChar + s[i+utf8.UTFMax:]
 	}
-	// offset >= utf16Len(s): everything is on the left.
-	return s, ""
+	return s[:i], s[i:]
+}
+
+// indexUTF16 is where the character that has the code unit at offset begins in s,
+// which is total units long, and whether offset is inside its surrogate pair. It
+// reads s from the end that is nearer.
+func indexUTF16(s string, offset, total int) (i int, inPair bool) {
+	if offset > total/2 {
+		i = len(s)
+		for total > offset && i > 0 {
+			r, size := utf8.DecodeLastRuneInString(s[:i])
+			i -= size
+			if total--; r > 0xFFFF {
+				total--
+			}
+		}
+		return i, total < offset
+	}
+	for i, r := range s {
+		switch {
+		case offset == 0:
+			return i, false
+		case r > 0xFFFF && offset == 1:
+			return i, true
+		case r > 0xFFFF:
+			offset--
+		}
+		offset--
+	}
+	return len(s), false
 }
 
 // ContentDeleted is a tombstone. It replaces real content when an item is
@@ -137,14 +153,14 @@ func (c *ContentString) Copy() Content {
 // Splice gives the smaller half memory of its own and leaves the larger half
 // where it is until what others took of that memory outweighs it. Copying the
 // larger half at every split would cost the square of the text's length for a
-// text cut at each character. A cut inside a surrogate pair does cost that: it
-// puts U+FFFD on both sides, so splitUTF16 writes both halves anew.
+// text cut at each character. A cut inside a surrogate pair puts U+FFFD on both
+// sides, so splitUTF16 writes both halves anew (splitForUpdate).
 func (c *ContentString) Splice(offset uint64) Content {
 	if offset > uint64(c.utf16Len) {
 		panic("crdt: ContentString splice offset out of bounds")
 	}
 	n := int(offset)
-	left, right := splitUTF16(c.Str, n)
+	left, right := splitUTF16(c.Str, n, c.utf16Len)
 	whole := len(c.Str)
 	half := &ContentString{Str: right, utf16Len: c.utf16Len - n, slack: c.slack}
 	c.Str, c.utf16Len = left, n

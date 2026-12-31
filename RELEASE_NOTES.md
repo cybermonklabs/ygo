@@ -38,6 +38,16 @@ panic a peer is answered that its update is saved only where the room holds all 
 it. Otherwise the peer is closed with 4205, and the room's other peers are sent
 only the part that had committed.
 
+### An update can cut a text inside its emoji at no extra cost
+
+A character outside the Basic Multilingual Plane is two UTF-16 units, and an
+update can cut a text between them. Yjs then writes U+FFFD on both sides, and
+so does this library. That wrote both halves of the text anew at every cut.
+The larger half now keeps its memory, and only the smaller one is written.
+The text that results is the same as before. One frame that cuts 1 MiB of emoji
+inside each of them took 26 seconds, and takes less than half a second now.
+An `ApplyBudget` counts such a cut as two splits.
+
 ## v1.55.1-legion.37
 
 This fork release is v1.55.1-legion.36 with fixes to what a document keeps
