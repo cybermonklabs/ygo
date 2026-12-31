@@ -124,22 +124,24 @@ func (item *Item) isXMLAttribute() bool {
 // offset skips an already integrated prefix when the item's range partially
 // overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset uint64) {
-	if item.Parent != nil && !item.Deleted && item.countsInLength() &&
-		item.Content.Len()-offset > uint64(int(^uint(0)>>1)-item.Parent.length) {
-		panic("crdt: content length exceeds native positions")
-	}
 	if offset > 0 {
 		item.ID.Clock += offset
 		item.Left = txn.doc.store.getItemCleanEnd(txn, item.ID.Client, item.ID.Clock-1)
 		if item.Left != nil {
 			last := item.Left.ID.Clock + item.Left.Content.Len() - 1
 			item.Origin = &ID{Client: item.Left.ID.Client, Clock: last}
+			// The encoded state names this origin and no parent, so its readers
+			// take the parent of the left neighbour.
+			item.Parent, item.ParentSub = item.Left.Parent, item.Left.ParentSub
 		}
 		item.Content = item.Content.Splice(offset)
 	}
 
 	if item.Parent == nil {
 		return
+	}
+	if !item.Deleted && item.countsInLength() && item.Content.Len() > uint64(int(^uint(0)>>1)-item.Parent.length) {
+		panic("crdt: content length exceeds native positions")
 	}
 
 	// Resolve the right boundary from OriginRight (Yjs/yrs parity). The

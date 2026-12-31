@@ -1,3 +1,15 @@
+## v1.55.1-legion.37.1
+
+This fork release is v1.55.1-legion.37 with one fix. There are no wire format or
+API changes. It does not hold the changes of v1.55.1-legion.34,
+v1.55.1-legion.35, v1.55.1-legion.38 and v1.55.1-legion.39.
+
+### The rest of a struct that the document holds in part
+
+An update can bring a struct of which the document holds the first part already.
+Its rest goes under the parent of that part now, as in each document that reads
+the encoded state. It went under the parent that the update named before.
+
 ## v1.55.1-legion.37
 
 This fork release is v1.55.1-legion.36 with fixes to what a document keeps
