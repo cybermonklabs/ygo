@@ -788,7 +788,7 @@ func (d *Doc) landReady() {
 				return newContainment(pieces, d.store)
 			}
 			// A check can refuse items with another document's ErrApplyBudget.
-			overBudget := errors.Is(err, ErrApplyBudget) && !errors.Is(err, ErrApplyCheck)
+			overBudget := (errors.Is(err, ErrApplyBudget) || errors.Is(err, ErrIntegrateScanBudget)) && !errors.Is(err, ErrApplyCheck)
 			if overBudget {
 				d.guarded = q
 				if name := txn.boundedApply.heldMessages; name != nil && message == nil && q.claim(name(), ready) {

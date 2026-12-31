@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.39] — 2026-12-31
+
+Fork release: v1.55.1-legion.38 with a bound on more of what one update can
+make a document do. No wire format changes.
+
+### Fixed
+
+- **`crdt`: a split reads the nearer part of its text.** It counted code units from
+  the front of the text, wherever the split was.
+- **`crdt`: a guarded landing past its scan budget is refused for good** and
+  reported to `Doc.OnGuardedRefused`, as one past its `ApplyBudget` is. It stayed in
+  the queue before.
+
+### Changed
+
+- **`crdt`: `ApplyBudget.Split` counts the structs that a split moves.** A split
+  counts as one more for each 512 structs of the same client after it, and parked
+  deletions are given up by the same count.
+
 ## [1.55.1-legion.38] — 2026-12-31
 
 Fork release: v1.55.1-legion.37 with staged replay and fixes to the guarded queue.

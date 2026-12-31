@@ -244,7 +244,7 @@ func contentLen(c Content, offset uint64, values bool) int {
 		if offset == 0 {
 			return strLen(ct.Str)
 		}
-		_, tail := splitUTF16(ct.Str, int(min(offset, uint64(ct.utf16Len))))
+		_, tail := splitUTF16(ct.Str, int(min(offset, uint64(ct.utf16Len))), ct.utf16Len)
 		return strLen(tail)
 	case *ContentAny:
 		vals := ct.Vals[offset:]
