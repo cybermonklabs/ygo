@@ -85,38 +85,42 @@ func followers(clock, n int) []*Item {
 }
 
 func TestUnit_ApplyBudget_SplitCountsTheStructsASplitMoves(t *testing.T) {
-	inside := clockDeleteUpdate(10, 2, 1)
+	deletion := func(n int) []byte { return deleteSetUpdate(map[ClientID][]DeleteRange{10: clocks(1, 2, n)}) }
 	for _, c := range []struct {
 		name           string
+		update         []byte
 		behind, splits int
+		refusedAt      int
 	}{
-		{"few behind the text", structsOfASplit - 1, 2},
-		{"many behind the text", 3 * structsOfASplit, 2 * (1 + 3)},
+		{"few behind the text", deletion(1), structsOfASplit - 1, 2, 1},
+		{"many behind the text", deletion(1), 3 * structsOfASplit, 2 + 3, 1},
+		{"many behind the text, for many splits", deletion(20), 3 * structsOfASplit, 40 + 3, 39},
+		{"many behind the text, for each insert", insertsBetween([]int{2, 4}), 3 * structsOfASplit, 2 * (1 + 3), 1 + 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			room := func(splits int) *Doc {
 				d := newJudgedParkingDoc()
-				text := rootItem(ID{Client: 10}, "t", nil, NewContentString("abcdef"))
-				judgedApply(t, d, craftedUpdate(append([]*Item{text}, followers(6, c.behind)...)...), "load")
+				text := rootItem(ID{Client: 10}, "t", nil, NewContentString(strings.Repeat("abcdef", 10)))
+				judgedApply(t, d, craftedUpdate(append([]*Item{text}, followers(60, c.behind)...)...), "load")
 				d.SetApplyBudget(splitsUpTo(splits))
 				return d
 			}
 			var counted int
 			d := room(c.splits)
 			d.SetApplyReport(func(_ any, report ApplyReport) { counted = report.Split })
-			require.NoError(t, ApplyUpdateV1(d, inside, "page"))
+			require.NoError(t, ApplyUpdateV1(d, c.update, "page"))
 			assert.Equal(t, c.splits, counted)
 
-			d = room(c.splits / 2) // what the first of the two splits counts
+			d = room(c.refusedAt)
 			before := docBytes(d)
-			require.ErrorIs(t, ApplyUpdateV1(d, inside, "page"), ErrApplyBudget)
+			require.ErrorIs(t, ApplyUpdateV1(d, c.update, "page"), ErrApplyBudget)
 			assert.Equal(t, before, docBytes(d))
 		})
 	}
 }
 
 func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsTheyMove(t *testing.T) {
-	const behind, splits = 2 * structsOfASplit, 2 * (1 + 2)
+	const behind, splits = 2 * structsOfASplit, 2 + 2
 	arrives := func() []byte {
 		text := follows(ID{Client: 10}, ID{Client: 5}, "abcdef")
 		return landingSupply(append([]*Item{text}, followers(6, behind)...)...)
@@ -147,7 +151,7 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsTheyMove(t *testing.T) {
 func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEarlierSplitsMake(t *testing.T) {
 	const ranges = structsOfASplit/2 + 2
 	late, early := clocks(100, 2, ranges), clocks(2, 2, 1)
-	const splits = 2*ranges + 2*(1+1) // each split for early moves one more 512 structs
+	const splits = 2*ranges + 2 + 1 // the splits for early move one more 512 structs
 	for _, c := range []struct {
 		name    string
 		allowed int

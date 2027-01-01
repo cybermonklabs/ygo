@@ -340,9 +340,12 @@ type ApplyBudget struct {
 	//
 	// A split inside a surrogate pair writes both halves of its text anew,
 	// with U+FFFD at the cut. It counts as one more for each 128 bytes of
-	// that text, once it is made, so the last one can pass the budget. So
-	// does a split for each 512 structs of the item's client that come after
-	// the item, since its right half takes a place in their list.
+	// that text, once it is made, so the last one can pass the budget.
+	//
+	// The right half takes a place in its client's list, which moves the structs
+	// after it. Each 512 of them count as one more: once for each split that a struct
+	// of the update makes, and once for all the splits that the update's deletions make
+	// of one client's structs.
 	//
 	// It is read where the split is made and not where Structs and Bytes
 	// are read (countSplit), because most splits are made after that point:
@@ -520,8 +523,8 @@ type ApplyReport struct {
 	Bytes int
 	// Split is what this apply's splits of items the document already held
 	// count, as ApplyBudget.Split bounds them: at least one for each struct
-	// they made, and more for one inside a surrogate pair or before many
-	// structs of its client. The splits of its drain of the pending queue are
+	// they made, and more for one inside a surrogate pair and for the structs
+	// that they moved. The splits of its drain of the pending queue are
 	// included (countSplit).
 	//
 	// A drain whose splits passed ApplyBudget.Split is taken back while

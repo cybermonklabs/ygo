@@ -666,6 +666,16 @@ func nextDeleteItem(current, root *Item) *Item {
 // item.Content is mutated to hold [0, offset); the returned item holds [offset, end).
 // Both halves are registered in the store. The linked-list pointers are updated.
 func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
+	store, client := txn.doc.store, item.ID.Client
+	right := splitUnlisted(txn, item, offset, len(store.clients[client]), store.NextClock(client))
+	txn.doc.tally().movedAside(store.insertItem(right))
+	return right
+}
+
+// splitUnlisted is splitItem for a caller that puts the right half into the store
+// itself. structs is how many structs the client has, the halves that wait for their
+// place included, and next is its next clock.
+func splitUnlisted(txn *Transaction, item *Item, offset uint64, structs int, next uint64) *Item {
 	// Counted and refused here, before the split touches anything at all
 	// (countSplit panics, and the apply recovers it as ErrApplyBudget). Once
 	// the right half is built, a split of an item carrying an undo redone link
@@ -700,7 +710,7 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	// A split adds a struct to the encoded state a report keeps: the right
 	// half's header and the length prefix of each half's content, the content
 	// itself moving (measureSplit).
-	measured := measureSplit(txn, item)
+	measured := measureSplit(txn, item, structs, next)
 	rightContent := txn.splice(item, offset) // mutates item.Content → [0, offset)
 	right := &Item{
 		ID:          ID{Client: item.ID.Client, Clock: item.ID.Clock + offset},
@@ -720,7 +730,6 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 		right.Right.Left = right
 	}
 	item.Right = right
-	txn.doc.tally().movedAside(txn.doc.store.insertItem(right))
 	if unsplit != nil {
 		j.speculation.splits = append(j.speculation.splits, splitUndo{item, right, unsplit})
 	}
@@ -746,7 +755,6 @@ func splitItem(txn *Transaction, item *Item, offset uint64) *Item {
 	}
 	// #78 H2 — track the right half so tryMergeWithLefts can reverse the split
 	// at transaction commit if no item ends up inserted between the two halves.
-	// txn is guaranteed non-nil here (insertItem above would have panicked).
 	txn.mergeStructs = append(txn.mergeStructs, right)
 	return right
 }
