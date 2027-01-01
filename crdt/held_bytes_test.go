@@ -144,6 +144,43 @@ func TestHeldBytesIsTheHeapOfADocument(t *testing.T) {
 			require.NoError(t, ApplyUpdateV1(d, cut, nil))
 			return UpdateHeldBytes(cut)
 		}},
+		{name: "one root each", items: func() []*Item {
+			items := make([]*Item, pieces)
+			for i := range items {
+				items[i] = rootItem(ID{Client: 1, Clock: uint64(i)}, fmt.Sprint("root", i), nil, NewContentString("a"))
+			}
+			return items
+		}},
+		{name: "one root of a long name", items: func() []*Item {
+			return []*Item{rootItem(ID{Client: 1}, strings.Repeat("n", 1<<20), nil, NewContentString("a"))}
+		}},
+		{name: "one cut in a long text", items: func() []*Item {
+			return []*Item{rootItem(ID{Client: 1}, "t", nil, NewContentString(strings.Repeat("a", 4<<20)))}
+		}, then: func(d *Doc) int64 {
+			deletes := newDeleteSet()
+			deletes.clients[1] = []DeleteRange{{Clock: 3 << 19, Len: 1}}
+			cut := encodeStructStoreV1(nil, deletes, nil)
+			require.NoError(t, ApplyUpdateV1(d, cut, nil))
+			const text = 4 << 20 // the most that cuts copy of the document's text
+			return UpdateHeldBytes(cut) + text
+		}},
+		{name: "maps in maps, each of one empty key", items: func() []*Item {
+			vals := make([]any, 2000)
+			for i := range vals {
+				for range 90 {
+					vals[i] = map[string]any{"": vals[i]}
+				}
+			}
+			return []*Item{rootItem(ID{Client: 1}, "t", nil, NewContentAny(vals...))}
+		}},
+		{name: "keys of a thousand letters", items: func() []*Item {
+			items := each(1, func(int) Content { return NewContentAny("v") })
+			for i, item := range items {
+				key := strings.Repeat("k", 1000) + fmt.Sprint(i)
+				items[i] = rootItem(item.ID, "m", &key, item.Content)
+			}
+			return items
+		}},
 	} {
 		t.Run(form.name, func(t *testing.T) {
 			before := rv10HeapAlloc()
@@ -173,4 +210,14 @@ func TestHeldBytesIsTheHeapOfADocument(t *testing.T) {
 			runtime.KeepAlive(d)
 		})
 	}
+}
+
+// A message's ID and Ranges stay its owner's, who may change them while the
+// document counts: an ID that holds itself would never end.
+func TestHeldBytesReadsNoMessageOfAnOwner(t *testing.T) {
+	d, id := newJudgedParkingDoc(), []any{nil}
+	id[0] = id
+	require.NoError(t, ApplyUpdateV1(d, abc(), "page"))
+	require.True(t, d.guarded.claim([]GuardedMessage{messageOf(id, 10, ClockRange{0, 1})}, d.guarded))
+	require.Positive(t, d.HeldBytes())
 }

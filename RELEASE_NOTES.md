@@ -12,7 +12,9 @@ document of short runs takes many times what one long text of the same size take
 `Doc.HeldBytes` answers it. It reads each struct once, under the document's read lock. It
 is the most that the document can take, and close to what it takes.
 
-`UpdateHeldBytes` answers, before an update is applied, the most that the update can add.
+`UpdateHeldBytes` answers, before an update is applied, what the update can add. Its sum
+over all updates of a document is the most that they add together, but for the text that
+cuts copy, which is at most the size of the document's text.
 
 ### Merges and cuts check their result
 

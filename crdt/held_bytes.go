@@ -16,7 +16,8 @@ import (
 //
 // It is the most these can take where the document does not know what they do: a
 // text that the halves of a split share counts for each, and a map counts as it
-// is right after it grew. It leaves out what the owner of the document adds
+// is right after it grew. It leaves out the spare room of a text that a join made,
+// which is about a quarter of a long text, what the owner of the document adds
 // (observers, update logs) and the subdocuments, which answer for themselves.
 //
 // It reads every struct once, under the document's read lock, and so must not be
@@ -88,7 +89,9 @@ func (q *guardedQueue) heldBytes() int64 {
 		h += heldItems(items)
 	}
 	for _, m := range q.messages {
-		h += 2*heldObject(int(unsafe.Sizeof(*m))) + heldValue(m.ID) + heldRanges(m.Ranges) + heldRanges(m.clocks)
+		// The ID and the Ranges are their owner's, who may change them at any time:
+		// clocks counts for Ranges too, and heldID for the ID.
+		h += 2*heldObject(int(unsafe.Sizeof(*m))) + heldID() + 2*heldRanges(m.clocks)
 	}
 	return h
 }
@@ -179,8 +182,11 @@ func heldType(t *abstractType) int64 {
 		h += heldObject(int(unsafe.Sizeof(*t)))
 	}
 	h += heldObject(cap(t.markers)*int(unsafe.Sizeof(searchMarker{}))) + heldMap(len(t.itemMap), 24)
-	for key := range t.itemMap {
-		h += heldText(len(key))
+	for key, item := range t.itemMap {
+		// The key is the text of the struct that it names, which counts it.
+		if item == nil || item.ParentSub == nil || unsafe.StringData(key) != unsafe.StringData(*item.ParentSub) {
+			h += heldText(len(key))
+		}
 	}
 	if attrs := &t.attrCache.attrs; len(attrs.keys) > 0 {
 		h += heldObject(16*cap(attrs.keys)) + heldMap(len(attrs.vals), 32)
@@ -281,15 +287,23 @@ var sizeClasses = sync.OnceValue(func() []uint16 {
 	return classes
 })
 
-// UpdateHeldBytes is the most a V1 update adds to what HeldBytes answers, and to
-// the heap, of any document that takes it: its structs as if each of them waited,
-// and each cut that they and its deletions can make in the structs already there.
-// It reads the update without building its structs, so that an owner can set the
-// memory aside before the apply. What it cannot read counts at the most a byte of
-// an update can hold.
+// UpdateHeldBytes is what a V1 update can add to the heap of a document: its
+// structs as if each of them waited, its roots as if the document had none of
+// them, and each cut that they and its deletions can make in the structs already
+// there. It reads the update without building its structs, so that an owner can
+// set the memory aside before the apply. What it cannot read counts at the most a
+// byte of an update can hold.
+//
+// Its sum over all updates of a document is the most that they add together, but
+// for one thing that the updates do not say: a cut gives the smaller part of a text
+// memory of its own. All such copies add at most the size of the document's text.
+// One update alone can add more than its own figure: lists and maps of the document
+// grow in steps, and it can let earlier updates land that waited. HeldBytes has all
+// of it once the update is applied.
 func UpdateHeldBytes(update []byte) int64 {
 	s := &pendingScanner{rest: encoding.NewDecoder(update), lenient: true}
 	h := int64(0)
+	roots := map[string]struct{}{}
 	for clients := s.uint(); clients > 0 && s.err == nil; clients-- {
 		structs, client, clock := s.uint(), s.client(), s.uint()
 		h += heldNewClient
@@ -301,7 +315,10 @@ func UpdateHeldBytes(update []byte) int64 {
 			}
 			info := rest[0]
 			length, _, deps, _ := s.item()
-			h += heldStruct(info, rest[:len(rest)-s.rest.Remaining()], s.contentBytes)
+			if s.err != nil {
+				break
+			}
+			h += heldStruct(info, rest[:len(rest)-s.rest.Remaining()], s.contentBytes, roots)
 			if info&flagHasOrigin != 0 && (clock == 0 || deps[0] != ID{Client: client, Clock: clock - 1}) {
 				h += heldCut()
 			}
@@ -335,24 +352,40 @@ func UpdateHeldBytes(update []byte) int64 {
 
 const (
 	// heldPerValueByte is the most one byte of an update holds once it is read: a
-	// map of one empty key takes four bytes of it, and 352 of the heap.
-	heldPerValueByte = 96
+	// map of one empty key takes three bytes beside its value, and 336 of the heap.
+	heldPerValueByte = 112
 	// heldNewClient is a client's place in the maps of the store and of a queue,
 	// with the first array of its structs.
 	heldNewClient = 512
+	// heldNewRoot is a root's place in the map of the document, with the first slots
+	// of that map.
+	heldNewRoot = 320
 )
 
 // heldStruct is the most a struct that an update writes as raw adds to a document:
-// itself, its place in its client's list, its key's in a map, and its place in a
-// queue while it waits. Its content is the last content bytes of raw.
-func heldStruct(info byte, raw []byte, content int) int64 {
+// itself, its place in its client's list, its key's in a map, its root where roots
+// does not have it yet, and its place in a queue while it waits. Its content is the
+// last content bytes of raw.
+func heldStruct(info byte, raw []byte, content int, roots map[string]struct{}) int64 {
 	h := heldItemAlone() + 3*heldID() + heldTurn + 2*8
+	tag := info & 0x1f
+	if tag == 0 || tag == 10 { // a collected struct, a gap
+		return h + 8
+	}
 	if info&flagHasParentSub != 0 {
 		h += 128 + heldText(len(raw))
 	}
-	raw = raw[max(len(raw)-content, 0):]
-	switch info & 0x1f {
-	case 0, 10, wireDeleted: // a collected struct, a gap, a deletion
+	place := raw[1 : len(raw)-content]
+	if info&(flagHasOrigin|flagHasRightOrigin) == 0 && place[0] == 1 {
+		name, _ := encoding.NewDecoder(place[1:]).ReadVarBytes()
+		if _, known := roots[string(name)]; !known {
+			roots[string(name)] = struct{}{}
+			h += heldNewRoot + heldText(len(name)) + heldMap(0, 0) + heldObject(int(unsafe.Sizeof(YXmlElement{})))
+		}
+	}
+	raw = raw[len(raw)-content:]
+	switch tag {
+	case wireDeleted:
 		return h + 8
 	case wireString:
 		return h + heldObject(int(unsafe.Sizeof(ContentString{}))) + heldText(len(raw))
@@ -364,5 +397,5 @@ func heldStruct(info byte, raw []byte, content int) int64 {
 	return h + 64 + int64(len(raw))*heldPerValueByte
 }
 
-// heldCut is what a cut of a struct in two adds.
+// heldCut is what a cut of a struct in two adds, but for the text that it copies.
 func heldCut() int64 { return heldItemAlone() + 3*heldID() + 32 + 2*8 }
