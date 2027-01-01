@@ -25,6 +25,7 @@
 package relaylane
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -74,8 +75,10 @@ type Stats struct {
 // one Stats() call is immaterial: nothing needs a single instant's
 // consistent triple, only each field's own monotonic non-decrease.
 type Lane struct {
-	mu    sync.Mutex
-	cap   int
+	mu  sync.Mutex
+	cap int
+	// syncQ's array lives as long as the lane. Take an entry out with
+	// slices.Delete, which clears its place: a reslice keeps the update reachable.
 	syncQ [][]byte
 	aw    []byte
 	hasAw bool
@@ -138,7 +141,7 @@ func (l *Lane) collapseLocked() {
 	merged, err := crdt.MergeUpdatesV1(l.syncQ...)
 	if err != nil {
 		if len(l.syncQ) > 2*l.cap {
-			l.syncQ = l.syncQ[1:]
+			l.syncQ = slices.Delete(l.syncQ, 0, 1)
 			l.hardDrops.Add(1)
 		}
 		return
@@ -160,7 +163,7 @@ func (l *Lane) TakeSync() ([]byte, bool) {
 		return nil, false
 	case 1:
 		b := l.syncQ[0]
-		l.syncQ = l.syncQ[:0]
+		l.syncQ = slices.Delete(l.syncQ, 0, len(l.syncQ))
 		return b, true
 	}
 
@@ -169,11 +172,11 @@ func (l *Lane) TakeSync() ([]byte, bool) {
 		// Never lose the batch to a failed merge: fall back to delivering
 		// the oldest entry on its own and retry the rest next call.
 		b := l.syncQ[0]
-		l.syncQ = l.syncQ[1:]
+		l.syncQ = slices.Delete(l.syncQ, 0, 1)
 		return b, true
 	}
 	l.coalesced.Add(uint64(len(l.syncQ) - 1))
-	l.syncQ = l.syncQ[:0]
+	l.syncQ = slices.Delete(l.syncQ, 0, len(l.syncQ))
 	return merged, true
 }
 
