@@ -354,35 +354,29 @@ func (ds *DeleteSet) applyToPartial(txn *Transaction) DeleteSet {
 	unresolvable := newDeleteSet()
 	for _, client := range ds.orderedClients() {
 		ranges := ds.clients[client]
-		items := store.clients[client]
-		if len(items) == 0 {
+		if len(store.clients[client]) == 0 {
 			// No items for this client — entire set of ranges is unresolvable.
 			if kept := nonEmptyRanges(ranges); len(kept) > 0 {
 				unresolvable.clients[client] = kept
 			}
 			continue
 		}
+		// Split at the range boundaries so each overlapping item lies
+		// entirely inside [r.Clock, r.Clock+r.Len). Pre-#72 we deleted
+		// overlapping items whole, which wiped content outside the range
+		// when the item was a locally-squashed run that the sender saw as
+		// shorter.
+		//
+		// Mirrors Yjs JS iterateDeletedStructs and yrs Update::integrate
+		// which both pre-split at boundaries before tombstoning.
+		store.splitAtEnds(txn, client, ranges)
+		items := store.clients[client]
 		for _, r := range ranges {
 			// A zero-length range deletes nothing (Yjs readAndApplyDeleteSet).
 			// Without this skip the loop below tombstones the item containing
 			// r.Clock, since no boundary split isolates an empty range.
 			if r.Len == 0 {
 				continue
-			}
-			// Split at the range boundaries so each overlapping item lies
-			// entirely inside [r.Clock, r.Clock+r.Len). Pre-#72 we deleted
-			// overlapping items whole, which wiped content outside the range
-			// when the item was a locally-squashed run that the sender saw as
-			// shorter. getItemCleanStart is a no-op when no item contains the
-			// target clock (boundary already clean or past the store).
-			//
-			// Mirrors Yjs JS iterateDeletedStructs and yrs Update::integrate
-			// which both pre-split at boundaries before tombstoning.
-			if r.Len > 0 {
-				txn.doc.store.getItemCleanStart(txn, ID{Client: client, Clock: r.Clock})
-				txn.doc.store.getItemCleanStart(txn, ID{Client: client, Clock: r.Clock + r.Len})
-				// Splits may have inserted new items; refresh the slice.
-				items = txn.doc.store.clients[client]
 			}
 
 			// Binary search: first item whose end > r.Clock.

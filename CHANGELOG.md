@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.42] — 2027-01-01
+
+Fork release: v1.55.1-legion.41 in which a deletion in many places moves the structs of a
+client once. No API or wire format changes.
+
+### Changed
+
+- **`crdt`: the structs that a deletion splits enter their client's list in one pass.**
+  Each new half entered it alone before. A speculation takes its splits back in one pass
+  too.
+- **`crdt`: `ApplyBudget.Split` counts the structs that a deletion moves once for each
+  client,** and not once for each split. So do `ApplyReport.Split` and the estimate that
+  decides which parked deletions are given up. A split that an inserted struct makes
+  counts as before.
+- **`crdt`: a drain keeps one copy of each parked struct** until it ends. It kept another
+  one for each later split.
+
 ## [1.55.1-legion.41] — 2027-01-01
 
 Fork release: v1.55.1-legion.40 in which a cluster relay frees the updates that it has

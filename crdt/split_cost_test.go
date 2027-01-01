@@ -85,38 +85,42 @@ func followers(clock, n int) []*Item {
 }
 
 func TestUnit_ApplyBudget_SplitCountsTheStructsASplitMoves(t *testing.T) {
-	inside := clockDeleteUpdate(10, 2, 1)
+	deletion := func(n int) []byte { return deleteSetUpdate(map[ClientID][]DeleteRange{10: clocks(1, 2, n)}) }
 	for _, c := range []struct {
 		name           string
+		update         []byte
 		behind, splits int
+		refusedAt      int
 	}{
-		{"few behind the text", structsOfASplit - 1, 2},
-		{"many behind the text", 3 * structsOfASplit, 2 * (1 + 3)},
+		{"few behind the text", deletion(1), structsOfASplit - 1, 2, 1},
+		{"many behind the text", deletion(1), 3 * structsOfASplit, 2 + 3, 1},
+		{"many behind the text, for many splits", deletion(20), 3 * structsOfASplit, 40 + 3, 39},
+		{"many behind the text, for each insert", insertsBetween([]int{2, 4}), 3 * structsOfASplit, 2 * (1 + 3), 1 + 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			room := func(splits int) *Doc {
 				d := newJudgedParkingDoc()
-				text := rootItem(ID{Client: 10}, "t", nil, NewContentString("abcdef"))
-				judgedApply(t, d, craftedUpdate(append([]*Item{text}, followers(6, c.behind)...)...), "load")
+				text := rootItem(ID{Client: 10}, "t", nil, NewContentString(strings.Repeat("abcdef", 10)))
+				judgedApply(t, d, craftedUpdate(append([]*Item{text}, followers(60, c.behind)...)...), "load")
 				d.SetApplyBudget(splitsUpTo(splits))
 				return d
 			}
 			var counted int
 			d := room(c.splits)
 			d.SetApplyReport(func(_ any, report ApplyReport) { counted = report.Split })
-			require.NoError(t, ApplyUpdateV1(d, inside, "page"))
+			require.NoError(t, ApplyUpdateV1(d, c.update, "page"))
 			assert.Equal(t, c.splits, counted)
 
-			d = room(c.splits / 2) // what the first of the two splits counts
+			d = room(c.refusedAt)
 			before := docBytes(d)
-			require.ErrorIs(t, ApplyUpdateV1(d, inside, "page"), ErrApplyBudget)
+			require.ErrorIs(t, ApplyUpdateV1(d, c.update, "page"), ErrApplyBudget)
 			assert.Equal(t, before, docBytes(d))
 		})
 	}
 }
 
 func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsTheyMove(t *testing.T) {
-	const behind, splits = 2 * structsOfASplit, 2 * (1 + 2)
+	const behind, splits = 2 * structsOfASplit, 2 + 2
 	arrives := func() []byte {
 		text := follows(ID{Client: 10}, ID{Client: 5}, "abcdef")
 		return landingSupply(append([]*Item{text}, followers(6, behind)...)...)
@@ -147,7 +151,7 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsTheyMove(t *testing.T) {
 func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEarlierSplitsMake(t *testing.T) {
 	const ranges = structsOfASplit/2 + 2
 	late, early := clocks(100, 2, ranges), clocks(2, 2, 1)
-	const splits = 2*ranges + 2*(1+1) // each split for early moves one more 512 structs
+	const splits = 2*ranges + 2 + 1 // the splits for early move one more 512 structs
 	for _, c := range []struct {
 		name    string
 		allowed int
@@ -169,6 +173,45 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEarlierSplitsMake(t 
 			assert.Equal(t, c.deleted == 0, len(givenUp) > 0, "%v", givenUp)
 			assert.Zero(t, d.PendingStats().DeleteRanges, "nothing waits to be tried again")
 		})
+	}
+}
+
+// The last owner's deletions begin where the others' end, so each of the others makes one split.
+func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEachOwnerMoves(t *testing.T) {
+	const pairs, behind = 4, 2 * structsOfASplit
+	const counted = pairs * (1 + behind/structsOfASplit) // what the drain counts
+	const atMost = counted + behind/structsOfASplit      // the estimate has a pass of the last owner too
+	for _, c := range []struct {
+		name    string
+		allowed int
+		deleted int
+		givenUp int
+	}{
+		{"past it", counted - 1, 0, 1},
+		{"within it", atMost, 2 * pairs, 0},
+	} {
+		for _, by := range []string{"page", "load"} {
+			t.Run(c.name+", released by "+by, func(t *testing.T) {
+				var givenUp []string
+				d := newJudgedParkingDoc()
+				d.SetApplyBudget(namingGivenUp(c.allowed, &givenUp))
+				var owners []DeleteOwner
+				var texts []*Item
+				for i := range uint64(pairs) {
+					owners = append(owners, owned(i, 10, ClockRange{2 * i, 1}))
+					texts = append(texts, follows(ID{Client: 10, Clock: 2 * i}, ID{Client: 5}, "ab"))
+				}
+				second := clocks(1, 2, pairs)
+				recordDeleteSteps(d, nil, nil, append(owners, owned("last", 10, clockRangesOf(second)...))...)
+				for _, part := range [][]DeleteRange{clocks(0, 2, pairs), second} {
+					judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: part}), "page")
+				}
+				judgedApply(t, d, landingSupply(append(texts, followers(2*pairs, behind)...)...), by)
+				assert.Len(t, d.GetText("t").ToString(), 1+2*pairs-c.deleted)
+				assert.Len(t, givenUp, c.givenUp)
+				assert.Zero(t, d.PendingStats().DeleteRanges, "nothing waits to be tried again")
+			})
+		}
 	}
 }
 

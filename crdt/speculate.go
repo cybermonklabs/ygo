@@ -3,6 +3,7 @@ package crdt
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/reearth/ygo/encoding"
@@ -175,15 +176,13 @@ func copySplitContent(c Content) Content {
 }
 
 func (s *speculativeJournal) restoreSplits(store *StructStore, touched map[*abstractType]struct{}) {
+	held := make(map[ClientID][]int) // where the halves stand that leave
 	for i := len(s.splits) - 1; i >= 0; i-- {
 		split := s.splits[i]
 		right := split.right
-		items := store.clients[right.ID.Client]
-		if pos, held := indexOfItem(items, right); held {
-			// The normal merge pass may have absorbed this half already.
-			copy(items[pos:], items[pos+1:])
-			items[len(items)-1] = nil
-			store.clients[right.ID.Client] = shrunkStructs(items[:len(items)-1])
+		// The normal merge pass may have absorbed this half already.
+		if at, found := indexOfItem(store.clients[right.ID.Client], right); found {
+			held[right.ID.Client] = append(held[right.ID.Client], at)
 			if right.Left != nil {
 				right.Left.Right = right.Right
 			}
@@ -195,6 +194,19 @@ func (s *speculativeJournal) restoreSplits(store *StructStore, touched map[*abst
 		if parent := split.left.Parent; parent != nil {
 			touched[parent] = struct{}{}
 		}
+	}
+	for client, places := range held {
+		slices.Sort(places)
+		items, kept := store.clients[client], places[0]
+		for i, at := range places {
+			end := len(items)
+			if i+1 < len(places) {
+				end = places[i+1]
+			}
+			kept += copy(items[kept:], items[at+1:end])
+		}
+		clear(items[kept:])
+		store.clients[client] = shrunkStructs(items[:kept])
 	}
 }
 

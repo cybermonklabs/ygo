@@ -177,9 +177,7 @@ func (txn *Transaction) divideDeletes(ds DeleteSet) ownedDeletes {
 // owners and with as many splits left over, keeps the same text, also where some of
 // them hold the deletions that landed.
 func (steps *ownedDeletes) giveUpSplits(store *StructStore, whole DeleteSet, allowed int) (count int, givenUp DeleteSet) {
-	// A part cuts from the front, so what a split moves can only be more by the
-	// splits of the parts before it.
-	made := 0
+	made := 0 // the splits of the parts before, each of which can add a struct to move
 	for i, part := range steps.parts {
 		if i > 0 {
 			for _, ranges := range steps.parts[i-1].clients {
@@ -187,16 +185,26 @@ func (steps *ownedDeletes) giveUpSplits(store *StructStore, whole DeleteSet, all
 			}
 		}
 		for client, ranges := range part.clients {
-			all := whole.clients[client]
+			all, moved := whole.clients[client], 0
+			split := func(clock uint64) int {
+				splits, after := store.splitsAt(client, clock)
+				if splits > 0 {
+					moved = max(moved, after+made)
+				}
+				return splits
+			}
 			for _, r := range ranges {
-				count += store.splitsAt(client, r.Clock, made)
-				// Where a range of another part begins at this end, that one counts it.
+				count += split(r.Clock)
+				// Where a range of another part begins at this end, that one counts the split.
+				// Either of the two parts can come first, and the first one moves the structs.
 				end := r.Clock + r.Len
+				splits := split(end)
 				at := sort.Search(len(all), func(i int) bool { return all[i].Clock+all[i].Len >= end })
 				if at < len(all) && all[at].Clock+all[at].Len == end {
-					count += store.splitsAt(client, end, made)
+					count += splits
 				}
 			}
+			count += moved / structsOfASplit
 		}
 	}
 	if count <= allowed {
@@ -208,7 +216,9 @@ func (steps *ownedDeletes) giveUpSplits(store *StructStore, whole DeleteSet, all
 		for client, ranges := range part.clients {
 			var kept []DeleteRange // the journal of the apply can hold ranges
 			for _, r := range ranges {
-				if store.splitsAt(client, r.Clock, 0)+store.splitsAt(client, r.Clock+r.Len, 0) > 0 {
+				begin, _ := store.splitsAt(client, r.Clock)
+				end, _ := store.splitsAt(client, r.Clock+r.Len)
+				if begin+end > 0 {
 					givenUp.clients[client] = append(givenUp.clients[client], r)
 				} else {
 					kept = append(kept, r)

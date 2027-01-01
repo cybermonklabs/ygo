@@ -1021,15 +1021,15 @@ type splitMeasure struct {
 	known, kept   bool
 }
 
-// measureSplit measures item before splitItem cuts it, on a document that
-// reports, and is a no-op measure on any other. During a drain the queue's
-// share of the client's section is what it was as the drain began, less the
-// structs the drain has landed of the client, which became the store's: a
-// landing keeps the section's count, so that is known while every struct of
-// the client that left the queue landed. A struct the drain landed shares
-// clocks with the queue the drain began from because it came out of it, which
-// is no overlap.
-func measureSplit(txn *Transaction, item *Item) splitMeasure {
+// measureSplit measures item, of a client with structs structs up to next, before
+// splitUnlisted cuts it, on a document that reports, and is a no-op measure on
+// any other. During a drain the queue's share of the client's section is what it
+// was as the drain began, less the structs the drain has landed of the client,
+// which became the store's: a landing keeps the section's count, so that is
+// known while every struct of the client that left the queue landed. A struct the
+// drain landed shares clocks with the queue the drain began from because it came
+// out of it, which is no overlap.
+func measureSplit(txn *Transaction, item *Item, structs int, next uint64) splitMeasure {
 	t := txn.doc.tally()
 	if t == nil || !t.stateOn {
 		return splitMeasure{}
@@ -1037,13 +1037,13 @@ func measureSplit(txn *Transaction, item *Item) splitMeasure {
 	s, j, c := txn.doc.store, txn.applyJournal(), item.ID.Client
 	queue := t.queue(s)
 	pc, slack := queueShare(queue, c, item.ID.Clock, item.ID.Clock+item.Content.Len())
-	m := splitMeasure{t: t, before: structLen(item, 0, false), n: len(s.clients[c]), slack: slack,
+	m := splitMeasure{t: t, before: structLen(item, 0, false), n: structs, slack: slack,
 		kept: j.inDrain() && !j.drained(item)}
 	switch {
 	case pc == nil:
 		m.known = true
 	case t.drainQueue == nil:
-		m.queued, m.known = queue.queuedEntries(pc, m.n, s.NextClock(c))
+		m.queued, m.known = queue.queuedEntries(pc, m.n, next)
 	default:
 		if j.drained(item) {
 			m.slack = 0

@@ -1,6 +1,9 @@
 package crdt
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // StructStore holds all Items across all clients in the document.
 // Items for each client are stored in a slice sorted by Clock (append-only).
@@ -351,22 +354,78 @@ func (s *StructStore) getItemCleanStart(txn *Transaction, id ID) *Item {
 	return splitItem(txn, item, splitAt)
 }
 
-// splitsAt is the most that a split just before clock can count (ApplyBudget.Split):
-// nothing where a struct begins there. It takes a text that is not ASCII as cut inside
-// a surrogate pair, since the exact answer reads the text up to clock. made is how many
-// splits can come before this one, each of which can add a struct for it to move.
-func (s *StructStore) splitsAt(client ClientID, clock uint64, made int) int {
-	item := s.Find(ID{Client: client, Clock: clock})
-	if item == nil || item.ID.Clock >= clock || item.isGCOrphan() {
+// splitAtEnds splits each struct of client that one of ranges begins or ends inside, so
+// that the ranges cover whole structs. The new halves enter the client's list in one
+// pass, since a half that enters it alone moves every struct after it.
+func (s *StructStore) splitAtEnds(txn *Transaction, client ClientID, ranges []DeleteRange) {
+	var endsOfOne [2]uint64
+	ends := endsOfOne[:0]
+	for _, r := range ranges {
+		if r.Len > 0 {
+			ends = append(ends, r.Clock, r.Clock+r.Len)
+		}
+	}
+	if !slices.IsSorted(ends) {
+		slices.Sort(ends)
+	}
+	items, next := s.clients[client], s.NextClock(client)
+	var halves []*Item
+	var places []int // halves[i] belongs before items[places[i]]
+	// A split past the budget panics, and the rollback needs the halves made before it.
+	defer func() { txn.doc.tally().movedAside(s.insertHalves(client, halves, places)) }()
+	at := 0
+	for _, clock := range ends {
+		if clock >= next {
+			return
+		}
+		at += sort.Search(len(items)-at, func(i int) bool { return items[at+i].ID.Clock > clock })
+		item := items[at-1]
+		if made := len(halves); made > 0 && places[made-1] == at {
+			item = halves[made-1]
+		}
+		if item.ID.Clock < clock && !item.isGCOrphan() {
+			halves = append(halves, splitUnlisted(txn, item, clock-item.ID.Clock, len(items)+len(halves), next))
+			places = append(places, at)
+		}
+		at--
+	}
+}
+
+// insertHalves puts halves[i] before the struct at places[i], which never fall, in
+// client's list. It returns how many structs of the list it moved.
+func (s *StructStore) insertHalves(client ClientID, halves []*Item, places []int) (moved int) {
+	if len(halves) == 0 {
 		return 0
 	}
 	items := s.clients[client]
+	end := len(items)
+	moved = end - places[0]
+	items = slices.Grow(items, len(halves))[:end+len(halves)]
+	for i := len(halves) - 1; i >= 0; i-- {
+		at := places[i]
+		copy(items[at+i+1:], items[at:end])
+		items[at+i], end = halves[i], at
+	}
+	s.clients[client] = items
+	return moved
+}
+
+// splitsAt is the most that a split just before clock can count beside the structs that
+// it moves (ApplyBudget.Split), and how many structs of client come after it: nothing
+// where a struct begins there. It takes a text that is not ASCII as cut inside a
+// surrogate pair, since the exact answer reads the text up to clock.
+func (s *StructStore) splitsAt(client ClientID, clock uint64) (count, after int) {
+	item := s.Find(ID{Client: client, Clock: clock})
+	if item == nil || item.ID.Clock >= clock || item.isGCOrphan() {
+		return 0, 0
+	}
+	items := s.clients[client]
 	at, _ := indexOfItem(items, item)
-	count := 1 + (len(items)-at-1+made)/structsOfASplit
+	count = 1
 	if text, ok := item.Content.(*ContentString); ok && len(text.Str) > text.utf16Len {
 		count += len(text.Str) / bytesOfASplit
 	}
-	return count
+	return count, len(items) - at - 1
 }
 
 // addPendingMove records a ContentMove whose target was not resolvable at

@@ -112,8 +112,8 @@ func namingGivenUp(splits int, givenUp *[]string) func(any) ApplyBudget {
 
 // Two owners' deletions that touch are one parked range, and are cut apart as they land.
 func TestUnit_ApplyBudget_ParkedDeletionsCountTheSplitsBetweenOwners(t *testing.T) {
-	// B's cuts can each move what A's cuts have made.
-	const atMost = (2*textPairs-1)*pairCut + textPairs*(2*textPairs/structsOfASplit)
+	// B's cuts move what A's cuts have made, once for all of them.
+	const atMost = (2*textPairs-1)*pairCut + 2*textPairs/structsOfASplit
 	even, odd := clocks(0, 2, textPairs), clocks(1, 2, textPairs)
 	owners := []DeleteOwner{owned("A", 10, clockRangesOf(even)...), owned("B", 10, clockRangesOf(odd)...)}
 	waits := follows(ID{Client: 10}, ID{Client: 5}, emoji)

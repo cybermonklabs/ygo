@@ -1,3 +1,25 @@
+## v1.55.1-legion.42
+
+This fork release is v1.55.1-legion.41 in which a deletion in many places moves the
+structs of a client once. No API or wire format changes.
+
+### A deletion in many places costs what its places cost
+
+A deletion that begins or ends inside a struct splits it, and the new half takes a place
+in its client's list. All new halves of one client enter the list in one pass now, and no
+longer one by one.
+
+`ApplyBudget.Split` counts that pass once for each client, so a document with a budget
+takes such a deletion where it refused it before. `ApplyReport.Split` and the estimate for
+parked deletions count the same way. A split that an inserted struct makes counts as
+before.
+
+### A drain keeps one copy of each parked struct
+
+A drain of the pending queue keeps a copy of each parked struct until it ends, so that it
+can be taken back. It kept another copy for each later split of the struct, and no longer
+does.
+
 ## v1.55.1-legion.41
 
 This fork release is v1.55.1-legion.40 in which a cluster relay frees the updates that it
