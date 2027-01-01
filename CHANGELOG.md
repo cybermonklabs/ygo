@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.41] — 2027-01-01
+
+Fork release: v1.55.1-legion.40 in which a cluster relay frees the updates that it has
+sent. No API or wire format changes.
+
+### Fixed
+
+- **`provider/websocket`, `provider/client`, `cluster/redis`: a room's relay queue frees
+  an update when it leaves the queue.** It kept the update until a later one took its
+  place, so a quiet room could hold its last large edits until it closed.
+
 ## [1.55.1-legion.40] — 2026-12-31
 
 Fork release: v1.55.1-legion.39 in which a judged apply of a large update holds less

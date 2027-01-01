@@ -1,3 +1,16 @@
+## v1.55.1-legion.41
+
+This fork release is v1.55.1-legion.40 in which a cluster relay frees the updates that it
+has sent. No API or wire format changes.
+
+### A relay's queue frees what it has sent
+
+Each open room has a queue of the updates that its relay still has to send. The queue kept
+an update that it had given out until a later one took its place, so a quiet room could
+hold its last large edits until it closed. The queue frees an update now when it leaves:
+sent alone, sent merged with others, sent after a merge failed, or dropped. The WebSocket
+server, the client and the Redis relay share this queue.
+
 ## v1.55.1-legion.40
 
 This fork release is v1.55.1-legion.39 in which a judged apply of a large update holds
