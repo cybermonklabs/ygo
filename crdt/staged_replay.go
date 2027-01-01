@@ -634,7 +634,7 @@ func joinCommits(updates [][]byte, err error) ([]byte, error) {
 	case 1:
 		return updates[0], err
 	}
-	joined, mergeErr := MergeUpdatesV1(updates...)
+	joined, mergeErr := joinUpdatesV1(updates...)
 	if mergeErr != nil {
 		return nil, errors.Join(err, mergeErr)
 	}

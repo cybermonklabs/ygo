@@ -1,3 +1,32 @@
+## v1.55.1-legion.43
+
+This fork release is v1.55.1-legion.42 with the memory that a document takes as a number.
+No wire format changes.
+
+### A document says what memory it takes
+
+A server that holds many documents must know what each of them takes, so that it can
+close one before its memory is full. The size of the stored document does not say it: a
+document of short runs takes many times what one long text of the same size takes.
+
+`Doc.HeldBytes` answers it. It reads each struct once, under the document's read lock. It
+is the most that the document can take, and close to what it takes.
+
+`UpdateHeldBytes` answers, before an update is applied, what the update can add. Its sum
+over all updates of a document is the most that they add together, but for the parts of
+texts and lists that cuts copy.
+
+`Doc.CutBytes` answers the most that such cuts can add to the document as it is now. So a
+server counts a document once with `HeldBytes` and `CutBytes`, and adds `UpdateHeldBytes`
+and the length of each update since. That covers the document until the server counts it
+again.
+
+### Merges and cuts check their result
+
+`MergeUpdatesV1`, `MergeUpdatesV2` and `CutUpdateV1` now check their result before they
+return it. A result that the decoder would refuse is an error that wraps
+`ErrInvalidUpdate`.
+
 ## v1.55.1-legion.42
 
 This fork release is v1.55.1-legion.41 in which a deletion in many places moves the

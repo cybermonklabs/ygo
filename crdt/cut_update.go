@@ -18,7 +18,8 @@ type ClockRange struct {
 // kept contains every other struct and the whole delete set; cut contains the
 // selected structs and no deletions. A Skip occupies each removed range in
 // kept. Ranges may overlap or arrive unordered. A boundary inside a struct
-// splits its content, using the same clock and origin rules as a Yjs split.
+// splits its content, using the same clock and origin rules as a Yjs split. A part
+// that no decode would take is an error wrapping ErrInvalidUpdate.
 func CutUpdateV1(update []byte, from map[ClientID][]ClockRange) (kept, cut []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -71,6 +72,11 @@ func CutUpdateV1(update []byte, from map[ClientID][]ClockRange) (kept, cut []byt
 			}
 		}
 		all[client] = left
+	}
+	for _, part := range []map[ClientID][]*Item{all, take} {
+		if err := checkStructCount(part); err != nil {
+			return nil, nil, err
+		}
 	}
 	return encodeCutStoreV1(all, ds), encodeStructStoreV1(take, newDeleteSet(), nil), nil
 }
