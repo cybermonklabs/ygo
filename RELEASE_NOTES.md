@@ -3,7 +3,7 @@
 This fork release is v1.55.1-legion.43 in which the list of what a transaction deletes is
 copied less often. No API or wire format changes.
 
-### The facts of a large deletion take less memory
+### The deletions of a commit are copied less often
 
 A document with `SetCommitFacts` keeps what each transaction deletes until the
 transaction's note has read it. That was one list, which was copied each time it grew. It
