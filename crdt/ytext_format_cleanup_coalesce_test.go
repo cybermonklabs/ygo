@@ -79,6 +79,9 @@ func TestPerf_RemoteFragmentedDeleteCleanupIsLinear(t *testing.T) {
 		took := fragmentedDeleteTimes(t, clock, setSize{small, peers}, setSize{large, 1})
 		s, l = min(s, took[0]), min(l, took[1])
 	}
+	if s == 0 {
+		t.Skip("the thread CPU clock of this machine ticks too coarsely to time the small deletions")
+	}
 	t.Logf("%d structs deleted as %d deletions of %d, then as one: %v → %v (%.1f×)", large, peers, small, s, l, float64(l)/float64(s))
 	require.Less(t, l, 3*s, "the contextless cleanup grows superlinearly")
 }
