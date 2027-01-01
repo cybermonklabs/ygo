@@ -1,3 +1,14 @@
+## v1.55.1-legion.44
+
+This fork release is v1.55.1-legion.43 in which the list of what a transaction deletes is
+copied less often. No API or wire format changes.
+
+### The facts of a large deletion take less memory
+
+A document with `SetCommitFacts` keeps what each transaction deletes until the
+transaction's note has read it. That was one list, which was copied each time it grew. It
+is a list of blocks of at most 256 deletions now, and no block is copied.
+
 ## v1.55.1-legion.43
 
 This fork release is v1.55.1-legion.42 with the memory that a document takes as a number.

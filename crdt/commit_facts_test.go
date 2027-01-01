@@ -245,6 +245,31 @@ func TestUnit_ApplyView_CommittedDeletesNameWhatALandingsDrainTook(t *testing.T)
 	}
 }
 
+func TestUnit_ApplyView_CommittedDeletesShowEachOfMany(t *testing.T) {
+	d := New(WithClientID(7))
+	d.Transact(func(txn *Transaction) {
+		for range 700 {
+			txn.GetText("t").Insert(txn, 0, "x", nil)
+		}
+	})
+	shown := map[ID]int{}
+	d.SetCommitFacts(true)
+	d.SetCommitNote(func(_ *Transaction, v *ApplyView) any {
+		v.EachCommittedDelete(func(item DeletedItem) bool {
+			shown[item.ID]++
+			return true
+		})
+		return nil
+	})
+
+	d.Transact(func(txn *Transaction) { txn.GetText("t").Delete(txn, 50, 600) })
+
+	require.Len(t, shown, 600)
+	for id, times := range shown {
+		assert.Equal(t, 1, times, "%v", id)
+	}
+}
+
 // A refused apply calls no note, and leaves nothing for the next commit's. A
 // landing that is retried in one transaction shows only what landed.
 func TestUnit_ApplyView_CommittedFactsKeepNothingOfARefusal(t *testing.T) {
