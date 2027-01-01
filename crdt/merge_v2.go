@@ -180,6 +180,18 @@ func MergeUpdatesV2(updates ...[]byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkStructCount(perClient); err != nil {
+		return nil, err
+	}
+	return encodeStructStoreV2(perClient, ds, StateVector{}), nil
+}
+
+// joinUpdatesV2 is joinUpdatesV1 for the V2 format.
+func joinUpdatesV2(updates ...[]byte) ([]byte, error) {
+	perClient, ds, err := buildMergeStore(updates, decodeStructsV2)
+	if err != nil {
+		return nil, err
+	}
 	return encodeStructStoreV2(perClient, ds, StateVector{}), nil
 }
 

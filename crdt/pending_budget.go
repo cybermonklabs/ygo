@@ -613,6 +613,8 @@ type pendingScanner struct {
 	parked *pendingUpdate
 	// gc is whether the struct item last read is a GC struct.
 	gc bool
+	// contentBytes is what the content of the struct item last read took of rest.
+	contentBytes int
 }
 
 func newPendingScanner(update []byte, v2 bool) *pendingScanner {
@@ -802,7 +804,10 @@ func (s *pendingScanner) item() (length uint64, skip bool, deps [3]ID, numDeps i
 			s.text()
 		}
 	}
-	return s.content(tag), false, deps, numDeps
+	before := s.rest.Remaining()
+	length = s.content(tag)
+	s.contentBytes = before - s.rest.Remaining()
+	return length, false, deps, numDeps
 }
 func (s *pendingScanner) content(tag byte) uint64 {
 	if s.err != nil {

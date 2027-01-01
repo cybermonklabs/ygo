@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"sort"
 
 	"github.com/reearth/ygo/encoding"
@@ -398,13 +399,47 @@ func buildMergeStore(updates [][]byte, decode func(*Doc, []byte) (map[ClientID][
 // MergeUpdatesV1 merges several V1 updates into one. Structs are merged at the
 // struct level (preserving non-integrable structs and clock gaps) and delete
 // sets are unioned — matching Yjs mergeUpdates. (Previously this applied to a
-// temp Doc and re-encoded, silently dropping parked structs; #125.)
+// temp Doc and re-encoded, silently dropping parked structs; #125.) A merge that
+// no decode would take is an error wrapping ErrInvalidUpdate.
 func MergeUpdatesV1(updates ...[]byte) ([]byte, error) {
 	perClient, ds, err := buildMergeStore(updates, decodeStructsV1)
 	if err != nil {
 		return nil, err
 	}
+	if err := checkStructCount(perClient); err != nil {
+		return nil, err
+	}
 	return encodeStructStoreV1(perClient, ds, StateVector{}), nil
+}
+
+// joinUpdatesV1 is MergeUpdatesV1 whose result no check refuses, for an encode
+// of what a document holds: mergeParts answers a merge that fails by leaving
+// parked content out.
+func joinUpdatesV1(updates ...[]byte) ([]byte, error) {
+	perClient, ds, err := buildMergeStore(updates, decodeStructsV1)
+	if err != nil {
+		return nil, err
+	}
+	return encodeStructStoreV1(perClient, ds, StateVector{}), nil
+}
+
+// checkStructCount refuses structs for which the update that they are written to
+// could not be read back: a decode takes maxV2Items structs, and each gap between
+// two structs of a client is one more, the Skip that fills it.
+func checkStructCount(perClient map[ClientID][]*Item) error {
+	total := uint64(0)
+	for _, items := range perClient {
+		for i, item := range items {
+			if i > 0 && item.ID.Clock > items[i-1].ID.Clock+items[i-1].Content.Len() {
+				total++
+			}
+			total++
+		}
+	}
+	if total > maxV2Items {
+		return fmt.Errorf("%w: it would hold %d structs, and a decode takes %d", ErrInvalidUpdate, total, maxV2Items)
+	}
+	return nil
 }
 
 // DiffUpdateV1 returns the portion of update that a peer with state vector sv is

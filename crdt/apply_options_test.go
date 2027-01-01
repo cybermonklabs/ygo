@@ -32,15 +32,22 @@ func v1StructCount(t *testing.T, update []byte) int {
 // gcRunUpdate is an update of n GC structs of client, one clock each, from
 // clock 0: a document that applies it holds n structs, since GC structs that
 // arrive apart stay apart.
-func gcRunUpdate(client ClientID, n int) []byte {
+func gcRunUpdate(client ClientID, n int) []byte { return gcRunFrom(ID{Client: client}, 1, n) }
+
+// gcRunFrom is gcRunUpdate from start on, whose first struct is first clocks long.
+func gcRunFrom(start ID, first uint64, n int) []byte {
 	enc := encoding.NewEncoder()
 	enc.WriteVarUint(1)
 	enc.WriteVarUint(uint64(n))
-	enc.WriteVarUint(uint64(client))
-	enc.WriteVarUint(0)
-	for range n {
+	enc.WriteVarUint(uint64(start.Client))
+	enc.WriteVarUint(start.Clock)
+	for i := range n {
 		enc.WriteUint8(0) // a GC struct
-		enc.WriteVarUint(1)
+		if i == 0 {
+			enc.WriteVarUint(first)
+		} else {
+			enc.WriteVarUint(1)
+		}
 	}
 	enc.WriteVarUint(0) // no delete set
 	return bytes.Clone(enc.Bytes())

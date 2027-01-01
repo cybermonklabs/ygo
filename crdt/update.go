@@ -142,7 +142,7 @@ func EncodeStateAsUpdateV1(doc *Doc, sv StateVector) []byte {
 // encodeStateAsUpdateV1Locked is EncodeStateAsUpdateV1's body, for a caller
 // that holds doc.mu.
 func encodeStateAsUpdateV1Locked(doc *Doc, sv StateVector) []byte {
-	return withParked(doc, sv, encodeV1Locked(doc, sv, buildDeleteSet(doc.store)), encodeStructStoreV1, MergeUpdatesV1)
+	return withParked(doc, sv, encodeV1Locked(doc, sv, buildDeleteSet(doc.store)), encodeStructStoreV1, joinUpdatesV1)
 }
 
 // ApplyUpdateV1 decodes and integrates a V1 binary update into doc.
@@ -305,7 +305,7 @@ func encodeTxnV1Locked(txn *Transaction) []byte {
 func EncodeStateAsUpdateV2(doc *Doc, sv StateVector) []byte {
 	doc.mu.Lock()
 	defer doc.mu.Unlock()
-	return withParked(doc, sv, encodeV2Locked(doc, sv), encodeStructStoreV2, MergeUpdatesV2)
+	return withParked(doc, sv, encodeV2Locked(doc, sv), encodeStructStoreV2, joinUpdatesV2)
 }
 
 // withParked merges structs and deletions still parked on a missing

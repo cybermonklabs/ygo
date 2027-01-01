@@ -86,7 +86,7 @@ func (t *Transaction) EncodePendingAsUpdateV1() []byte {
 		return nil
 	}
 	empty := encodeStructStoreV1(nil, newDeleteSet(), nil)
-	return mergeParts(empty, parts, MergeUpdatesV1)
+	return mergeParts(empty, parts, joinUpdatesV1)
 }
 
 // reads panics, as assertLive does, once t has committed, and when at

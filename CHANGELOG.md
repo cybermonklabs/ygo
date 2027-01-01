@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.43] — 2027-01-01
+
+Fork release: v1.55.1-legion.42 with the memory that a document takes as a number.
+No wire format changes.
+
+### Added
+
+- **`crdt.Doc.HeldBytes`.** It is the heap that the document takes now.
+- **`crdt.UpdateHeldBytes`.** It is the most that a V1 update adds to the heap of a
+  document that takes it. It reads the update without building its structs.
+
+### Changed
+
+- **`crdt`: `MergeUpdatesV1`, `MergeUpdatesV2` and `CutUpdateV1` now check their result
+  before they return it.** A result that the decoder would refuse is an error that wraps
+  `ErrInvalidUpdate`.
+
 ## [1.55.1-legion.42] — 2027-01-01
 
 Fork release: v1.55.1-legion.41 in which a deletion in many places moves the structs of a
