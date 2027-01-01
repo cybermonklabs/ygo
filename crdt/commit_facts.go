@@ -82,10 +82,12 @@ func (v *ApplyView) EachCommittedDelete(visit func(DeletedItem) bool) {
 	if facts == nil {
 		return
 	}
-	for _, shown := range facts.deleted {
-		shown.Content, shown.Values = ownContent(shown.Content, shown.Values)
-		if !visit(shown) {
-			return
+	for _, block := range facts.deleted {
+		for _, shown := range block {
+			shown.Content, shown.Values = ownContent(shown.Content, shown.Values)
+			if !visit(shown) {
+				return
+			}
 		}
 	}
 }
@@ -106,9 +108,11 @@ func (v *ApplyView) commitFacts() *commitFacts {
 type commitFacts struct {
 	// inserted is the lists of the transaction's judged applies, which their
 	// journals write, and those of what it integrated outside of them, in order.
-	inserted     []*insertLog
-	own          *insertLog // the newest of the latter
-	deleted      []DeletedItem
+	inserted []*insertLog
+	own      *insertLog // the newest of the latter
+	// deleted is in blocks of 4, 8 and so on up to 256: one list would be
+	// copied each time it grows, and a large deletion grows it often.
+	deleted      [][]DeletedItem
 	deletesTaken bool
 	// kept is false where a transaction has extras for something else only.
 	kept bool
@@ -184,7 +188,12 @@ func (f *commitFacts) takeDeletes(txn *Transaction) {
 		if held, wrapped := item.Content.(Content); wrapped {
 			item.Content = contentHeader(held)
 		}
-		f.deleted = append(f.deleted, item)
+		last := len(f.deleted) - 1
+		if last < 0 || len(f.deleted[last]) == cap(f.deleted[last]) {
+			last++
+			f.deleted = append(f.deleted, make([]DeletedItem, 0, 4<<min(last, 6)))
+		}
+		f.deleted[last] = append(f.deleted[last], item)
 		return true
 	})
 }

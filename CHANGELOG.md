@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.44] — 2027-01-01
+
+Fork release: v1.55.1-legion.43 in which the list of what a transaction deletes is copied
+less often. No API or wire format changes.
+
+### Changed
+
+- **`crdt`: the facts of a commit keep its deletions in blocks.** A document with
+  `SetCommitFacts` kept them in one list, which was copied each time it grew.
+
 ## [1.55.1-legion.43] — 2027-01-01
 
 Fork release: v1.55.1-legion.42 with the memory that a document takes as a number.
