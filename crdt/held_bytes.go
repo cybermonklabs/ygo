@@ -48,20 +48,20 @@ func (d *Doc) HeldBytes() int64 {
 func (d *Doc) CutBytes() int64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	h, waiting := int64(0), d.store.pendingDsRanges+d.parkedDsByRanges
+	h, waiting := int64(0), d.store.pendingDsRanges+d.parkedDsByRanges+d.store.pendingMoveCount
 	for _, items := range d.store.clients {
-		h += cutItems(items)
+		h += heldByCuts(items)
 	}
 	queues := []*guardedQueue{d.guarded}
 	if p := d.store.pending; p != nil {
-		h += cutItems(p.items)
+		h += heldByCuts(p.items)
 		waiting += len(p.items)
 		queues = append(queues, p.unread)
 	}
 	for _, q := range queues {
 		if q != nil {
 			for _, items := range q.clients {
-				h += cutItems(items)
+				h += heldByCuts(items)
 				waiting += len(items)
 			}
 		}
@@ -69,7 +69,7 @@ func (d *Doc) CutBytes() int64 {
 	return h + int64(waiting)*2*heldCut()
 }
 
-func cutItems(items []*Item) int64 {
+func heldByCuts(items []*Item) int64 {
 	h := int64(0)
 	for _, item := range items {
 		if item == nil || item.Content.Len() < 2 {

@@ -228,39 +228,45 @@ func TestHeldAndCutBytesCoverTheCutsThatFollow(t *testing.T) {
 		deletes.clients[1] = clocks(first, step, n)
 		return encodeStructStoreV1(nil, deletes, nil)
 	}
+	inserts := func() []byte {
+		items := make([]*Item, pieces)
+		for i := range items {
+			at := uint64(2 * i)
+			items[i] = &Item{ID: ID{Client: 2, Clock: uint64(i)}, Origin: &ID{Client: 1, Clock: at}, OriginRight: &ID{Client: 1, Clock: at + 1}, Content: NewContentString("b")}
+		}
+		return craftedUpdate(items...)
+	}
 	for _, form := range []struct {
 		name        string
+		open        func() *Doc
 		first, last func() []byte
 	}{
-		{"cuts of a long text", func() []byte { return text(letters) }, func() []byte {
+		{name: "cuts of a long text", first: func() []byte { return text(letters) }, last: func() []byte {
 			return deletions(letters/places, letters/places, places-1)
 		}},
-		{"cuts of a long list of empty values", func() []byte {
+		{name: "cuts of a long list of empty values", first: func() []byte {
 			return craftedUpdate(rootItem(ID{Client: 1}, "t", nil, NewContentAny(make([]any, values)...)))
-		}, func() []byte { return deletions(values/places, values/places, places-1) }},
-		{"the text of deletions that wait", func() []byte { return deletions(1, 2, pieces) }, func() []byte { return text(2 * pieces) }},
-		{"the text of inserts that wait", func() []byte {
-			items := make([]*Item, pieces)
-			for i := range items {
-				at := uint64(2 * i)
-				items[i] = &Item{ID: ID{Client: 2, Clock: uint64(i)}, Origin: &ID{Client: 1, Clock: at}, OriginRight: &ID{Client: 1, Clock: at + 1}, Content: NewContentString("b")}
-			}
-			return craftedUpdate(items...)
-		}, func() []byte { return text(2 * pieces) }},
+		}, last: func() []byte { return deletions(values/places, values/places, places-1) }},
+		{name: "the text of deletions that wait", first: func() []byte { return deletions(1, 2, pieces) }, last: func() []byte { return text(2 * pieces) }},
+		{name: "the text of inserts that wait", first: inserts, last: func() []byte { return text(2 * pieces) }},
+		{name: "the text of inserts that wait in the second queue", open: newJudgedParkingDoc, first: inserts, last: func() []byte { return text(2 * pieces) }},
 	} {
 		t.Run(form.name, func(t *testing.T) {
 			before := rv10HeapAlloc()
-			d := New(WithGC(false))
-			require.NoError(t, ApplyUpdateV1(d, form.first(), nil))
+			open := form.open
+			if open == nil {
+				open = func() *Doc { return New(WithGC(false)) }
+			}
+			d := open()
+			require.NoError(t, ApplyUpdateV1(d, form.first(), "page"))
 			held, cuts := d.HeldBytes(), d.CutBytes()
 			last := form.last()
 			most := held + cuts + UpdateHeldBytes(last) + int64(len(last))
-			require.NoError(t, ApplyUpdateV1(d, last, nil))
-			last = nil
+			require.NoError(t, ApplyUpdateV1(d, last, "page"))
 			heap := int64(rv10HeapAlloc()) - int64(before)
 			t.Logf("CUTS|%s|held before %d|cuts %d|at most %d|heap after %d|held after %d|structs %d|waiting %+v", form.name, held, cuts, most, heap, d.HeldBytes(), d.StructCount(), d.PendingStats())
 			require.LessOrEqual(t, heap, most+noise)
-			require.Zero(t, d.PendingStats().Items+d.PendingStats().DeleteRanges)
+			require.Zero(t, d.PendingStats().Items+d.PendingStats().Guarded+d.PendingStats().DeleteRanges)
 			runtime.KeepAlive(d)
 		})
 	}
