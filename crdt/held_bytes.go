@@ -37,6 +37,56 @@ func (d *Doc) HeldBytes() int64 {
 	return h
 }
 
+// CutBytes is the most that cuts can add to the heap of the document as it is now,
+// beside what UpdateHeldBytes says of the updates that make them. A cut gives the
+// smaller part of a text or of a list of values memory of its own: all such parts
+// together take at most what the whole took. And what waits cuts once it lands.
+//
+// So HeldBytes and CutBytes, with UpdateHeldBytes and the length of each update since,
+// cover the document until its owner counts it again. It reads every struct once, as
+// HeldBytes does.
+func (d *Doc) CutBytes() int64 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	h, waiting := int64(0), d.store.pendingDsRanges+d.parkedDsByRanges
+	for _, items := range d.store.clients {
+		h += cutItems(items)
+	}
+	queues := []*guardedQueue{d.guarded}
+	if p := d.store.pending; p != nil {
+		h += cutItems(p.items)
+		waiting += len(p.items)
+		queues = append(queues, p.unread)
+	}
+	for _, q := range queues {
+		if q != nil {
+			for _, items := range q.clients {
+				h += cutItems(items)
+				waiting += len(items)
+			}
+		}
+	}
+	return h + int64(waiting)*2*heldCut()
+}
+
+func cutItems(items []*Item) int64 {
+	h := int64(0)
+	for _, item := range items {
+		if item == nil || item.Content.Len() < 2 {
+			continue
+		}
+		switch c := item.Content.(type) {
+		case *ContentString:
+			h += heldText(len(c.Str))
+		case *ContentAny:
+			h += heldObject(16 * len(c.Vals))
+		case *ContentJSON:
+			h += heldObject(16 * len(c.Vals))
+		}
+	}
+	return h
+}
+
 func (s *StructStore) heldBytes() int64 {
 	h := heldObject(int(unsafe.Sizeof(*s))) + heldMap(len(s.clients), 32) + s.pendingDs.heldBytes()
 	for _, items := range s.clients {
@@ -294,10 +344,9 @@ var sizeClasses = sync.OnceValue(func() []uint16 {
 // set the memory aside before the apply. What it cannot read counts at the most a
 // byte of an update can hold.
 //
-// Its sum over all updates of a document is the most that they add together, but
-// for one thing that the updates do not say: a cut gives the smaller part of a text
-// memory of its own. All such copies add at most the size of the document's text.
-// One update alone can add more than its own figure: lists and maps of the document
+// Its sum over all updates of a document is the most that they add together, but for
+// what HeldBytes leaves out and for the parts of texts and lists that cuts copy, which
+// CutBytes has. One update alone can add more than its own figure: lists and maps of the document
 // grow in steps, and it can let earlier updates land that waited. HeldBytes has all
 // of it once the update is applied.
 func UpdateHeldBytes(update []byte) int64 {

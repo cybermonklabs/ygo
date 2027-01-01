@@ -212,6 +212,60 @@ func TestHeldBytesIsTheHeapOfADocument(t *testing.T) {
 	}
 }
 
+// What was counted before the last update covers the document after it, whatever that
+// update cuts or lets land.
+func TestHeldAndCutBytesCoverTheCutsThatFollow(t *testing.T) {
+	const noise, letters, values, places = 32 << 10, 4 << 20, 1 << 18, 60
+	pieces := 40_000
+	if raceEnabled {
+		pieces /= 8
+	}
+	text := func(n int) []byte {
+		return craftedUpdate(rootItem(ID{Client: 1}, "t", nil, NewContentString(strings.Repeat("a", n))))
+	}
+	deletions := func(first, step uint64, n int) []byte {
+		deletes := newDeleteSet()
+		deletes.clients[1] = clocks(first, step, n)
+		return encodeStructStoreV1(nil, deletes, nil)
+	}
+	for _, form := range []struct {
+		name        string
+		first, last func() []byte
+	}{
+		{"cuts of a long text", func() []byte { return text(letters) }, func() []byte {
+			return deletions(letters/places, letters/places, places-1)
+		}},
+		{"cuts of a long list of empty values", func() []byte {
+			return craftedUpdate(rootItem(ID{Client: 1}, "t", nil, NewContentAny(make([]any, values)...)))
+		}, func() []byte { return deletions(values/places, values/places, places-1) }},
+		{"the text of deletions that wait", func() []byte { return deletions(1, 2, pieces) }, func() []byte { return text(2 * pieces) }},
+		{"the text of inserts that wait", func() []byte {
+			items := make([]*Item, pieces)
+			for i := range items {
+				at := uint64(2 * i)
+				items[i] = &Item{ID: ID{Client: 2, Clock: uint64(i)}, Origin: &ID{Client: 1, Clock: at}, OriginRight: &ID{Client: 1, Clock: at + 1}, Content: NewContentString("b")}
+			}
+			return craftedUpdate(items...)
+		}, func() []byte { return text(2 * pieces) }},
+	} {
+		t.Run(form.name, func(t *testing.T) {
+			before := rv10HeapAlloc()
+			d := New(WithGC(false))
+			require.NoError(t, ApplyUpdateV1(d, form.first(), nil))
+			held, cuts := d.HeldBytes(), d.CutBytes()
+			last := form.last()
+			most := held + cuts + UpdateHeldBytes(last) + int64(len(last))
+			require.NoError(t, ApplyUpdateV1(d, last, nil))
+			last = nil
+			heap := int64(rv10HeapAlloc()) - int64(before)
+			t.Logf("CUTS|%s|held before %d|cuts %d|at most %d|heap after %d|held after %d|structs %d|waiting %+v", form.name, held, cuts, most, heap, d.HeldBytes(), d.StructCount(), d.PendingStats())
+			require.LessOrEqual(t, heap, most+noise)
+			require.Zero(t, d.PendingStats().Items+d.PendingStats().DeleteRanges)
+			runtime.KeepAlive(d)
+		})
+	}
+}
+
 // A message's ID and Ranges stay its owner's, who may change them while the
 // document counts: an ID that holds itself would never end.
 func TestHeldBytesReadsNoMessageOfAnOwner(t *testing.T) {

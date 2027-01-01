@@ -13,8 +13,13 @@ document of short runs takes many times what one long text of the same size take
 is the most that the document can take, and close to what it takes.
 
 `UpdateHeldBytes` answers, before an update is applied, what the update can add. Its sum
-over all updates of a document is the most that they add together, but for the text that
-cuts copy, which is at most the size of the document's text.
+over all updates of a document is the most that they add together, but for the parts of
+texts and lists that cuts copy.
+
+`Doc.CutBytes` answers the most that such cuts can add to the document as it is now. So a
+server counts a document once with `HeldBytes` and `CutBytes`, and adds `UpdateHeldBytes`
+and the length of each update since. That covers the document until the server counts it
+again.
 
 ### Merges and cuts check their result
 

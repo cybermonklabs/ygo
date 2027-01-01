@@ -15,8 +15,11 @@ No wire format changes.
 - **`crdt.Doc.HeldBytes`.** It is the heap that the document takes now.
 - **`crdt.UpdateHeldBytes`.** It is what a V1 update can add to the heap of a document.
   It reads the update without building its structs. Its sum over all updates of a
-  document is the most that they add together, but for the text that cuts copy, which is
-  at most the size of the document's text.
+  document is the most that they add together, but for the parts of texts and lists that
+  cuts copy.
+- **`crdt.Doc.CutBytes`.** It is the most that cuts can add to the document as it is now.
+  `HeldBytes` and `CutBytes`, with `UpdateHeldBytes` and the length of each update since,
+  cover the document until its owner counts it again.
 
 ### Changed
 
