@@ -99,3 +99,20 @@ func TestUnit_ApplyBudget_ADeletionRefusedAtAnyOfItsSplitsChangesNothing(t *test
 		requireDrainLinksSound(t, d)
 	}
 }
+
+func TestUnit_Drain_KeepsOneCopyOfEachParkedStruct(t *testing.T) {
+	d := New(WithGC(false))
+	text, kept := d.GetText("t"), -1
+	d.SetApplyCheck(func(_ any, view *ApplyView) error {
+		if view.state.drain {
+			kept = len(view.state.txn.Load().applyJournal().parkedAs)
+		}
+		return nil
+	})
+	const deleted = 8
+	judgedApply(t, d, craftedUpdate(follows(ID{Client: 10}, ID{Client: 5}, strings.Repeat("a", 2*deleted))), "page")
+	judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: clocks(1, 2, deleted)}), "page")
+	judgedApply(t, d, landingSupply(), "page")
+	assert.Equal(t, "P"+strings.Repeat("a", deleted), text.ToString())
+	assert.Equal(t, 1, kept)
+}

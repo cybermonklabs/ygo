@@ -847,19 +847,17 @@ func parkAgain(s *StructStore, found *pendingUpdate) *pendingUpdate {
 	return &pendingUpdate{items: items, missing: missing, bytes: itemsBytes(items)}
 }
 
-// keepParked records item, a parked item or a struct the running drain added,
-// as the drain found it, its content copied, before the drain changes it in
-// place, so a drain taken back can give it back (drainParked). It does nothing
-// outside a drain or for an item it recorded already. A drain changes a parked
-// item in two places: tryIntegrate, which resolves, trims and integrates it,
-// and a split of an item it integrated, which leaves the item's first part in
-// it (splitItem, drained).
+// keepParked records item, a parked item, as the drain found it, its content
+// copied, so a drain taken back can give it back (drainParked). tryIntegrate
+// calls it before it resolves, trims or integrates the item, and so before any
+// split of it, which leaves the item's first part in it. It does nothing
+// outside a drain or for an item it recorded already.
 //
 // A subdocument's holder keeps its own content: a copy of it is a different
 // document (ContentDoc.Copy), which the drain that later lands the holder
-// would attach in place of the one the sender embedded. Neither place changes
-// that content: a holder is one clock long, so tryIntegrate never trims it
-// and a split never cuts it.
+// would attach in place of the one the sender embedded. Nothing changes that
+// content: a holder is one clock long, so tryIntegrate never trims it and a
+// split never cuts it.
 func (j *applyJournal) keepParked(item *Item) {
 	if j.drain == nil || j.at != j.drain {
 		return

@@ -186,19 +186,22 @@ func (steps *ownedDeletes) giveUpSplits(store *StructStore, whole DeleteSet, all
 		}
 		for client, ranges := range part.clients {
 			all, moved := whole.clients[client], 0
-			split := func(clock uint64) {
+			split := func(clock uint64) int {
 				splits, after := store.splitsAt(client, clock)
-				if count += splits; splits > 0 {
+				if splits > 0 {
 					moved = max(moved, after+made)
 				}
+				return splits
 			}
 			for _, r := range ranges {
-				split(r.Clock)
-				// Where a range of another part begins at this end, that one counts it.
+				count += split(r.Clock)
+				// Where a range of another part begins at this end, that one counts the split.
+				// Either of the two parts can come first, and the first one moves the structs.
 				end := r.Clock + r.Len
+				splits := split(end)
 				at := sort.Search(len(all), func(i int) bool { return all[i].Clock+all[i].Len >= end })
 				if at < len(all) && all[at].Clock+all[at].Len == end {
-					split(end)
+					count += splits
 				}
 			}
 			count += moved / structsOfASplit

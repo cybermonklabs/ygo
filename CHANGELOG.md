@@ -19,6 +19,8 @@ client once. No API or wire format changes.
   client,** and not once for each split. So do `ApplyReport.Split` and the estimate that
   decides which parked deletions are given up. A split that an inserted struct makes
   counts as before.
+- **`crdt`: a drain keeps one copy of each parked struct** until it ends. It kept another
+  one for each later split.
 
 ## [1.55.1-legion.41] — 2027-01-01
 

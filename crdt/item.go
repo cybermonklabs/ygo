@@ -685,27 +685,15 @@ func splitUnlisted(txn *Transaction, item *Item, offset uint64, structs int, nex
 	// does not happen
 	// (TestUnit_ApplyBudget_ARefusedSplitLeavesTheTextAndTheStoreExactlyAsTheyWere).
 	countSplit(txn)
-	// A drain taken back parks again the items it integrated, whole, and the
-	// refusal above unwinds before this mark is set. That is right on both
-	// counts. No split has happened, so there are no halves for a take-back
-	// to park wrongly; and the mark is not this call's to make in the first
-	// place. Every parked item the drain touches is recorded by tryIntegrate
-	// before the drain resolves, trims or integrates it, so an item split
-	// here is already in parkedAs and this call returns at once (keepParked);
-	// what it covers is a half the drain itself added earlier, and a struct
-	// the drain added is dropped whole by the drain's rollback, which keeps
-	// no record of it (rollBackTo). So the take-back the budget refusal now
-	// starts is the ordinary one, and it gives the item back whole
+	// A drain taken back parks again the items it integrated, whole. tryIntegrate
+	// records each of them before the drain changes it (keepParked), and a struct
+	// the drain added, such as a half of an earlier split, is dropped whole by the
+	// drain's rollback (rollBackTo). So a split records nothing for it
 	// (TestUnit_ApplyBudget_ARefusedSplitInADrainParksTheItemBackWhole).
 	var unsplit Content
 	j := txn.applyJournal()
-	if j != nil {
-		if j.drained(item) {
-			j.keepParked(item)
-		}
-		if j.speculation != nil && item.ID.Clock < j.start.sv.Clock(item.ID.Client) {
-			unsplit = copySplitContent(item.Content)
-		}
+	if j != nil && j.speculation != nil && item.ID.Clock < j.start.sv.Clock(item.ID.Client) {
+		unsplit = copySplitContent(item.Content)
 	}
 	// A split adds a struct to the encoded state a report keeps: the right
 	// half's header and the length prefix of each half's content, the content

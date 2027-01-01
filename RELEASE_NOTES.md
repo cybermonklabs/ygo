@@ -14,6 +14,12 @@ takes such a deletion where it refused it before. `ApplyReport.Split` and the es
 parked deletions count the same way. A split that an inserted struct makes counts as
 before.
 
+### A drain keeps one copy of each parked struct
+
+A drain of the pending queue keeps a copy of each parked struct until it ends, so that it
+can be taken back. It kept another copy for each later split of the struct, and no longer
+does.
+
 ## v1.55.1-legion.41
 
 This fork release is v1.55.1-legion.40 in which a cluster relay frees the updates that it

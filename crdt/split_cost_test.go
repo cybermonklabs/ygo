@@ -176,6 +176,45 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEarlierSplitsMake(t 
 	}
 }
 
+// The last owner's deletions begin where the others' end, so each of the others makes one split.
+func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEachOwnerMoves(t *testing.T) {
+	const pairs, behind = 4, 2 * structsOfASplit
+	const counted = pairs * (1 + behind/structsOfASplit) // what the drain counts
+	const atMost = counted + behind/structsOfASplit      // the estimate has a pass of the last owner too
+	for _, c := range []struct {
+		name    string
+		allowed int
+		deleted int
+		givenUp int
+	}{
+		{"past it", counted - 1, 0, 1},
+		{"within it", atMost, 2 * pairs, 0},
+	} {
+		for _, by := range []string{"page", "load"} {
+			t.Run(c.name+", released by "+by, func(t *testing.T) {
+				var givenUp []string
+				d := newJudgedParkingDoc()
+				d.SetApplyBudget(namingGivenUp(c.allowed, &givenUp))
+				var owners []DeleteOwner
+				var texts []*Item
+				for i := range uint64(pairs) {
+					owners = append(owners, owned(i, 10, ClockRange{2 * i, 1}))
+					texts = append(texts, follows(ID{Client: 10, Clock: 2 * i}, ID{Client: 5}, "ab"))
+				}
+				second := clocks(1, 2, pairs)
+				recordDeleteSteps(d, nil, nil, append(owners, owned("last", 10, clockRangesOf(second)...))...)
+				for _, part := range [][]DeleteRange{clocks(0, 2, pairs), second} {
+					judgedApply(t, d, deleteSetUpdate(map[ClientID][]DeleteRange{10: part}), "page")
+				}
+				judgedApply(t, d, landingSupply(append(texts, followers(2*pairs, behind)...)...), by)
+				assert.Len(t, d.GetText("t").ToString(), 1+2*pairs-c.deleted)
+				assert.Len(t, givenUp, c.givenUp)
+				assert.Zero(t, d.PendingStats().DeleteRanges, "nothing waits to be tried again")
+			})
+		}
+	}
+}
+
 func TestUnit_IntegrateScanBudget_ALandingPastItIsRefusedForGood(t *testing.T) {
 	const searched = 100
 	parent := ID{Client: 5}
