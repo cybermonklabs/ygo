@@ -28,14 +28,14 @@ func TestUnit_StructStore_SplitAtEnds_LeavesWhatSplitsOneByOneLeave(t *testing.T
 		func(n int) Content { return NewContentDeleted(uint64(n)) },
 	}
 	for round := range 2000 {
-		var items []*Item
+		items := make([]*Item, 1+random.IntN(8))
 		clock := uint64(0)
-		for range 1 + random.IntN(8) {
+		for i := range items {
 			item := rootItem(ID{Client: 10, Clock: clock}, "t", nil, contents[random.IntN(len(contents))](1+random.IntN(9)))
 			if random.IntN(6) == 0 {
 				item.markGCOrphan()
 			}
-			items = append(items, item)
+			items[i] = item
 			clock += item.Content.Len()
 		}
 		ranges := make([]DeleteRange, random.IntN(12))
