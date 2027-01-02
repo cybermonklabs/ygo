@@ -50,7 +50,7 @@ func TestLane_AnUpdateThatLeftIsFreed(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			l := relaylane.New(test.cap)
-			var pushed []weak.Pointer[byte]
+			pushed := make([]weak.Pointer[byte], 0, test.pushed)
 			for range test.pushed {
 				blob := test.payload()
 				pushed = append(pushed, weak.Make(&blob[0]))

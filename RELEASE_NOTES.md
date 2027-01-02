@@ -1,7 +1,18 @@
 ## v1.55.1-legion.44
 
 This fork release is v1.55.1-legion.43 in which the list of what a transaction deletes is
-copied less often. No API or wire format changes.
+copied less often, and a reader of an update's items. No wire format changes.
+
+### A server can read what waits
+
+An item that an update brings can wait in a document for another item that has not
+arrived. The apply check sees it only once it lands, so a server that wants to know
+earlier what waits had to decode the update itself.
+
+`EachItemInUpdateV1` does that. It gives a callback each item that the update carries, one
+at a time, and needs no document. It uses the decoder of an apply: it refuses what an
+apply refuses to read, and leaves out the structs that an apply leaves out. An item that
+follows another names its neighbour and not its key, so `Key` is empty there.
 
 ### The deletions of a commit are copied less often
 
