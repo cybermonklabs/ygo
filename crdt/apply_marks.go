@@ -4,7 +4,8 @@ package crdt
 type OpenMark struct {
 	ID  ID
 	Key string
-	// Value is a copy of the mark's value, which the visit can keep.
+	// Value is the mark's value. It shares the document's memory: treat it as
+	// read-only, and use it only within the view's callback.
 	Value any
 	// Inserted is whether the judged apply also integrated the mark.
 	Inserted bool
@@ -59,7 +60,7 @@ func (v *ApplyView) MarksBefore(id ID, visit func(OpenMark) bool) (complete bool
 		if mark.Val == nil {
 			continue
 		}
-		open := OpenMark{ID: at.ID, Key: mark.Key, Value: copyVal(mark.Val), Inserted: at.ID.Clock >= j.start.sv.Clock(at.ID.Client)}
+		open := OpenMark{ID: at.ID, Key: mark.Key, Value: mark.Val, Inserted: at.ID.Clock >= j.start.sv.Clock(at.ID.Client)}
 		if !visit(open) {
 			return true
 		}

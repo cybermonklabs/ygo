@@ -67,6 +67,8 @@ func TestUnit_ApplyView_MarksBefore(t *testing.T) {
 		// The edit inserts typed after contents[after], or deletes contents[deletes].
 		typed          []Content
 		after, deletes int
+		// The edit that types also deletes contents[drops].
+		drops []int
 		// at is the typed content that is asked of.
 		at   int
 		want []string
@@ -82,6 +84,9 @@ func TestUnit_ApplyView_MarksBefore(t *testing.T) {
 		{name: "a mark behind a mark with text", contents: []Content{format("a", 1), text("t"), format("b", 2)}, typed: []Content{text("x")}, after: 2, want: []string{"b=2"}},
 		{name: "a mark whose text is deleted", contents: []Content{format("a", 1), text("tt")}, gone: []int{1}, typed: []Content{text("x")}, after: 1, want: []string{"a=1"}},
 		{name: "a deleted mark over another", contents: []Content{format("a", 1), format("a", 2)}, gone: []int{1}, typed: []Content{text("x")}, after: 1, want: []string{"a=1"}},
+		{name: "a mark that the same edit deletes over another", contents: []Content{format("a", 1), format("a", 2)}, typed: []Content{text("x")}, after: 1, drops: []int{1}, want: []string{"a=1"}},
+		{name: "the end of a mark that the same edit deletes", contents: []Content{format("a", 1), format("a", nil)}, typed: []Content{text("x")}, after: 1, drops: []int{1}, want: []string{"a=1"}},
+		{name: "a mark whose text the same edit replaces", contents: []Content{format("a", 1), text("tt")}, typed: []Content{text("x")}, after: 1, drops: []int{1}, want: []string{"a=1"}},
 		{name: "a mark of the same edit", contents: []Content{text("t")}, typed: []Content{format("a", 1), text("x")}, at: 1, want: []string{"a=1 new"}},
 		{name: "a character inside the run that is typed", contents: []Content{format("a", 1)}, typed: []Content{text("xy")}, at: -1, want: []string{}},
 		{name: "the upper mark is deleted", contents: []Content{format("a", 1), format("a", 2), text("t")}, deletes: 1, want: []string{"a=1"}},
@@ -92,6 +97,9 @@ func TestUnit_ApplyView_MarksBefore(t *testing.T) {
 			d, ids := markedText(t, tc.gone, tc.contents...)
 			ask, deleted := ids[tc.deletes], newDeleteSet()
 			var groups [][]*Item
+			for _, at := range tc.drops {
+				deleted.add(ids[at], tc.contents[at].Len())
+			}
 			if tc.typed == nil {
 				deleted.add(ask, 1)
 			} else {
@@ -155,7 +163,7 @@ func TestUnit_ApplyView_MarksBeforeCountsAgainstTheScanBudget(t *testing.T) {
 }
 
 func TestUnit_ApplyView_MarksBeforeStopsAndStaysInItsCheck(t *testing.T) {
-	d, ids := markedText(t, nil, NewContentFormat("a", []any{1}), NewContentFormat("b", 2))
+	d, ids := markedText(t, nil, NewContentFormat("a", 1), NewContentFormat("b", 2))
 	key := "k"
 	d.SetApplyCheck(func(_ any, v *ApplyView) error {
 		calls := 0
@@ -166,14 +174,6 @@ func TestUnit_ApplyView_MarksBeforeStopsAndStaysInItsCheck(t *testing.T) {
 			assert.Empty(t, visited)
 			assert.True(t, complete)
 		}
-		v.MarksBefore(ID{Client: 11}, func(mark OpenMark) bool {
-			if values, list := mark.Value.([]any); list {
-				values[0] = "changed"
-			}
-			return true
-		})
-		visited, _ := marksBefore(v, ID{Client: 11})
-		assert.Equal(t, []string{"b=2", "a=[1]"}, visited)
 		return nil
 	})
 	require.NoError(t, ApplyUpdateV1(d, craftedUpdate(append(listOf(11, &ids[1], nil, NewContentString("x")),
