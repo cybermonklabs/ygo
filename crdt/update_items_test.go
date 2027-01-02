@@ -23,7 +23,7 @@ func eachItem(update []byte) ([]string, error) {
 // mark stands behind each kind.
 func TestUnit_EachItemInUpdateV1_ReadsAMarkBehindEveryKindOfStruct(t *testing.T) {
 	key, other, parent := "k", ID{Client: 3, Clock: 8}, ID{Client: 999}
-	subdoc := New()
+	subdoc := New(WithGUID("sub"))
 	defer subdoc.Destroy()
 	type carried struct {
 		item *Item
@@ -40,7 +40,7 @@ func TestUnit_EachItemInUpdateV1_ReadsAMarkBehindEveryKindOfStruct(t *testing.T)
 		{rootItem(ID{}, "r", nil, NewContentEmbed("e")), " &{e}"},
 		{rootItem(ID{}, "r", nil, NewContentType(&NewYXmlElement("div").abstractType)), " type"},
 		{rootItem(ID{}, "r", nil, NewContentAny("a", true)), " any [a true]"},
-		{rootItem(ID{}, "r", nil, NewContentDoc(subdoc)), " doc " + subdoc.guid},
+		{rootItem(ID{}, "r", nil, NewContentDoc(subdoc)), " doc sub"},
 		{rootItem(ID{}, "r", &key, NewContentAny("a", true)), "[k] true of [a true]"},
 		{rootItem(ID{}, "r", &key, NewContentType(&NewMapPrelim().abstractType)), "[k] keyed type"},
 		{&Item{parentID: &parent, Content: NewContentString("in")}, ` string "in"`},
@@ -119,7 +119,7 @@ func TestUnit_EachItemInUpdateV1_StopsWhenVisitReturnsFalse(t *testing.T) {
 }
 
 // What a document refuses to read is an error here, and nothing else is: an update
-// with one byte changed, and one that ends early.
+// with one byte changed, one that ends early, and one with a struct of no length.
 func TestUnit_EachItemInUpdateV1_RefusesWhatADocumentRefuses(t *testing.T) {
 	source := New()
 	defer source.Destroy()
@@ -143,6 +143,12 @@ func TestUnit_EachItemInUpdateV1_RefusesWhatADocumentRefuses(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidUpdate, as)
 	}
 	requireSame(update, "whole")
+	for _, empty := range []*Item{
+		rootItem(ID{Client: 10}, "r", nil, NewContentString("")),
+		{ID: ID{Client: 10}, Content: NewContentDeleted(0), Deleted: true},
+	} {
+		requireSame(pendingGuardUpdate(source, [][]*Item{{empty}}, nil, 1), fmt.Sprintf("an empty %T", empty.Content))
+	}
 	for n := range update {
 		requireSame(update[:n], fmt.Sprintf("the first %d bytes", n))
 		for b := 0; b < 256; b++ {
