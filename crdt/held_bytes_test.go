@@ -236,11 +236,36 @@ func TestHeldAndCutBytesCoverTheCutsThatFollow(t *testing.T) {
 		}
 		return craftedUpdate(items...)
 	}
+	guardedInsert := func() []byte {
+		return craftedUpdate(&Item{ID: ID{Client: 2}, Origin: &ID{Client: 1}, OriginRight: &ID{Client: 1, Clock: 1}, Content: NewContentString("x")})
+	}
+	// Each move waits for one value inside a list that has not come yet, so its
+	// landing cuts the list before the value and after it.
+	moves := func() []byte {
+		items := make([]*Item, pieces/8)
+		for i := range items {
+			move := NewContentMove(&ID{Client: 3, Clock: uint64(2*i + 1)}, 1)
+			if i == 0 {
+				items[i] = rootItem(ID{Client: 4}, "a", nil, move)
+				continue
+			}
+			items[i] = &Item{ID: ID{Client: 4, Clock: uint64(i)}, Origin: &ID{Client: 4, Clock: uint64(i - 1)}, Content: move}
+		}
+		return craftedUpdate(items...)
+	}
+	list := func() *Item {
+		return rootItem(ID{Client: 3}, "a", nil, NewContentAny(make([]any, pieces/4+1)...))
+	}
 	for _, form := range []struct {
-		name        string
-		open        func() *Doc
-		first, last func() []byte
+		name string
+		open func() *Doc
+		// stored comes from a store, which no check judges.
+		stored, first, last func() []byte
 	}{
+		{name: "the list of moves that wait", stored: moves, last: func() []byte { return craftedUpdate(list()) }},
+		{name: "the list of moves that wait beside judged inserts", open: newJudgedParkingDoc, stored: moves, first: guardedInsert, last: func() []byte {
+			return craftedUpdate(rootItem(ID{Client: 1}, "t", nil, NewContentString("ab")), list())
+		}},
 		{name: "cuts of a long text", first: func() []byte { return text(letters) }, last: func() []byte {
 			return deletions(letters/places, letters/places, places-1)
 		}},
@@ -258,15 +283,25 @@ func TestHeldAndCutBytesCoverTheCutsThatFollow(t *testing.T) {
 				open = func() *Doc { return New(WithGC(false)) }
 			}
 			d := open()
-			require.NoError(t, ApplyUpdateV1(d, form.first(), "page"))
+			if form.stored != nil {
+				require.NoError(t, ApplyUpdateV1(d, form.stored(), "load"))
+				require.Equal(t, pieces/8, d.store.pendingMoveCount)
+			}
+			if form.first != nil {
+				require.NoError(t, ApplyUpdateV1(d, form.first(), "page"))
+			}
 			held, cuts := d.HeldBytes(), d.CutBytes()
 			last := form.last()
 			most := held + cuts + UpdateHeldBytes(last) + int64(len(last))
-			require.NoError(t, ApplyUpdateV1(d, last, "page"))
+			origin := "page"
+			if form.stored != nil {
+				origin = "load"
+			}
+			require.NoError(t, ApplyUpdateV1(d, last, origin))
 			heap := int64(rv10HeapAlloc()) - int64(before)
 			t.Logf("CUTS|%s|held before %d|cuts %d|at most %d|heap after %d|held after %d|structs %d|waiting %+v", form.name, held, cuts, most, heap, d.HeldBytes(), d.StructCount(), d.PendingStats())
 			require.LessOrEqual(t, heap, most+noise)
-			require.Zero(t, d.PendingStats().Items+d.PendingStats().Guarded+d.PendingStats().DeleteRanges)
+			require.Zero(t, d.PendingStats().Items+d.PendingStats().Guarded+d.PendingStats().DeleteRanges+d.store.pendingMoveCount)
 			runtime.KeepAlive(d)
 		})
 	}

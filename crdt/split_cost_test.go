@@ -195,8 +195,8 @@ func TestUnit_ApplyBudget_ParkedDeletionsCountTheStructsThatEachOwnerMoves(t *te
 				var givenUp []string
 				d := newJudgedParkingDoc()
 				d.SetApplyBudget(namingGivenUp(c.allowed, &givenUp))
-				var owners []DeleteOwner
-				var texts []*Item
+				owners := make([]DeleteOwner, 0, pairs+1)
+				texts := make([]*Item, 0, pairs)
 				for i := range uint64(pairs) {
 					owners = append(owners, owned(i, 10, ClockRange{2 * i, 1}))
 					texts = append(texts, follows(ID{Client: 10, Clock: 2 * i}, ID{Client: 5}, "ab"))
