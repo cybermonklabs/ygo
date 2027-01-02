@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/reearth/ygo/encoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/reearth/ygo/encoding"
 )
 
 // eachItem is every item EachItemInUpdateV1 visits in update, in its order.
@@ -94,7 +95,7 @@ func TestUnit_EachItemInUpdateV1_VisitsWhatAnApplyInserts(t *testing.T) {
 
 	visited, err := eachItem(update)
 	require.NoError(t, err)
-	assert.Equal(t, *runs, [][]string{visited})
+	assert.Equal(t, [][]string{visited}, *runs)
 	assert.Greater(t, len(visited), 5)
 }
 
