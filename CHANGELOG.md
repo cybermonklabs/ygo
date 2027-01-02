@@ -8,7 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.55.1-legion.44] — 2027-01-01
 
 Fork release: v1.55.1-legion.43 in which the list of what a transaction deletes is copied
-less often. No API or wire format changes.
+less often, and a reader of an update's items. No wire format changes.
+
+### Added
+
+- **`crdt.EachItemInUpdateV1`.** It shows each item that a V1 update carries, one at a
+  time, without a document. It decodes with the apply's own decoder, and refuses what an
+  apply refuses to read.
 
 ### Changed
 
