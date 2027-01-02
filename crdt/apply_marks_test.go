@@ -40,10 +40,10 @@ func listOf(client ClientID, left, right *ID, contents ...Content) []*Item {
 }
 
 // markedText is a document with contents in its text, without those at gone, and
-// the ID of each.
+// the ID of each. It does not clean up its marks, or it would delete the covered ones.
 func markedText(t *testing.T, gone []int, contents ...Content) (d *Doc, ids []ID) {
 	t.Helper()
-	d = New(WithClientID(7))
+	d = New(WithClientID(7), WithFormatCleanup(false))
 	t.Cleanup(d.Destroy)
 	d.GetText("t")
 	items, deleted := listOf(10, nil, nil, contents...), newDeleteSet()
