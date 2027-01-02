@@ -124,12 +124,15 @@ func TestUnit_EachItemInUpdateV1_StopsWhenVisitReturnsFalse(t *testing.T) {
 func TestUnit_EachItemInUpdateV1_RefusesWhatADocumentRefuses(t *testing.T) {
 	source := New()
 	defer source.Destroy()
-	deletions := newDeleteSet()
+	deletions, key := newDeleteSet(), "k"
 	deletions.add(ID{Client: 4}, 2)
 	update := groupsUpdate(source, [][]*Item{{
 		rootItem(ID{Client: 10}, "r", nil, NewContentString("ab")),
 		rootItem(ID{Client: 10, Clock: 2}, "r", nil, NewContentFormat("m", 1)),
 		rootItem(ID{Client: 10, Clock: 3}, "r", nil, NewContentJSON("j")),
+	}, {
+		rootItem(ID{Client: 11}, "r", nil, NewContentType(&NewYXmlElement("p").abstractType)),
+		rootItem(ID{Client: 11, Clock: 1}, "m", &key, NewContentAny(1, "a")),
 	}}, nil, deletions, 1)
 
 	requireSame := func(changed []byte, as string) {

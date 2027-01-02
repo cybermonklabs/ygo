@@ -10,7 +10,8 @@ import "github.com/reearth/ygo/encoding"
 // It visits what ApplyView.EachInserted visits once every item has landed: not a
 // GC struct, which has no content, and not a skip. A client's group of structs that
 // a later group for the same client replaces is left out, since an apply leaves it
-// out too. An item that the document already holds is visited.
+// out too. An item that the document already holds is visited, and so is one that
+// the document stores as a GC struct because its parent or a neighbour is one.
 //
 // An item that names an origin or a right origin does not say its key: an apply
 // takes the key from the neighbour. Key is empty for such an item, and its Content
@@ -60,6 +61,7 @@ func eachItemV1(update []byte, visit func(InsertedItem) bool) error {
 				return errZeroLengthStruct
 			}
 			next.Clock = end
+			clear(scratch.share) // decodeItem puts the item's root there
 			// A skip has no parent and no origin either.
 			if replaced.has(i) || item.isGCOrphan() {
 				continue
