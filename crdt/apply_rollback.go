@@ -133,6 +133,8 @@ type applyJournal struct {
 	// apply begins, so an apply runs a check only beside the journal that can
 	// take back what the check refuses.
 	check func(origin any, view *ApplyView) error
+	// waitingCheck is the check of SetWaitingCheck, read as check is.
+	waitingCheck func(origin any, view *ApplyView) error
 	// touched is the clients the apply added or parked a struct for, its drain
 	// included, kept only beside a check (touch), so whether the update changed
 	// the document is asked of their clocks alone (checkApply, before the drain),
@@ -298,7 +300,7 @@ func beginRemoteApply(txn *Transaction, before StateVector) {
 	if d.refusedContent != nil {
 		j.tally.refusedContent = d.callRefusedContent(txn.Origin)
 	}
-	j.check = d.applyCheck
+	j.check, j.waitingCheck = d.applyCheck, d.waitingCheck
 	txn.frame.bound(state, j)
 }
 

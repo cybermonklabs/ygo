@@ -876,7 +876,8 @@ func (d *Doc) SetRefusedContent(kinds func(origin any) []ContentKind) {
 // callbacks do, so an owner can pass updates it trusts, such as its own load
 // from storage, without measuring them. It is not called for an apply that
 // changed nothing (one whose structs the document already held, or that only
-// parked), for an apply refused before it reached the check, or for a local
+// parked, which SetWaitingCheck can judge), for an apply refused before it
+// reached the check, or for a local
 // transaction.
 //
 // Cost: check runs under the document's write lock once for each remote
@@ -911,6 +912,26 @@ func (d *Doc) SetApplyCheck(check func(origin any, view *ApplyView) error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.applyCheck = check
+}
+
+// SetWaitingCheck sets a check for a remote apply that changes nothing and leaves
+// structs of its update waiting in the guarded queue (SetGuardedParking). The apply
+// check is not called for such an apply.
+//
+// It is called as the apply check is, before the commit and under the document's write
+// lock, and what it refuses is refused in the same way: the error wraps ErrApplyCheck
+// and the check's own error, and nothing of the update waits. The view's Inserted,
+// EachInserted and EachDeleted show nothing. With SetStagedReplay, FramePart names the
+// clocks that wait from this apply on. EachPendingDelete shows the deletions that wait.
+//
+// An apply that changes something has the apply check alone, also where a part of it
+// waits. A repeat of what waits already, a deletion that waits alone and a guarded
+// landing have no check of this kind. A document with no apply check does not use it.
+// Nil removes it. It takes the document's write lock.
+func (d *Doc) SetWaitingCheck(check func(origin any, view *ApplyView) error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.waitingCheck = check
 }
 
 // updateSub pairs a unique subscription ID with its callback so that
@@ -974,7 +995,7 @@ type Doc struct {
 	// applyBudget is the budget of WithApplyBudget, allowedRoots the list of
 	// WithAllowedRoots, refusedContent the kinds of WithRefusedContent,
 	// applyReport the callback of WithApplyReport and applyCheck the check
-	// of WithApplyCheck, each nil for none.
+	// of WithApplyCheck, waitingCheck that of SetWaitingCheck, each nil for none.
 	// applying is the running tally
 	// of the remote apply on this document, between beginRemoteApply and
 	// endRemoteApply and nil at every other time: the decode counts against
@@ -986,6 +1007,7 @@ type Doc struct {
 	refusedContent   func(origin any) []ContentKind
 	applyReport      func(origin any, report ApplyReport)
 	applyCheck       func(origin any, view *ApplyView) error
+	waitingCheck     func(origin any, view *ApplyView) error
 	judgedOrigins    func(origin any) bool
 	unjudgedApply    bool
 	landingApply     bool

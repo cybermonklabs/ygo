@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.55.1-legion.45] — 2027-01-02
+
+Fork release: v1.55.1-legion.44 with a read of a text's open marks, and a check for an
+update that only waits. No wire format changes.
+
+### Added
+
+- **`ApplyView.MarksBefore`.** In an apply check, it visits the format marks that are open
+  at an item and have no content between them and it, and says whether the walk ended
+  within what the apply may scan.
+- **`Doc.SetWaitingCheck`.** A check for an update that changes nothing and leaves structs
+  waiting in the guarded queue, which the apply check is not called for.
+
 ## [1.55.1-legion.44] — 2027-01-01
 
 Fork release: v1.55.1-legion.43 in which the list of what a transaction deletes is copied
