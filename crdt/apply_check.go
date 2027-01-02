@@ -208,12 +208,22 @@ func (v *ApplyView) reads(t *abstractType) {
 // rollback of the whole apply can follow a drain that succeeded: the drain
 // gives up its record of the parked items it changed (drainParked). The drain
 // is checked on its own instead (checkDrain).
+//
+// An apply that changed nothing and leaves a struct of its own in the guarded queue
+// has the waiting check instead (SetWaitingCheck).
 func checkApply(txn *Transaction) error {
 	j := txn.applyJournal()
-	if j == nil || j.check == nil || !j.changedDoc(txn) {
+	if j == nil || j.check == nil {
 		return nil
 	}
-	switch panicked, err := j.runCheck(txn, false); {
+	check := j.check
+	if !j.changedDoc(txn) {
+		check = j.waitingCheck
+		if check == nil || len(txn.newlyGuarded()) == 0 {
+			return nil
+		}
+	}
+	switch panicked, err := j.runCheck(txn, check, false); {
 	case panicked:
 		return errApplyCheckPanicked
 	case err != nil:
@@ -256,7 +266,7 @@ func checkDrain(txn *Transaction, j *applyJournal, point *applyPoint, queued boo
 	if j.check == nil || !queued || !drainLanded(txn, point) {
 		return
 	}
-	switch panicked, err := j.runCheck(txn, true); {
+	switch panicked, err := j.runCheck(txn, j.check, true); {
 	case panicked:
 		panic(errApplyCheckPanicked)
 	case err != nil:
@@ -290,14 +300,14 @@ func deletedSpan(ds DeleteSet) uint64 {
 	return n
 }
 
-// runCheck calls j's check with txn's origin and a view of txn's document,
+// runCheck calls check with txn's origin and a view of txn's document,
 // drain telling the check whether it judges the drain (ApplyView.Drained),
 // and returns its error. A panic in the check is kept on txn's apply state,
 // to be raised once the transaction has committed and the lock is released
 // (checkPanicOf), and reported as panicked, so the apply or its drain is
 // taken back first, as for a refusal. The view reads nothing once the check
 // has returned. The caller holds the document's lock.
-func (j *applyJournal) runCheck(txn *Transaction, drain bool) (panicked bool, err error) {
+func (j *applyJournal) runCheck(txn *Transaction, check func(any, *ApplyView) error, drain bool) (panicked bool, err error) {
 	view := newApplyView(txn.doc, txn, drain)
 	view.state.checking = true
 	defer view.state.expire()
@@ -307,7 +317,7 @@ func (j *applyJournal) runCheck(txn *Transaction, drain bool) (panicked bool, er
 			panicked, err = true, nil
 		}
 	}()
-	return false, j.check(txn.Origin, view)
+	return false, check(txn.Origin, view)
 }
 
 // checkPanicOf is what txn's apply check panicked with, or nil, for the

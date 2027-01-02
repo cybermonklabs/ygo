@@ -332,7 +332,8 @@ func (t *Transaction) Ctx() context.Context {
 
 // IntegrateScanned is the number of items the conflict scans of the
 // transaction's integrates passed (Item.integrate), the drain of the pending
-// queue included, also when a bounded document took the drain back: what
+// queue included, also when a bounded document took the drain back, with those
+// that ApplyView.MarksBefore passed in the apply check: what
 // WithMaxIntegrateScan and WithIntegrateScanBudget bound for a remote update,
 // counted for every transaction of every document, bounded or not. Read from
 // an OnAfterTransaction observer, which runs after the document's lock is

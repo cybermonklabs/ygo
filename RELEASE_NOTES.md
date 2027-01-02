@@ -1,3 +1,21 @@
+## v1.55.1-legion.45
+
+This fork release is v1.55.1-legion.44 with a read of a text's open marks, and a check for
+an update that only waits. No wire format changes.
+
+### An apply check can read the marks that stand open at an item
+
+`ApplyView.MarksBefore` walks left from an item to the nearest content, and visits the
+format marks that it passes and that are open at the item, nearest first. Each item that
+it passes counts against what the apply may scan. Its answer is false where that ends
+before the walk does.
+
+### An update that only waits can have a check
+
+The apply check is not called for an update that changes nothing, also not where its
+structs wait in the guarded queue. `Doc.SetWaitingCheck` sets a check for such an update.
+It can refuse it, as the apply check refuses an update that changes the document.
+
 ## v1.55.1-legion.44
 
 This fork release is v1.55.1-legion.43 in which the list of what a transaction deletes is
